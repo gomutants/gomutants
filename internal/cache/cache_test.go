@@ -1758,7 +1758,7 @@ func TestHashPkgFiles_IncludesProdDeps(t *testing.T) {
 
 	// Editing dep's embedded file changes target's pkg_hash.
 	mustWrite(t, filepath.Join(dep, "data.txt"), "v2\n")
-	if afterEmbed := hashWith(); afterEmbed == afterDep {
+	if hashWith() == afterDep {
 		t.Error("dep embedded file edit did not change pkg_hash")
 	}
 }

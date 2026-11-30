@@ -3375,7 +3375,7 @@ func TestRun_ResolveDepsErrorDisablesCache(t *testing.T) {
 
 	origRD := resolveDepsFunc
 	defer func() { resolveDepsFunc = origRD }()
-	resolveDepsFunc = func(context.Context, string, []string, string) (*discover.PackageDeps, error) {
+	resolveDepsFunc = func(context.Context, string, string, []string, string) (*discover.PackageDeps, error) {
 		return nil, errors.New("deps boom")
 	}
 
@@ -3412,9 +3412,9 @@ func TestRun_ResolveDepsIncludesCoverPkg(t *testing.T) {
 	var gotPatterns []string
 	origRD := resolveDepsFunc
 	defer func() { resolveDepsFunc = origRD }()
-	resolveDepsFunc = func(ctx context.Context, d string, patterns []string, tags string) (*discover.PackageDeps, error) {
+	resolveDepsFunc = func(ctx context.Context, d, goroot string, patterns []string, tags string) (*discover.PackageDeps, error) {
 		gotPatterns = append([]string(nil), patterns...)
-		return origRD(ctx, d, patterns, tags)
+		return origRD(ctx, d, goroot, patterns, tags)
 	}
 
 	_, err := captureOutput(t, func() error {

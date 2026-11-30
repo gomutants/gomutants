@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -50,21 +51,23 @@ type goListDepJSON struct {
 	} `json:"Error"`
 }
 
-// ResolveDeps runs `go list -deps -test -json` to resolve the transitive
-// local production and test dependencies (plus production //go:embed inputs)
-// of patterns. tags, when non-empty, is forwarded as `-tags=<value>`.
+// ResolveDeps runs `go list -deps -test -json` using the Go toolchain at
+// goroot to resolve the transitive local production and test dependencies
+// (plus production //go:embed inputs) of patterns. tags, when non-empty, is
+// forwarded as `-tags=<value>`.
 //
 // Standard-library packages and immutable versioned modules in the module
 // cache are excluded: stdlib is pinned by the Go toolchain version and
 // versioned modules are pinned by go.mod/go.sum. Main-module packages and
 // local filesystem `replace` targets are included.
-func ResolveDeps(ctx context.Context, dir string, patterns []string, tags string) (*PackageDeps, error) {
+func ResolveDeps(ctx context.Context, dir, goroot string, patterns []string, tags string) (*PackageDeps, error) {
 	args := []string{"list", "-deps", "-test", "-json"}
 	if tags != "" {
 		args = append(args, "-tags="+tags)
 	}
 	args = append(args, patterns...)
-	cmd := exec.CommandContext(ctx, "go", args...)
+	goBin := filepath.Join(goroot, "bin", "go")
+	cmd := exec.CommandContext(ctx, goBin, args...)
 	cmd.Dir = dir
 
 	var stdout, stderr bytes.Buffer
@@ -81,13 +84,15 @@ func ResolveDeps(ctx context.Context, dir string, patterns []string, tags string
 // decodeGoListDeps parses the JSON stream produced by `go list -deps -test -json`
 // into per-directory production and test dependency closures.
 func decodeGoListDeps(r io.Reader) (*PackageDeps, error) {
-	var (
-		prodEntries []goListDepJSON
-		testEntries []goListDepJSON
-	)
-	dirByImport := make(map[string]string)
-	embedFiles := make(map[string][]string)
+	entries, err := parseGoListDeps(r)
+	if err != nil {
+		return nil, err
+	}
+	return buildPackageDeps(entries), nil
+}
 
+func parseGoListDeps(r io.Reader) ([]goListDepJSON, error) {
+	var entries []goListDepJSON
 	dec := json.NewDecoder(r)
 	for dec.More() {
 		var p goListDepJSON
@@ -97,6 +102,15 @@ func decodeGoListDeps(r io.Reader) (*PackageDeps, error) {
 		if p.Error != nil {
 			return nil, fmt.Errorf("go list deps error for %s: %s", p.ImportPath, p.Error.Err)
 		}
+		entries = append(entries, p)
+	}
+	return entries, nil
+}
+
+func indexLocalPackages(entries []goListDepJSON) (prodEntries, testEntries []goListDepJSON, dirByImport map[string]string, embedFiles map[string][]string) {
+	dirByImport = make(map[string]string)
+	embedFiles = make(map[string][]string)
+	for _, p := range entries {
 		if p.ForTest != "" {
 			testEntries = append(testEntries, p)
 			continue
@@ -104,10 +118,7 @@ func decodeGoListDeps(r io.Reader) (*PackageDeps, error) {
 		// Synthetic test-main binaries (ImportPath "<pkg>.test", ForTest "")
 		// carry the test binary's combined Deps under the package's Dir;
 		// skip them so test imports never leak into ProdDeps.
-		if strings.HasSuffix(p.ImportPath, ".test") {
-			continue
-		}
-		if !isLocalPkg(p) {
+		if strings.HasSuffix(p.ImportPath, ".test") || !isLocalPkg(p) {
 			continue
 		}
 		dirByImport[p.ImportPath] = p.Dir
@@ -116,6 +127,11 @@ func decodeGoListDeps(r io.Reader) (*PackageDeps, error) {
 		}
 		prodEntries = append(prodEntries, p)
 	}
+	return prodEntries, testEntries, dirByImport, embedFiles
+}
+
+func buildPackageDeps(entries []goListDepJSON) *PackageDeps {
+	prodEntries, testEntries, dirByImport, embedFiles := indexLocalPackages(entries)
 
 	prodDeps := make(map[string][]string)
 	testDepSets := make(map[string]map[string]struct{})
@@ -139,19 +155,23 @@ func decodeGoListDeps(r io.Reader) (*PackageDeps, error) {
 
 	testDeps := make(map[string][]string, len(testDepSets))
 	for ownerDir, set := range testDepSets {
-		dirs := make([]string, 0, len(set))
-		for d := range set {
-			dirs = append(dirs, d)
-		}
-		slices.Sort(dirs)
-		testDeps[ownerDir] = dirs
+		testDeps[ownerDir] = sortedKeys(set)
 	}
 
 	return &PackageDeps{
 		ProdDeps:   prodDeps,
 		TestDeps:   testDeps,
 		EmbedFiles: embedFiles,
-	}, nil
+	}
+}
+
+func sortedKeys(set map[string]struct{}) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // isLocalPkg reports whether p is a mutable local package whose files on

@@ -312,7 +312,7 @@ func (mr *mutationRun) resolveCacheDeps(ctx context.Context) {
 	if !mr.cfg.Integration && mr.coverPkgEff != "" {
 		patterns = append(slices.Clone(patterns), strings.Split(mr.coverPkgEff, ",")...)
 	}
-	deps, err := resolveDepsFunc(ctx, mr.projectDir, patterns, mr.cfg.Tags)
+	deps, err := resolveDepsFunc(ctx, mr.projectDir, mr.goroot, patterns, mr.cfg.Tags)
 	if err != nil {
 		fmt.Fprintf(stderr, "warning: resolving cache dependencies failed (%v); disabling cache for this run\n", err)
 		mr.loadedCache = nil
