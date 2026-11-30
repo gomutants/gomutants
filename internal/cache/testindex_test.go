@@ -463,3 +463,90 @@ func TestPackageFiles(t *testing.T) {
 		t.Errorf("PackageFiles(unindexed dir) = %v, want nil", got)
 	}
 }
+
+func TestTestIndex_SetDepsNilSafe(t *testing.T) {
+	var ti *TestIndex
+	ti.SetDeps(map[string][]string{"/a": {"/b"}}, map[string][]string{"/b": {"data.txt"}})
+	if got := ti.CoveringFiles("/a", []string{"TestFoo"}, true); got != nil {
+		t.Errorf("nil CoveringFiles = %v, want nil", got)
+	}
+}
+
+func TestTestIndex_SetDepsCoveringAndPackageFiles(t *testing.T) {
+	root := t.TempDir()
+	leaf := filepath.Join(root, "leaf")
+	adapter := filepath.Join(root, "adapter")
+	consumer := filepath.Join(root, "consumer")
+	helper := filepath.Join(root, "helper")
+	for _, d := range []string{leaf, adapter, consumer, helper} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	leafGo := filepath.Join(leaf, "value.go")
+	leafTest := filepath.Join(leaf, "value_test.go")
+	adapterGo := filepath.Join(adapter, "check.go")
+	adapterTest := filepath.Join(adapter, "check_test.go")
+	adapterEmbed := filepath.Join(adapter, "data.txt")
+	consumerGo := filepath.Join(consumer, "fixture.go")
+	consumerTest := filepath.Join(consumer, "check_test.go")
+	consumerEmbed := filepath.Join(consumer, "golden.txt")
+	helperGo := filepath.Join(helper, "helper.go")
+	helperTest := filepath.Join(helper, "helper_test.go")
+
+	mustWrite(t, leafGo, "package leaf\nfunc Eligible(v int) bool { return v > 10 }\n")
+	mustWrite(t, leafTest, "package leaf\nimport \"testing\"\nfunc TestSame(t *testing.T) {}\n")
+	mustWrite(t, adapterGo, "package adapter\nfunc Check(v int) bool { return true }\n")
+	mustWrite(t, adapterTest, "package adapter\nimport \"testing\"\nfunc TestAdapter(t *testing.T) {}\n")
+	mustWrite(t, adapterEmbed, "adapter-embed\n")
+	mustWrite(t, consumerGo, "package consumer\nconst X = 1\n")
+	mustWrite(t, consumerTest, "package consumer\nimport \"testing\"\nfunc TestSame(t *testing.T) {}\n")
+	mustWrite(t, consumerEmbed, "consumer-embed\n")
+	mustWrite(t, helperGo, "package helper\nfunc Help() {}\n")
+	mustWrite(t, helperTest, "package helper\nimport \"testing\"\nfunc TestHelper(t *testing.T) {}\n")
+
+	ti := BuildTestIndex([]string{leaf, consumer})
+	ti.SetDeps(
+		map[string][]string{
+			leaf:     {helper},
+			// Put leaf (the excluded dir) BEFORE adapter so continue→break on
+			// depDir == excludeDir skips adapter and is caught.
+			consumer: {leaf, adapter},
+		},
+		map[string][]string{
+			adapter:  {"data.txt"},
+			consumer: {"golden.txt"},
+		},
+	)
+
+	// crossPkg=false: local test dep (helper.go) IS included, but helper_test.go
+	// is excluded, and foreign package consumer's deps/embeds are NOT expanded.
+	gotLocal := ti.CoveringFiles(leaf, []string{"TestSame"}, false)
+	sort.Strings(gotLocal)
+	wantLocal := []string{consumerTest, helperGo, leafTest}
+	sort.Strings(wantLocal)
+	if strings.Join(gotLocal, ",") != strings.Join(wantLocal, ",") {
+		t.Errorf("CoveringFiles(crossPkg=false) = %v, want %v", gotLocal, wantLocal)
+	}
+
+	// crossPkg=true: consumer's prod files, consumer's embed, and consumer's
+	// intermediate dep (adapter.go + adapter embed) are included; adapter_test.go
+	// and leaf's own prod file (excluded via excludeDir=leaf) stay out.
+	gotCross := ti.CoveringFiles(leaf, []string{"TestSame"}, true)
+	sort.Strings(gotCross)
+	wantCross := []string{adapterEmbed, adapterGo, consumerEmbed, consumerGo, consumerTest, helperGo, leafTest}
+	sort.Strings(wantCross)
+	if strings.Join(gotCross, ",") != strings.Join(wantCross, ",") {
+		t.Errorf("CoveringFiles(crossPkg=true) = %v, want %v", gotCross, wantCross)
+	}
+
+	// PackageFiles includes consumer's own files, embed, and all test deps.
+	gotPkg := ti.PackageFiles(consumer)
+	sort.Strings(gotPkg)
+	wantPkg := []string{adapterEmbed, adapterGo, consumerEmbed, consumerGo, consumerTest, leafGo}
+	sort.Strings(wantPkg)
+	if strings.Join(gotPkg, ",") != strings.Join(wantPkg, ",") {
+		t.Errorf("PackageFiles(consumer) = %v, want %v", gotPkg, wantPkg)
+	}
+}

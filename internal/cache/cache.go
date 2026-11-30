@@ -91,7 +91,12 @@ import (
 //	    its suite, so v11 TIMED OUT entries can be mutants that now live or
 //	    are killed. A run stopped at the cap after a test had reported a
 //	    failure is now KILLED too.
-const SchemaVersion = 12
+//	v13: pkg_hash, tests_hash, and the coverage key include transitive
+//	    local forward dependencies. Through v12 an edit in an imported
+//	    package (or an intermediate package between a target and its
+//	    covering test suite) left all three unchanged and could replay a
+//	    stale KILLED or NOT_VIABLE verdict (#141).
+const SchemaVersion = 13
 
 // I/O syscalls used by Save are exposed as package-level function
 // variables so tests can inject failures into each error path
@@ -254,9 +259,11 @@ func HashFile(absPath string) (string, error) {
 // concurrent use — the pipeline calls Lookup/Update sequentially.
 type Hasher struct {
 	files    map[string]string   // absPath → hex sha256
-	dirs     map[string]string   // package dir → hex sha256 over its non-test .go files
+	dirs     map[string]string   // package dir → hex sha256 over its non-test .go files (+ prod deps)
 	srcCache map[string][]byte   // optional in-memory source files (from discover.PreReadFiles)
 	embeds   map[string][]string // package dir → dir-relative //go:embed file paths
+	prodDeps map[string][]string // package dir → transitive local production dependency dirs
+	testDeps map[string][]string // package dir → transitive local test+prod dependency dirs
 }
 
 // NewHasher returns an empty per-run hasher. If srcCache is non-nil, it
@@ -328,6 +335,38 @@ func (h *Hasher) SetSrcCache(srcCache map[string][]byte) {
 // no directory hash predates this call.
 func (h *Hasher) SetEmbedFiles(embeds map[string][]string) {
 	h.embeds = embeds
+}
+
+// SetDeps attaches each package directory's transitive local dependency
+// directories: prodDeps for production imports (folded into pkg_hash so
+// edits in imported packages invalidate every verdict, NOT_VIABLE
+// included), and testDeps for production + test imports (folded into the
+// coverage key alongside prodDeps so edits in dependencies outside the
+// instrumented scope invalidate cached profiles).
+func (h *Hasher) SetDeps(prodDeps, testDeps map[string][]string) {
+	h.prodDeps = prodDeps
+	h.testDeps = testDeps
+}
+
+// depDirsFor returns the dependency directories of pkgDirs (from both
+// prodDeps and testDeps) that are not already in pkgDirs. Duplicates and
+// ordering are normalized by goFilesIn and embedFrames downstream.
+func (h *Hasher) depDirsFor(pkgDirs []string) []string {
+	inPkg := make(map[string]struct{}, len(pkgDirs))
+	for _, d := range pkgDirs {
+		inPkg[d] = struct{}{}
+	}
+	var deps []string
+	for _, d := range pkgDirs {
+		for _, m := range []map[string][]string{h.prodDeps, h.testDeps} {
+			for _, dep := range m[d] {
+				if _, ok := inPkg[dep]; !ok {
+					deps = append(deps, dep)
+				}
+			}
+		}
+	}
+	return deps
 }
 
 // File returns the hash of absPath, computing it on first call.
@@ -512,7 +551,8 @@ func (h *Hasher) HashPkgFiles(dir string) (string, error) {
 	if v, ok := h.dirs[dir]; ok {
 		return v, nil
 	}
-	files, err := goFilesIn([]string{dir}, true)
+	pkgDirs := append([]string{dir}, h.prodDeps[dir]...)
+	files, err := goFilesIn(pkgDirs, true)
 	if err != nil {
 		return "", err
 	}
@@ -525,7 +565,7 @@ func (h *Hasher) HashPkgFiles(dir string) (string, error) {
 		base := filepath.Base(p)
 		fmt.Fprintf(hh, "%d:%s|%s|", len(base), base, fileHex)
 	}
-	frames, err := h.embedFrames([]string{dir})
+	frames, err := h.embedFrames(pkgDirs)
 	if err != nil {
 		return "", err
 	}
@@ -583,22 +623,34 @@ func (h *Hasher) HashCoverageInputs(pkgDirs []string, projectDir, coverPkg, tags
 		fmt.Fprintf(hh, "%d:%s|%s|", len(base), base, fileHex)
 	}
 
-	// 2. Fold in the //go:embed inputs of those same directories. A test
-	// that iterates an embedded table decides which lines the profile
+	// 1b. Fold in production .go files of dependencies outside pkgDirs.
+	// A dependency imported by a package under test decides which branches
+	// the tests execute, even when it sits outside the instrumented scope;
+	// its _test.go files are skipped so editing a dependency's tests does
+	// not invalidate the coverage profile.
+	depDirs := h.depDirsFor(pkgDirs)
+	depFiles, err := goFilesIn(depDirs, true)
+	if err != nil {
+		return "", err
+	}
+	for _, p := range depFiles {
+		fileHex, err := h.File(p)
+		if err != nil {
+			return "", err
+		}
+		base := filepath.Base(p)
+		fmt.Fprintf(hh, "dep:%d:%s|%s|", len(base), base, fileHex)
+	}
+
+	// 2. Fold in the //go:embed inputs of pkgDirs and their dependencies. A
+	// test that iterates an embedded table decides which lines the profile
 	// marks covered exactly as its .go source does — add a case that
 	// reaches a previously untouched branch and every .go file is still
 	// byte-identical, so without this the stale profile would be replayed
 	// and the mutants on those lines would stay NOT_COVERED, untested.
 	// Frames carry an "embed:" prefix so an embedded x.go can't alias the
 	// production x.go framed above.
-	//
-	// Only directories the caller described via SetEmbedFiles contribute;
-	// with a coverage scope wider than the resolved target packages (the
-	// --integration closure, a broader -coverpkg) the extra directories'
-	// embed inputs stay outside the key, as do //go:embed directives in
-	// _test.go files, which go list reports separately and discover does
-	// not collect.
-	frames, err := h.embedFrames(pkgDirs)
+	frames, err := h.embedFrames(slices.Concat(pkgDirs, depDirs))
 	if err != nil {
 		return "", fmt.Errorf("hashing embedded files: %w", err)
 	}
@@ -764,12 +816,14 @@ type TestFilesForFn func(m mutator.Mutant) []string
 // confidence.
 //
 // Scope, stated plainly. Between them the three dimensions cover: the
-// mutated file, every other non-test .go file in its package, that
-// package's //go:embed inputs, every _test.go file in its package, and —
-// for a covering test the coverage map places in another package, which
-// takes an instrumentation scope wider than the package under test
-// (--integration, or an explicit --coverpkg) — that package's test *and*
-// production sources.
+// mutated file, every other non-test .go file in its package and its
+// transitive local production dependencies, their production //go:embed
+// inputs, every _test.go file in its package plus its local test
+// dependencies, and — for a covering test the coverage map places in
+// another package, which takes an instrumentation scope wider than the
+// package under test (--integration, or an explicit --coverpkg) — that
+// package's test, production, embed, and transitive local dependency
+// sources.
 //
 // That last half is conditional on the wider scope for a reason: the
 // coverage map's test names carry no package, so without one a foreign
@@ -777,16 +831,7 @@ type TestFilesForFn func(m mutator.Mutant) []string
 // expanding on it would fold unrelated packages' sources into tests_hash.
 // See TestIndex.CoveringFiles.
 //
-// What is left: an edit in a package the mutant's package *imports*. That
-// mutant still replays a stale verdict. Closing it needs the forward import
-// closure, and the churn it would add is real — a change to a widely
-// imported package would invalidate most of the repository's cache. The
-// --integration direction is not in that bucket even though it looks
-// similar: the reverse-dependency closure is already computed for that mode
-// and the covering package is named for us by the coverage map, so it costs
-// nothing to hash.
-//
-// Also outside the key: //go:embed inputs of *test* files (go list's
+// Still outside the key: //go:embed inputs of *test* files (go list's
 // TestEmbedFiles/XTestEmbedFiles). A golden file embedded by a test and
 // edited to expect a looser value replays a stale KILLED, the same shape as
 // the production-embed case that is closed above.
