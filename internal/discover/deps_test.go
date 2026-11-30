@@ -5,11 +5,21 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gomutants/gomutants/internal/coverage"
 )
+
+func testGOROOT(t *testing.T, dir string) string {
+	t.Helper()
+	goroot, err := coverage.GOROOT(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("coverage.GOROOT: %v", err)
+	}
+	return goroot
+}
 
 func TestResolveDeps_Integration(t *testing.T) {
 	root := t.TempDir()
@@ -55,7 +65,8 @@ func TestResolveDeps_Integration(t *testing.T) {
 		"tagged/tagged.go": "//go:build mytag\n\npackage tagged\n\nimport \"example.invalid/depsapp/leaf\"\n\nfunc Tagged() int { return leaf.Value() }\n",
 	})
 
-	deps, err := ResolveDeps(context.Background(), modDir, runtime.GOROOT(), []string{"./consumer", "./mid"}, "")
+	goroot := testGOROOT(t, modDir)
+	deps, err := ResolveDeps(context.Background(), modDir, goroot, []string{"./consumer", "./mid"}, "")
 	if err != nil {
 		t.Fatalf("ResolveDeps: %v", err)
 	}
@@ -86,10 +97,10 @@ func TestResolveDeps_Integration(t *testing.T) {
 	}
 
 	// Verify -tags forwarding: ./tagged fails without mytag and resolves with it.
-	if _, err := ResolveDeps(context.Background(), modDir, runtime.GOROOT(), []string{"./tagged"}, ""); err == nil {
+	if _, err := ResolveDeps(context.Background(), modDir, goroot, []string{"./tagged"}, ""); err == nil {
 		t.Error("ResolveDeps without tags: expected error for build-excluded package")
 	}
-	taggedDeps, err := ResolveDeps(context.Background(), modDir, runtime.GOROOT(), []string{"./tagged"}, "mytag")
+	taggedDeps, err := ResolveDeps(context.Background(), modDir, goroot, []string{"./tagged"}, "mytag")
 	if err != nil {
 		t.Fatalf("ResolveDeps with tags=mytag: %v", err)
 	}
@@ -100,7 +111,8 @@ func TestResolveDeps_Integration(t *testing.T) {
 }
 
 func TestResolveDeps_Error(t *testing.T) {
-	_, err := ResolveDeps(context.Background(), t.TempDir(), runtime.GOROOT(), []string{"definitely/nonexistent/pkg/zzz"}, "")
+	dir := t.TempDir()
+	_, err := ResolveDeps(context.Background(), dir, testGOROOT(t, dir), []string{"definitely/nonexistent/pkg/zzz"}, "")
 	if err == nil {
 		t.Fatal("expected error for nonexistent package")
 	}
