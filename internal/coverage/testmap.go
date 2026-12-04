@@ -53,8 +53,7 @@ var (
 type TestMap struct {
 	// index maps "file:line" to the set of covering tests, keyed by
 	// (pkg, name). Package context is retained so cross-package integration
-	// routing can dispatch a covering test to its own `go test` invocation;
-	// TestsFor projects the names out for the package-agnostic cache path.
+	// routing can dispatch a covering test to its own `go test` invocation.
 	index map[string]map[testKey]bool
 
 	// durations is the per-test execution time captured during the
@@ -889,7 +888,7 @@ func runCompiledTest(ctx context.Context, cp *compiledPkg, testName, profilePath
 	if err != nil {
 		return nil, dur, fmt.Errorf("%s: reading its coverage profile: %w", testName, err)
 	}
-	return profile.blocks, dur, nil
+	return profile.allBlocks(), dur, nil
 }
 
 // errSoloTimeout marks a test run alone that runCompiledTest cut off at
@@ -948,30 +947,6 @@ func (tm *TestMap) TestRefsFor(file string, line int) []TestRef {
 		refs = append(refs, TestRef{Pkg: k.pkg, Name: k.name})
 	}
 	return refs
-}
-
-// TestsFor returns the test function names that cover the given position,
-// deduplicated across packages. Returns nil if no mapping exists (caller
-// should run all tests). Used by the package-agnostic cache resolver; the
-// runner uses TestRefsFor to keep package context.
-func (tm *TestMap) TestsFor(file string, line int) []string {
-	if tm == nil {
-		return nil
-	}
-	key := LineKey(file, line)
-	testSet := tm.index[key]
-	if len(testSet) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(testSet))
-	tests := make([]string, 0, len(testSet))
-	for k := range testSet {
-		if !seen[k.name] {
-			seen[k.name] = true
-			tests = append(tests, k.name)
-		}
-	}
-	return tests
 }
 
 // SumDurationsFor returns the total observed wall-time of `tests` within

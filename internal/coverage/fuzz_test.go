@@ -18,15 +18,17 @@ func FuzzParseBytes(f *testing.F) {
 		if err != nil {
 			return
 		}
-		for _, b := range p.blocks {
-			line := fmt.Sprintf("%s:%d.%d,%d.%d %d %d",
-				b.File, b.StartLine, b.StartCol, b.EndLine, b.EndCol, b.NumStmt, b.Count)
-			got, err := parseLine(line)
-			if err != nil {
-				t.Fatalf("parseLine(%q): %v", line, err)
-			}
-			if got != b {
-				t.Fatalf("parseLine(%q) = %+v, want %+v", line, got, b)
+		for _, blocks := range p.byFile {
+			for _, b := range blocks {
+				line := fmt.Sprintf("%s:%d.%d,%d.%d 1 %d",
+					b.File, b.StartLine, b.StartCol, b.EndLine, b.EndCol, b.Count)
+				got, err := parseLine(line)
+				if err != nil {
+					t.Fatalf("parseLine(%q): %v", line, err)
+				}
+				if got != b {
+					t.Fatalf("parseLine(%q) = %+v, want %+v", line, got, b)
+				}
 			}
 		}
 	})

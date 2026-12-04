@@ -100,7 +100,7 @@ func TestBuildTestMap(t *testing.T) {
 	}
 
 	// The Add function (line 4: return a + b) should be covered by TestAdd and TestAddNegative.
-	tests := tm.TestsFor("testmod/add.go", 4)
+	tests := testNames(tm, "testmod/add.go", 4)
 	if len(tests) == 0 {
 		t.Error("expected tests covering add.go:4, got none")
 	}
@@ -109,7 +109,7 @@ func TestBuildTestMap(t *testing.T) {
 	// Asserting coverage at line 5 (the block's EndLine) kills
 	// CONDITIONALS_BOUNDARY on the indexer's `line <= b.EndLine` loop —
 	// mutating to `<` would exclude EndLine, leaving this key unmapped.
-	tests = tm.TestsFor("testmod/add.go", 5)
+	tests = testNames(tm, "testmod/add.go", 5)
 	if len(tests) == 0 {
 		t.Error("expected tests covering add.go:5 (block EndLine), got none — CONDITIONALS_BOUNDARY on `line <= b.EndLine` would drop this")
 	}
@@ -119,13 +119,13 @@ func TestBuildTestMap(t *testing.T) {
 	// `if b.Count == 0 { continue }`: under mutation the zero-count block
 	// would still be indexed, falsely mapping Unused's lines to tests that
 	// never exercised it.
-	tests = tm.TestsFor("testmod/add.go", 8)
+	tests = testNames(tm, "testmod/add.go", 8)
 	if len(tests) != 0 {
 		t.Errorf("Unused() line 8 should have no covering tests (Count=0 block), got %v", tests)
 	}
 
-	// TestsFor should return nil for uncovered lines.
-	tests = tm.TestsFor("testmod/add.go", 999)
+	// TestRefsFor should return nil for uncovered lines.
+	tests = testNames(tm, "testmod/add.go", 999)
 	if tests != nil {
 		t.Errorf("expected nil for uncovered line, got %v", tests)
 	}
@@ -372,7 +372,7 @@ func TestBuildTestMapCoverPkgNoMatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildTestMap: %v", err)
 	}
-	tests := tm.TestsFor("testmod/add.go", 4)
+	tests := testNames(tm, "testmod/add.go", 4)
 	if len(tests) != 0 {
 		t.Errorf("with coverpkg=nomatch, no lines should be mapped; got %v — flag must have been dropped by mutation", tests)
 	}
@@ -407,7 +407,7 @@ func TestBuildTestMapPackageArgPassed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildTestMap: %v", err)
 	}
-	tests := tm.TestsFor("rootmod/sub/lib.go", 3)
+	tests := testNames(tm, "rootmod/sub/lib.go", 3)
 	if len(tests) == 0 {
 		t.Error("expected TestF mapped to lib.go:3 — without the package arg `go test -c` defaults to cwd (rootDir) which has no Go files")
 	}
@@ -508,7 +508,7 @@ func TestBuildTestMapWithPackagePatterns(t *testing.T) {
 			if err != nil {
 				t.Fatalf("BuildTestMap(%q): %v", pattern, err)
 			}
-			if tests := tm.TestsFor("testmod/add.go", 4); len(tests) == 0 {
+			if tests := testNames(tm, "testmod/add.go", 4); len(tests) == 0 {
 				t.Errorf("BuildTestMap(%q): no tests mapped to add.go:4 — per-test routing is off for this pattern", pattern)
 			}
 		})
@@ -641,8 +641,8 @@ func TestBuildTestMapSkippedTest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildTestMap: %v", err)
 	}
-	if got := tm.TestsFor("skipmod/lib.go", 3); !slices.Equal(got, []string{"TestF"}) {
-		t.Errorf("TestsFor(lib.go:3) = %v, want only TestF", got)
+	if got := testNames(tm, "skipmod/lib.go", 3); !slices.Equal(got, []string{"TestF"}) {
+		t.Errorf("testNames(lib.go:3) = %v, want only TestF", got)
 	}
 }
 
@@ -720,7 +720,7 @@ func TestBuildTestMapForwardsTags(t *testing.T) {
 	}
 	// tagged.go isn't compiled in without the tag, so its return line maps
 	// to nothing.
-	if got := without.TestsFor("testmod/tagged.go", 6); len(got) != 0 {
+	if got := testNames(without, "testmod/tagged.go", 6); len(got) != 0 {
 		t.Errorf("no tags: tagged.go:6 should have no covering tests, got %v", got)
 	}
 
@@ -730,7 +730,7 @@ func TestBuildTestMapForwardsTags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildTestMap (tags): %v", err)
 	}
-	if got := with.TestsFor("testmod/tagged.go", 6); len(got) == 0 {
+	if got := testNames(with, "testmod/tagged.go", 6); len(got) == 0 {
 		t.Error("tags=mytag: TestTagged must cover tagged.go:6, got none — compileTestBinary dropped -tags=")
 	}
 }
@@ -1046,8 +1046,8 @@ func TestBuildTestMapLeavesOutOrderDependentTest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildTestMap: %v", err)
 	}
-	if tests := tm.TestsFor("ordermod/lib.go", 3); !slices.Equal(tests, []string{"TestSetup"}) {
-		t.Errorf("TestsFor(lib.go:3) = %v, want [TestSetup]", tests)
+	if tests := testNames(tm, "ordermod/lib.go", 3); !slices.Equal(tests, []string{"TestSetup"}) {
+		t.Errorf("testNames(lib.go:3) = %v, want [TestSetup]", tests)
 	}
 	if _, ok := tm.SumDurationsFor("ordermod", []string{"TestNeedsSetup"}); ok {
 		t.Error("TestNeedsSetup has a timing, want it left out of the map")
@@ -1114,16 +1114,15 @@ func TestBuildTestMapDropsTestsFailingTogether(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildTestMap: %v", err)
 	}
-	if tests := tm.TestsFor("groupmod/lib.go", 4); tests != nil {
-		t.Errorf("TestsFor(lib.go:4) = %v, want none", tests)
+	if tests := testNames(tm, "groupmod/lib.go", 4); tests != nil {
+		t.Errorf("testNames(lib.go:4) = %v, want none", tests)
 	}
-	tests := tm.TestsFor("groupmod/lib.go", 11)
-	slices.Sort(tests)
+	tests := testNames(tm, "groupmod/lib.go", 11)
 	if !slices.Equal(tests, []string{"TestBreak", "TestMin"}) {
-		t.Errorf("TestsFor(lib.go:11) = %v, want [TestBreak TestMin]", tests)
+		t.Errorf("testNames(lib.go:11) = %v, want [TestBreak TestMin]", tests)
 	}
-	if tests := tm.TestsFor("groupmod/lib.go", 5); !slices.Equal(tests, []string{"TestBreak"}) {
-		t.Errorf("TestsFor(lib.go:5) = %v, want [TestBreak]", tests)
+	if tests := testNames(tm, "groupmod/lib.go", 5); !slices.Equal(tests, []string{"TestBreak"}) {
+		t.Errorf("testNames(lib.go:5) = %v, want [TestBreak]", tests)
 	}
 	if w := strings.Join(tm.Warnings(), "\n"); !strings.Contains(w, "first: groupmod: TestBreak, TestUse") {
 		t.Errorf("Warnings() = %q, want the failing group named", w)
@@ -1184,10 +1183,9 @@ func TestBuildTestMapKeepsGroupFailingForPorts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildTestMap: %v", err)
 	}
-	tests := tm.TestsFor("portsmod/lib.go", 4)
-	slices.Sort(tests)
+	tests := testNames(tm, "portsmod/lib.go", 4)
 	if !slices.Equal(tests, []string{"TestA", "TestB"}) {
-		t.Errorf("TestsFor(lib.go:4) = %v, want [TestA TestB]", tests)
+		t.Errorf("testNames(lib.go:4) = %v, want [TestA TestB]", tests)
 	}
 	if w := tm.Warnings(); len(w) != 0 {
 		t.Errorf("Warnings() = %q, want none", w)
@@ -1302,8 +1300,8 @@ func TestBuildTestMapForwardsTestFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildTestMap: %v", err)
 	}
-	if tests := tm.TestsFor("flagmod/lib.go", 3); !slices.Equal(tests, []string{"TestShort"}) {
-		t.Errorf("TestsFor(lib.go:3) = %v, want [TestShort]", tests)
+	if tests := testNames(tm, "flagmod/lib.go", 3); !slices.Equal(tests, []string{"TestShort"}) {
+		t.Errorf("testNames(lib.go:3) = %v, want [TestShort]", tests)
 	}
 
 	// A custom flag needs no -args: `go test` hands it to the binary, and
@@ -1314,8 +1312,8 @@ func TestBuildTestMapForwardsTestFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildTestMap with a custom flag: %v", err)
 	}
-	if tests := tm.TestsFor("flagmod/lib.go", 3); !slices.Equal(tests, []string{"TestShort"}) {
-		t.Errorf("custom flag: TestsFor(lib.go:3) = %v, want [TestShort]", tests)
+	if tests := testNames(tm, "flagmod/lib.go", 3); !slices.Equal(tests, []string{"TestShort"}) {
+		t.Errorf("custom flag: testNames(lib.go:3) = %v, want [TestShort]", tests)
 	}
 
 	tm, err = BuildTestMap(context.Background(), dir, []string{"./..."}, BuildOptions{TmpDir: t.TempDir(), Workers: 1})

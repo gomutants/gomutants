@@ -324,11 +324,11 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 
+	mr.applyCache()
+
 	if err := mr.buildTestMap(ctx); err != nil {
 		return err
 	}
-
-	mr.applyCache()
 
 	mr.runMutants(ctx)
 	// An interrupt during the mutant or equivalence phase leaves mutants
@@ -581,25 +581,28 @@ func dirsOfPackages(pkgs []discover.Package) []string {
 	return dirs
 }
 
-// suiteDirs returns the directory of each package suite in tm's scope (see
-// coverage.TestMap.Suites); a nil map has none.
-func suiteDirs(tm *coverage.TestMap) []string {
-	var dirs []string
-	for _, p := range tm.Suites() {
-		dirs = append(dirs, p.Dir)
+// foreignSuitesByPkg inverts testDeps over rDirs: for each package directory,
+// it returns the other directories in rDirs whose tests depend on it.
+func foreignSuitesByPkg(rDirs []string, testDeps map[string][]string) map[string][]string {
+	suites := make(map[string][]string)
+	seen := make(map[string]bool, len(rDirs))
+	for _, suiteDir := range rDirs {
+		if seen[suiteDir] {
+			continue
+		}
+		seen[suiteDir] = true
+		for _, depDir := range testDeps[suiteDir] {
+			if depDir != suiteDir {
+				suites[depDir] = append(suites[depDir], suiteDir)
+			}
+		}
 	}
-	return dirs
+	return suites
 }
 
 // embedFilesByDir maps each package's directory to the dir-relative paths
-// its production //go:embed directives resolved to, for cache.Hasher's
-// pkg_hash. Packages that embed nothing are left out of the map entirely —
-// an absent directory and one mapped to an empty list hash identically, and
-// the sparse map is the smaller thing to carry.
-//
-// Two packages never share a directory, so a plain assignment is enough;
-// the map is keyed by directory rather than import path because that is
-// what HashPkgFiles is called with.
+// its production //go:embed directives resolved to, for cache.Deps.EmbedFiles.
+// Packages that embed nothing are omitted.
 func embedFilesByDir(pkgs []discover.Package) map[string][]string {
 	embeds := make(map[string][]string)
 	for _, p := range pkgs {
@@ -608,44 +611,6 @@ func embedFilesByDir(pkgs []discover.Package) map[string][]string {
 		}
 	}
 	return embeds
-}
-
-// testFilesResolver returns the cache's resolver from a mutant to the test
-// files its verdict depends on: every _test.go in the mutant's own package,
-// plus the files declaring the tests the coverage map attributes to this
-// mutant (which -coverpkg can place in another package). The local half is
-// unconditional rather than a fallback because a package-level test helper
-// declares no test entry point, so no coverage-derived name resolves to
-// it — see CoveringFiles. A nil coverage map just means there are no names
-// to add.
-//
-// crossPkg tells CoveringFiles whether a covering test resolving to a
-// foreign directory can be a real cross-package dependency or is just two
-// packages declaring the same test name. It takes an instrumentation scope
-// wider than the package under test — --integration, or an explicit
-// --coverpkg — for a test outside the mutant's package to record coverage
-// on it at all; without one, TestsFor's package-agnostic names are the
-// only way a foreign directory can turn up, and expanding on them would
-// fold unrelated packages' sources into tests_hash.
-func testFilesResolver(testIndex *cache.TestIndex, testMap *coverage.TestMap, crossPkg bool) cache.TestFilesForFn {
-	return func(m mutator.Mutant) []string {
-		var names []string
-		if testMap != nil {
-			names = testMap.TestsFor(m.CoverageFile, m.Line)
-		}
-		dir := filepath.Dir(m.File)
-		files := testIndex.CoveringFiles(dir, names, crossPkg)
-		// A survivor is re-checked against every package suite that can
-		// kill it, so every file of them decides the verdict. The own
-		// package is skipped for the reason CoveringFiles skips it: its
-		// sources are already the production dimension.
-		for _, p := range testMap.SuitePkgs(m.Pkg) {
-			if p.Dir != dir {
-				files = append(files, testIndex.PackageFiles(p.Dir)...)
-			}
-		}
-		return files
-	}
 }
 
 // pendingLines returns the positions of the mutants still to be tested, in

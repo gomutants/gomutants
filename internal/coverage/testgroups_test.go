@@ -332,8 +332,8 @@ func TestBuildTestMapDropsFailingGroup(t *testing.T) {
 	if want := []string{"p: TestA, TestB"}; !slices.Equal(*ran, want) {
 		t.Errorf("groups run = %q, want %q", *ran, want)
 	}
-	if tests := tm.TestsFor("p/f.go", 3); tests != nil {
-		t.Errorf("TestsFor(p/f.go, 3) = %v, want none", tests)
+	if tests := testNames(tm, "p/f.go", 3); tests != nil {
+		t.Errorf("testNames(p/f.go, 3) = %v, want none", tests)
 	}
 	want := "test groups that fail when run together without any mutant: 1, so mutants on their lines run whole suites instead; first: p: TestA, TestB"
 	if !slices.Equal(tm.Warnings(), []string{want}) {
@@ -352,10 +352,9 @@ func TestBuildTestMapKeepsPassingGroup(t *testing.T) {
 	if len(*ran) != 1 {
 		t.Errorf("groups run = %q, want the one group", *ran)
 	}
-	tests := tm.TestsFor("p/f.go", 3)
-	slices.Sort(tests)
+	tests := testNames(tm, "p/f.go", 3)
 	if !slices.Equal(tests, []string{"TestA", "TestB"}) {
-		t.Errorf("TestsFor(p/f.go, 3) = %v, want [TestA TestB]", tests)
+		t.Errorf("testNames(p/f.go, 3) = %v, want [TestA TestB]", tests)
 	}
 	if w := tm.Warnings(); len(w) != 0 {
 		t.Errorf("Warnings() = %q, want none", w)
@@ -375,8 +374,8 @@ func TestBuildTestMapChecksOnlyListedLines(t *testing.T) {
 	if len(*ran) != 0 {
 		t.Errorf("groups run = %q, want none", *ran)
 	}
-	if tests := tm.TestsFor("p/f.go", 3); len(tests) != 2 {
-		t.Errorf("TestsFor(p/f.go, 3) = %v, want both tests", tests)
+	if tests := testNames(tm, "p/f.go", 3); len(tests) != 2 {
+		t.Errorf("testNames(p/f.go, 3) = %v, want both tests", tests)
 	}
 }
 

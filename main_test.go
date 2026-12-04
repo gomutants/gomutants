@@ -2121,45 +2121,25 @@ func TestPendingLines(t *testing.T) {
 	}
 }
 
-// TestTestFilesResolverAddsSuitePackages: every package suite a survivor
-// is re-checked against decides its verdict through every file, so they
-// all key the cache; the mutant's own package is left to the production
-// dimension.
-func TestTestFilesResolverAddsSuitePackages(t *testing.T) {
-	target := t.TempDir()
-	importer := t.TempDir()
-	for path, src := range map[string]string{
-		filepath.Join(target, "calc.go"):       "package calc\n",
-		filepath.Join(target, "calc_test.go"):  "package calc\n\nimport \"testing\"\n\nfunc TestCalc(t *testing.T) {}\n",
-		filepath.Join(importer, "app.go"):      "package app\n",
-		filepath.Join(importer, "app_test.go"): "package app\n\nimport \"testing\"\n\nfunc TestApp(t *testing.T) {}\n",
-	} {
-		if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
-			t.Fatal(err)
-		}
+// TestForeignSuitesByPkg verifies that testDeps is inverted over rDirs,
+// skipping duplicates and self-dependencies.
+func TestForeignSuitesByPkg(t *testing.T) {
+	got := foreignSuitesByPkg(
+		[]string{"/a", "/b", "/b", "/c"},
+		map[string][]string{
+			"/a": {"/a"},       // self-dep ignored
+			"/b": {"/a", "/c"}, // /b's tests depend on /a and /c
+			"/c": {"/a"},       // /c's tests depend on /a
+		},
+	)
+	if !slices.Equal(got["/a"], []string{"/b", "/c"}) {
+		t.Errorf("got[\"/a\"] = %v, want [/b /c]", got["/a"])
 	}
-	ti := cache.BuildTestIndex([]string{target, importer})
-	m := mutator.Mutant{Pkg: "m/calc", File: filepath.Join(target, "calc.go"), CoverageFile: "m/calc/calc.go", Line: 1}
-	base := func(files []string) []string {
-		var names []string
-		for _, f := range files {
-			names = append(names, filepath.Base(f))
-		}
-		slices.Sort(names)
-		return names
+	if !slices.Equal(got["/c"], []string{"/b"}) {
+		t.Errorf("got[\"/c\"] = %v, want [/b]", got["/c"])
 	}
-
-	suites := []coverage.Package{{ImportPath: "m/calc", Dir: target}, {ImportPath: "m/app", Dir: importer}}
-	cross := coverage.NewTestMapForTesting(nil, nil).WithSuitesForTesting(true, nil, suites...)
-	if got := base(testFilesResolver(ti, cross, true)(m)); !slices.Equal(got, []string{"app.go", "app_test.go", "calc_test.go"}) {
-		t.Errorf("linking importer: files = %v, want the importer's files plus the own test file", got)
-	}
-	own := coverage.NewTestMapForTesting(nil, nil).WithSuitesForTesting(false, nil, suites...)
-	if got := base(testFilesResolver(ti, own, false)(m)); !slices.Equal(got, []string{"calc_test.go"}) {
-		t.Errorf("own-package coverage: files = %v, want only the own test file", got)
-	}
-	if got := base(testFilesResolver(ti, nil, false)(m)); !slices.Equal(got, []string{"calc_test.go"}) {
-		t.Errorf("nil map: files = %v, want only the own test file", got)
+	if len(got["/b"]) != 0 {
+		t.Errorf("got[\"/b\"] = %v, want empty", got["/b"])
 	}
 }
 
@@ -2346,11 +2326,17 @@ func TestRun_CoverageCacheHit_SkipsRunCoverage(t *testing.T) {
 		t.Fatalf("cache missing coverage_key after first run: %s", cacheBytes)
 	}
 
-	// Second run: any call to runCoverageFunc would surface as an error.
+	// Second run: neither runCoverageFunc nor buildTestMapFunc should be called
+	// when the coverage profile and all mutants hit the cache.
 	origRC := runCoverageFunc
 	defer func() { runCoverageFunc = origRC }()
 	runCoverageFunc = func(context.Context, string, []string, string, string, string, []string) (string, error) {
 		return "", errors.New("runCoverageFunc must NOT be called on a cache hit")
+	}
+	origBTM := buildTestMapFunc
+	defer func() { buildTestMapFunc = origBTM }()
+	buildTestMapFunc = func(context.Context, string, []string, coverage.BuildOptions) (*coverage.TestMap, error) {
+		return nil, errors.New("buildTestMapFunc must NOT be called on a 100% warm cache run")
 	}
 
 	out, err := captureOutput(t, func() error { return run(context.Background(), args) })
@@ -2471,10 +2457,12 @@ func TestRunCheckpointInterval(t *testing.T) {
 		t.Chdir(dir)
 
 		var saves int
+		var profilePresent []bool
 		origSave := cacheSaveFunc
 		defer func() { cacheSaveFunc = origSave }()
 		cacheSaveFunc = func(c *cache.Cache, path string) error {
 			saves++
+			profilePresent = append(profilePresent, c.CoverageProfile != "")
 			return origSave(c, path)
 		}
 
@@ -2488,6 +2476,15 @@ func TestRunCheckpointInterval(t *testing.T) {
 		}
 		if _, err := captureOutput(t, func() error { return run(context.Background(), args) }); err != nil {
 			t.Fatalf("run: %v", err)
+		}
+		// Mid-run checkpoints must not serialize CoverageProfile; only the final flush stamps it.
+		for i, hasProf := range profilePresent[:len(profilePresent)-1] {
+			if hasProf {
+				t.Errorf("interval=%s checkpoint %d serialized CoverageProfile mid-run", intervalArg, i)
+			}
+		}
+		if len(profilePresent) > 0 && !profilePresent[len(profilePresent)-1] {
+			t.Errorf("interval=%s final flush missing CoverageProfile", intervalArg)
 		}
 		return saves
 	}
@@ -3246,11 +3243,9 @@ func TestRunMutantDroppedError(t *testing.T) {
 	}
 }
 
-// TestEmbedFilesByDir asserts the shape cache.Hasher.SetEmbedFiles expects:
+// TestEmbedFilesByDir asserts the shape cache.Deps.EmbedFiles expects:
 // keyed by package directory, valued by go list's dir-relative paths, and
-// with embed-less packages left out entirely (an absent directory and one
-// mapped to an empty list hash identically, so the sparse map is the
-// smaller thing to carry).
+// with embed-less packages left out entirely.
 func TestEmbedFilesByDir(t *testing.T) {
 	got := embedFilesByDir([]discover.Package{
 		{Dir: "/m/a", ImportPath: "m/a", EmbedFiles: []string{"data/schema.json", "tmpl/x.tmpl"}},
@@ -3263,19 +3258,6 @@ func TestEmbedFilesByDir(t *testing.T) {
 	}
 	if !slices.Equal(got["/m/a"], []string{"data/schema.json", "tmpl/x.tmpl"}) {
 		t.Errorf("got[\"/m/a\"] = %v, want both embed inputs", got["/m/a"])
-	}
-}
-
-// TestSuiteDirs: the directory of each suite in the map's scope, in order;
-// a nil map, as when it failed to build, has none.
-func TestSuiteDirs(t *testing.T) {
-	if got := suiteDirs(nil); got != nil {
-		t.Errorf("suiteDirs(nil) = %v, want nil", got)
-	}
-	tm := coverage.NewTestMapForTesting(nil, nil).WithSuitesForTesting(true, nil,
-		coverage.Package{ImportPath: "m/b", Dir: "/b"}, coverage.Package{ImportPath: "m/a", Dir: "/a"})
-	if got, want := suiteDirs(tm), []string{"/a", "/b"}; !slices.Equal(got, want) {
-		t.Errorf("suiteDirs = %v, want %v", got, want)
 	}
 }
 

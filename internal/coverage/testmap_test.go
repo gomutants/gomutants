@@ -15,36 +15,18 @@ import (
 	"time"
 )
 
-func TestTestMapTestsFor(t *testing.T) {
-	tm := &TestMap{
-		index: map[string]map[testKey]bool{
-			"file.go:10": {{pkg: "p", name: "TestA"}: true, {pkg: "p", name: "TestB"}: true},
-			"file.go:20": {{pkg: "p", name: "TestC"}: true},
-		},
+// testNames returns the sorted test names covering (file, line) from tm.TestRefsFor.
+func testNames(tm *TestMap, file string, line int) []string {
+	refs := tm.TestRefsFor(file, line)
+	if len(refs) == 0 {
+		return nil
 	}
-
-	tests := tm.TestsFor("file.go", 10)
-	if len(tests) != 2 {
-		t.Fatalf("TestsFor(file.go, 10) = %d tests, want 2", len(tests))
+	names := make([]string, len(refs))
+	for i, r := range refs {
+		names[i] = r.Name
 	}
-
-	tests = tm.TestsFor("file.go", 20)
-	if len(tests) != 1 || tests[0] != "TestC" {
-		t.Errorf("TestsFor(file.go, 20) = %v, want [TestC]", tests)
-	}
-
-	// No mapping.
-	tests = tm.TestsFor("file.go", 99)
-	if tests != nil {
-		t.Errorf("TestsFor(file.go, 99) = %v, want nil", tests)
-	}
-
-	// Nil TestMap.
-	var nilTm *TestMap
-	tests = nilTm.TestsFor("file.go", 10)
-	if tests != nil {
-		t.Errorf("nil TestMap.TestsFor = %v, want nil", tests)
-	}
+	slices.Sort(names)
+	return names
 }
 
 func TestTestMapTestRefsFor(t *testing.T) {
@@ -115,35 +97,6 @@ func TestTestMapSumDurationsForRefs(t *testing.T) {
 	got, complete = nilTm.SumDurationsForRefs([]TestRef{{Pkg: "m/a", Name: "TestA"}})
 	if got != 0 || complete {
 		t.Errorf("nil.SumDurationsForRefs = (%v, %v), want (0, false)", got, complete)
-	}
-}
-
-// TestTestMapTestsForDedupsAcrossPackages pins the name dedup in TestsFor:
-// the same test name covering a line from two packages must surface once,
-// since the cache resolver keys by name and is package-agnostic.
-func TestTestMapTestsForDedupsAcrossPackages(t *testing.T) {
-	tm := &TestMap{
-		index: map[string]map[testKey]bool{
-			"f.go:1": {
-				{pkg: "m/a", name: "TestShared"}: true,
-				{pkg: "m/b", name: "TestShared"}: true,
-				{pkg: "m/a", name: "TestOther"}:  true,
-			},
-		},
-	}
-	got := tm.TestsFor("f.go", 1)
-	if len(got) != 2 {
-		t.Fatalf("TestsFor = %v (%d names), want 2 deduped names", got, len(got))
-	}
-	seen := map[string]bool{}
-	for _, n := range got {
-		if seen[n] {
-			t.Errorf("duplicate name %q — TestsFor must dedup across packages", n)
-		}
-		seen[n] = true
-	}
-	if !seen["TestShared"] || !seen["TestOther"] {
-		t.Errorf("TestsFor = %v, want {TestShared, TestOther}", got)
 	}
 }
 

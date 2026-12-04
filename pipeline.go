@@ -45,17 +45,16 @@ type mutationRun struct {
 	enabledMutators []mutator.Mutator
 
 	// Incremental-analysis cache; all nil/empty when --cache is off.
-	loadedCache  *cache.Cache
-	hasher       *cache.Hasher
-	pkgDeps      *discover.PackageDeps
-	testFilesFor cache.TestFilesForFn
+	loadedCache *cache.Cache
+	hasher      *cache.Hasher
 	// goToolchain fingerprints the project's `go` (its `go version`
 	// string). It joins the cache metadata gate because EQUIVALENT
 	// verdicts are decided by the compiler, and feeds the coverage-key
 	// toolchain dimension. Computed once, only when caching is on.
 	goToolchain string
 
-	pkgs []discover.Package
+	pkgs       []discover.Package
+	allPkgDirs []string // unique package dirs before --exclude-files (keeps excluded suites in scope)
 	// mutants is set by discoverMutants, narrowed by its filters, and
 	// given its verdicts in place by pool.Run.
 	mutants []mutator.Mutant
@@ -137,11 +136,6 @@ func (mr *mutationRun) setup(ctx context.Context) error {
 	if mr.cfg.Cache != "" {
 		mr.goToolchain = goVersionFunc(ctx)
 		mr.loadedCache = cacheLoadFunc(mr.cfg.Cache, mr.goModule, cacheToolVersion(), mr.cfg.Tags, mr.cfg.CanonicalTestFlags(), mr.goToolchain)
-		// Hasher is created before discovery's PreReadFiles so the
-		// coverage-key calc can use it. SetSrcCache is called once
-		// the in-memory source map exists (in preReadSources), so
-		// per-mutant Lookup's prodHash calls reuse already-loaded bytes.
-		mr.hasher = cache.NewHasher(nil)
 	}
 
 	// Get enabled mutators. Validate names first so a typo in --only /
@@ -178,17 +172,9 @@ func (mr *mutationRun) resolvePackages(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	mr.allPkgDirs = dirsOfPackages(mr.pkgs)
 	var excludedFiles int
 	mr.pkgs, excludedFiles = discover.ApplyExcludes(mr.pkgs, mr.filters.excluder, mr.projectDir)
-	if mr.hasher != nil {
-		// Feed the cache's pkg_hash the //go:embed inputs go list resolved
-		// for these packages. Mutants only ever live in the packages
-		// resolved here, so every directory HashPkgFiles is asked about as
-		// a *mutant's* package is covered. Set here, before any Lookup or
-		// Update, so every pkg_hash this run computes carries the
-		// dimension.
-		mr.hasher.SetEmbedFiles(embedFilesByDir(mr.pkgs))
-	}
 	resolveMsg := fmt.Sprintf("done (%d packages)", len(mr.pkgs))
 	if excludedFiles > 0 {
 		resolveMsg = fmt.Sprintf("done (%d packages, %d files excluded)", len(mr.pkgs), excludedFiles)
@@ -293,7 +279,7 @@ func (mr *mutationRun) resolveCoverageScope(ctx context.Context) {
 	// Non-integration runs leave the patterns and -coverpkg untouched.
 	mr.coveragePatterns = mr.opts.packages
 	mr.coverPkgEff = mr.cfg.CoverPkg
-	mr.rDirs = dirsOfPackages(mr.pkgs)
+	mr.rDirs = mr.allPkgDirs
 	if mr.cfg.Integration {
 		mr.coveragePatterns, mr.rDirs, mr.coverPkgEff = integrationScope(ctx, mr.projectDir, mr.goModule, mr.pkgs, mr.cfg.Tags, stderr)
 	}
@@ -316,14 +302,20 @@ func (mr *mutationRun) resolveCacheDeps(ctx context.Context) {
 	if err != nil {
 		fmt.Fprintf(stderr, "warning: resolving cache dependencies failed (%v); disabling cache for this run\n", err)
 		mr.loadedCache = nil
-		mr.hasher = nil
 		return
 	}
-	mr.pkgDeps = deps
-	mr.hasher.SetDeps(deps.ProdDeps, deps.TestDeps)
 	embeds := embedFilesByDir(mr.pkgs)
 	maps.Copy(embeds, deps.EmbedFiles)
-	mr.hasher.SetEmbedFiles(embeds)
+	var foreignSuites map[string][]string
+	if mr.cfg.Integration || mr.cfg.CoverPkg != "" {
+		foreignSuites = foreignSuitesByPkg(mr.rDirs, deps.TestDeps)
+	}
+	mr.hasher = cache.NewHasher(nil, cache.Deps{
+		ProdDeps:      deps.ProdDeps,
+		TestDeps:      deps.TestDeps,
+		EmbedFiles:    embeds,
+		ForeignSuites: foreignSuites,
+	})
 }
 
 // makeTempDir creates the directory the coverage, test-map and mutant
@@ -403,7 +395,15 @@ func (mr *mutationRun) cachedCoverageProfile(ctx context.Context) bool {
 	}
 	if derr == nil {
 		toolchain := fmt.Sprintf("gomutants/%s|go/%s", runtime.Version(), mr.goToolchain)
-		if k, herr := mr.hasher.HashCoverageInputs(hashDirs, mr.projectDir, mr.coverPkgEff, mr.cfg.Tags, mr.cfg.CanonicalTestFlags(), toolchain, captureCoverageEnv()); herr == nil {
+		if k, herr := mr.hasher.HashCoverageInputs(cache.CoverageKeyInput{
+			PkgDirs:     hashDirs,
+			ProjectDir:  mr.projectDir,
+			CoverPkg:    mr.coverPkgEff,
+			Tags:        mr.cfg.Tags,
+			TestFlags:   mr.cfg.CanonicalTestFlags(),
+			Toolchain:   toolchain,
+			EnvSnapshot: captureCoverageEnv(),
+		}); herr == nil {
 			mr.coverageKey = k
 		}
 	}
@@ -589,6 +589,9 @@ func (mr *mutationRun) preReadSources(parsed map[string]*discover.ParsedFile) er
 // buildTestMap records which tests cover which lines, so each mutant runs
 // only its covering tests. Failure is fatal only under -coverpkg.
 func (mr *mutationRun) buildTestMap(ctx context.Context) error {
+	if mr.pendingCount == 0 {
+		return nil
+	}
 	var err error
 	mr.term.Phase("Building per-test coverage map...")
 	// testTimeout also bounds each test's solo coverage run: a test that
@@ -633,49 +636,16 @@ func (mr *mutationRun) buildTestMap(ctx context.Context) error {
 // applyCache replays prior verdicts for mutants whose package and covering
 // tests are unchanged since the cached run.
 func (mr *mutationRun) applyCache() {
-	// Apply incremental-analysis cache (opt-in via --cache). Hits
-	// flip the mutant from Pending to its prior terminal status, which
-	// makes the runner's Pending-only filter naturally skip them.
-	// loadedCache + hasher were created at module-read time so the
-	// coverage phase could already consult them — here we just build
-	// the test-files resolver and run the lookup.
-	if mr.loadedCache == nil {
+	if mr.loadedCache == nil || mr.cfg.RunMutantID != "" {
 		return
 	}
-	// TestIndex is built from the reverse-dependency closure's directories
-	// (rDirs; equal to the target dirs when integration mode is off) so
-	// cross-package coverage — tests in an importing package exercising a
-	// mutated target via -coverpkg — resolves to the right test files.
-	// The map's suites join them: each can decide a survivor's verdict
-	// (see testFilesResolver), and one need not be in rDirs — a package
-	// --exclude-files emptied is gone from pkgs, but its tests still
-	// run under --coverpkg, and a file the index lacks is in no key.
-	testIndex := cache.BuildTestIndex(slices.Concat(mr.rDirs, suiteDirs(mr.testMap)))
-	if mr.pkgDeps != nil {
-		testIndex.SetDeps(mr.pkgDeps.TestDeps, mr.pkgDeps.EmbedFiles)
-	}
-
-	crossPkg := mr.cfg.Integration || mr.cfg.CoverPkg != ""
-	mr.testFilesFor = testFilesResolver(testIndex, mr.testMap, crossPkg)
-
-	// --run-mutant-id skips the lookup, not the resolver above: the
-	// point of naming one mutant is to measure it again after editing
-	// a test, and a cache hit would replay the previous verdict
-	// instead of running anything. testFilesFor is still needed by
-	// checkpoint's loadedCache.Update, so the fresh verdict lands in
-	// the cache file as usual.
-	if mr.cfg.RunMutantID != "" {
-		return
-	}
-	hits := mr.loadedCache.Lookup(mr.mutants, mr.hasher, mr.testFilesFor)
+	hits := mr.loadedCache.Lookup(mr.mutants, mr.hasher)
 	if hits == 0 {
 		return
 	}
 	mr.pendingCount -= hits
 	// When equivalence detection is off this run, a cached EQUIVALENT
-	// must not surface — report the survivor honestly as LIVED. The
-	// reuse already validated prod+tests hashes (EQUIVALENT needs a
-	// tests hash), so a LIVED reading is sound.
+	// must not surface — report the survivor honestly as LIVED.
 	if !mr.cfg.DetectEquivalentEnabled() {
 		demoteEquivalents(mr.mutants)
 	}
@@ -708,18 +678,6 @@ func (mr *mutationRun) runMutants(ctx context.Context) {
 	// baseline×coefficient ceiling. testTimeout stays the absolute cap.
 	policy := timeoutPolicyFor(&mr.cfg, mr.testTimeout)
 
-	// Stamp the coverage memo once, before the run loop: the profile and
-	// its key are fixed for the whole run, so there's no reason to
-	// re-serialize the (potentially large) profile on every checkpoint.
-	// An empty coverageKey means hashing failed earlier and we silently
-	// fell back to a fresh run; don't poison the cache with a missing key.
-	// A profile that came from the cache is already stored under its key.
-	if mr.loadedCache != nil && mr.coverageKey != "" && !mr.coverFromCache {
-		mr.loadedCache.CoverageKey = mr.coverageKey
-		mr.loadedCache.CoverageProfile = string(mr.profileBytes)
-	}
-	mr.profileBytes = nil
-
 	pool := runner.NewPool(mr.cfg.Workers, runner.ExecOpts{TestCPU: mr.cfg.TestCPU, Tags: mr.cfg.Tags, TestFlags: mr.cfg.TestFlagFields(), GOROOT: mr.goroot, MemoryCap: mr.filters.memCap}, policy, mr.tmpDir, mr.srcCache, mr.projectDir, mr.testMap)
 	// Seed lastCheckpoint so the first periodic checkpoint fires one full
 	// interval into the run, not on the very first mutant.
@@ -750,8 +708,15 @@ func (mr *mutationRun) runMutants(ctx context.Context) {
 		mr.term.PhaseDone(fmt.Sprintf("%d equivalent", equiv))
 	}
 
-	// Final flush. force=true bypasses the throttle and the disable
-	// switch, so even --checkpoint-interval=0 still writes the cache once.
+	// Final flush: attach the fresh coverage profile only here so mid-run
+	// checkpoints don't re-marshal multi-MB coverage text every interval.
+	// force=true bypasses the throttle and disable switch so --checkpoint-interval=0
+	// still writes the cache once.
+	if mr.loadedCache != nil && mr.coverageKey != "" && !mr.coverFromCache {
+		mr.loadedCache.CoverageKey = mr.coverageKey
+		mr.loadedCache.CoverageProfile = string(mr.profileBytes)
+	}
+	mr.profileBytes = nil
 	mr.checkpoint(true)
 }
 
@@ -772,7 +737,7 @@ func (mr *mutationRun) checkpoint(force bool) {
 	if !force && time.Since(mr.lastCheckpoint) < mr.cfg.CheckpointInterval {
 		return
 	}
-	mr.loadedCache.Update(mr.mutants, mr.hasher, mr.projectDir, mr.testFilesFor)
+	mr.loadedCache.Update(mr.mutants, mr.hasher, mr.projectDir)
 	if err := cacheSaveFunc(mr.loadedCache, mr.cfg.Cache); err != nil {
 		fmt.Fprintf(stderr, "warning: writing cache to %s: %v\n", mr.cfg.Cache, err)
 		return // leave lastCheckpoint stale so the next onResult retries

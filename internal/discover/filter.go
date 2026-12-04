@@ -40,13 +40,8 @@ func FilterByCoverage(mutants []mutator.Mutant, profile *coverage.Profile, pkgs 
 			mutants[i].Status = mutator.StatusNotCovered
 			continue
 		}
-		if profile.IsCovered(profilePath, mutants[i].Line, mutants[i].Col) {
-			continue
+		if !profile.CoversPosition(profilePath, mutants[i].Line, mutants[i].Col) {
+			mutants[i].Status = mutator.StatusNotCovered
 		}
-		// Treat uninstrumented positions in tested files as covered.
-		if profile.HasCoveredBlock(profilePath) && !profile.IsInAnyBlock(profilePath, mutants[i].Line, mutants[i].Col) {
-			continue
-		}
-		mutants[i].Status = mutator.StatusNotCovered
 	}
 }
