@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"go/token"
 	"io"
+	"maps"
 	"os"
 	"runtime"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/gomutants/gomutants/internal/cache"
@@ -45,6 +47,7 @@ type mutationRun struct {
 	// Incremental-analysis cache; all nil/empty when --cache is off.
 	loadedCache  *cache.Cache
 	hasher       *cache.Hasher
+	pkgDeps      *discover.PackageDeps
 	testFilesFor cache.TestFilesForFn
 	// goToolchain fingerprints the project's `go` (its `go version`
 	// string). It joins the cache metadata gate because EQUIVALENT
@@ -294,6 +297,33 @@ func (mr *mutationRun) resolveCoverageScope(ctx context.Context) {
 	if mr.cfg.Integration {
 		mr.coveragePatterns, mr.rDirs, mr.coverPkgEff = integrationScope(ctx, mr.projectDir, mr.goModule, mr.pkgs, mr.cfg.Tags, stderr)
 	}
+}
+
+// resolveCacheDeps resolves the transitive local production and test
+// dependency closures for every package in scope so pkg_hash, tests_hash,
+// and the coverage key all invalidate when an imported package changes.
+// On failure, caching is disabled for this run rather than risking stale
+// cache hits or writing incomplete keys.
+func (mr *mutationRun) resolveCacheDeps(ctx context.Context) {
+	if mr.loadedCache == nil {
+		return
+	}
+	patterns := mr.coveragePatterns
+	if !mr.cfg.Integration && mr.coverPkgEff != "" {
+		patterns = append(slices.Clone(patterns), strings.Split(mr.coverPkgEff, ",")...)
+	}
+	deps, err := resolveDepsFunc(ctx, mr.projectDir, mr.goroot, patterns, mr.cfg.Tags)
+	if err != nil {
+		fmt.Fprintf(stderr, "warning: resolving cache dependencies failed (%v); disabling cache for this run\n", err)
+		mr.loadedCache = nil
+		mr.hasher = nil
+		return
+	}
+	mr.pkgDeps = deps
+	mr.hasher.SetDeps(deps.ProdDeps, deps.TestDeps)
+	embeds := embedFilesByDir(mr.pkgs)
+	maps.Copy(embeds, deps.EmbedFiles)
+	mr.hasher.SetEmbedFiles(embeds)
 }
 
 // makeTempDir creates the directory the coverage, test-map and mutant
@@ -621,6 +651,9 @@ func (mr *mutationRun) applyCache() {
 	// --exclude-files emptied is gone from pkgs, but its tests still
 	// run under --coverpkg, and a file the index lacks is in no key.
 	testIndex := cache.BuildTestIndex(slices.Concat(mr.rDirs, suiteDirs(mr.testMap)))
+	if mr.pkgDeps != nil {
+		testIndex.SetDeps(mr.pkgDeps.TestDeps, mr.pkgDeps.EmbedFiles)
+	}
 
 	crossPkg := mr.cfg.Integration || mr.cfg.CoverPkg != ""
 	mr.testFilesFor = testFilesResolver(testIndex, mr.testMap, crossPkg)

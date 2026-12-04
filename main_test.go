@@ -3368,3 +3368,69 @@ func TestRunTTYProgressBarEndsBeforeEquivalencePhase(t *testing.T) {
 		t.Errorf("doubled blank line before the summary; output:\n%q", got[i:])
 	}
 }
+
+func TestRun_ResolveDepsErrorDisablesCache(t *testing.T) {
+	dir := setupTinyProject(t)
+	t.Chdir(dir)
+
+	origRD := resolveDepsFunc
+	defer func() { resolveDepsFunc = origRD }()
+	resolveDepsFunc = func(context.Context, string, string, []string, string) (*discover.PackageDeps, error) {
+		return nil, errors.New("deps boom")
+	}
+
+	cachePath := filepath.Join(dir, ".gomutants-cache.json")
+	var warnBuf bytes.Buffer
+	origStderr := stderr
+	stderr = &warnBuf
+	defer func() { stderr = origStderr }()
+
+	_, err := captureOutput(t, func() error {
+		return run(context.Background(), []string{
+			"--only", "ARITHMETIC_BASE",
+			"-w", "1",
+			"-o", filepath.Join(dir, "r.json"),
+			"--cache", cachePath,
+			"testmod",
+		})
+	})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.Contains(warnBuf.String(), "deps boom") {
+		t.Errorf("stderr = %q, want warning mentioning 'deps boom'", warnBuf.String())
+	}
+	if _, statErr := os.Stat(cachePath); !os.IsNotExist(statErr) {
+		t.Errorf("cache file must not be written when dependency resolution fails: stat=%v", statErr)
+	}
+}
+
+func TestRun_ResolveDepsIncludesCoverPkg(t *testing.T) {
+	dir := setupTinyProject(t)
+	t.Chdir(dir)
+
+	var gotPatterns []string
+	origRD := resolveDepsFunc
+	defer func() { resolveDepsFunc = origRD }()
+	resolveDepsFunc = func(ctx context.Context, d, goroot string, patterns []string, tags string) (*discover.PackageDeps, error) {
+		gotPatterns = append([]string(nil), patterns...)
+		return origRD(ctx, d, goroot, patterns, tags)
+	}
+
+	_, err := captureOutput(t, func() error {
+		return run(context.Background(), []string{
+			"--only", "ARITHMETIC_BASE",
+			"--coverpkg", "testmod,./...",
+			"-w", "1",
+			"-o", filepath.Join(dir, "r.json"),
+			"--cache", filepath.Join(dir, ".gomutants-cache.json"),
+			"testmod",
+		})
+	})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !slices.Contains(gotPatterns, "./...") {
+		t.Errorf("resolveDepsFunc patterns = %v, want --coverpkg entries included", gotPatterns)
+	}
+}

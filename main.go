@@ -233,6 +233,7 @@ var (
 	cacheLoadFunc       = cache.Load
 	cacheSaveFunc       = cache.Save
 	resolveCoverPkgFunc = discover.ResolvePackages
+	resolveDepsFunc     = discover.ResolveDeps
 	goVersionFunc       = runGoVersion
 	goRootFunc          = coverage.GOROOT
 )
@@ -292,6 +293,7 @@ func run(ctx context.Context, args []string) error {
 	}
 
 	mr.resolveCoverageScope(ctx)
+	mr.resolveCacheDeps(ctx)
 
 	if err := mr.makeTempDir(); err != nil {
 		return err

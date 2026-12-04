@@ -21,9 +21,12 @@ import (
 // file regardless of which package declared it. CoveringFiles combines
 // both lookups into the set callers actually hash.
 type TestIndex struct {
-	byName map[string][]string // testName → abs paths of declaring _test.go files
-	byDir  map[string][]string // pkgDir → abs paths of every _test.go in dir
-	srcDir map[string][]string // pkgDir → abs paths of every non-test .go in dir
+	byName   map[string][]string // testName → abs paths of declaring _test.go files
+	byDir    map[string][]string // pkgDir → abs paths of every _test.go in dir
+	srcDir   map[string][]string // pkgDir → abs paths of every non-test .go in dir
+	testDeps map[string][]string // pkgDir → transitive local dependency dirs of pkgDir's tests
+	embeds   map[string][]string // pkgDir → dir-relative production //go:embed file paths
+	depFiles map[string][]string // depDir → abs paths of non-test .go + //go:embed files
 }
 
 // BuildTestIndex parses each _test.go file in pkgDirs and indexes
@@ -130,6 +133,36 @@ func isTestEntryName(name string) bool {
 	return false
 }
 
+// SetDeps attaches each package directory's transitive local test
+// dependencies (testDeps) and production //go:embed paths (embeds).
+// CoveringFiles and PackageFiles include the production .go and embedded
+// files of every dependency directory so edits in intermediate or helper
+// packages invalidate cached verdicts.
+func (ti *TestIndex) SetDeps(testDeps, embeds map[string][]string) {
+	if ti == nil {
+		return
+	}
+	ti.testDeps = testDeps
+	ti.embeds = embeds
+
+	unique := make(map[string]struct{})
+	for _, deps := range testDeps {
+		for _, depDir := range deps {
+			unique[depDir] = struct{}{}
+		}
+	}
+	ti.depFiles = make(map[string][]string, len(unique))
+	for depDir := range unique {
+		// Non-test .go files in depDir (same filter as HashPkgFiles).
+		// ReadDir failure leaves files nil; no separate branch needed.
+		files, _ := goFilesIn([]string{depDir}, true)
+		for _, rel := range embeds[depDir] {
+			files = append(files, filepath.Join(depDir, filepath.FromSlash(rel)))
+		}
+		ti.depFiles[depDir] = files
+	}
+}
+
 // FilesFor returns the test files declaring testName, or nil if the name
 // is unknown. Multiple files are returned when the same name was declared
 // in more than one indexed package.
@@ -220,6 +253,7 @@ func (ti *TestIndex) CoveringFiles(pkgDir string, testNames []string, crossPkg b
 	for _, f := range ti.AllInDir(pkgDir) {
 		add(f)
 	}
+	ti.addDepFiles(pkgDir, pkgDir, add)
 	for _, n := range testNames {
 		for _, f := range ti.FilesFor(n) {
 			add(f)
@@ -230,31 +264,52 @@ func (ti *TestIndex) CoveringFiles(pkgDir string, testNames []string, crossPkg b
 			// point means FilesFor returned a file, which a nil index
 			// never does.
 			if dir := filepath.Dir(f); dir != pkgDir {
-				ti.addWholePackage(dir, add)
+				ti.addWholePackage(dir, pkgDir, add)
 			}
 		}
 	}
 	return files
 }
 
-// PackageFiles returns every indexed file of dir: its test files and its
-// production sources. A package whose whole suite runs for a mutant (see
-// coverage.TestMap.SuitePkgs) decides the verdict through all of them.
+// PackageFiles returns every indexed file of dir: its test files, its
+// production sources, its production //go:embed inputs, and the production
+// sources and embeds of its transitive local test dependencies. A package
+// whose whole suite runs for a mutant (see coverage.TestMap.SuitePkgs)
+// decides the verdict through all of them.
 func (ti *TestIndex) PackageFiles(dir string) []string {
 	var files []string
-	ti.addWholePackage(dir, func(f string) { files = append(files, f) })
+	ti.addWholePackage(dir, dir, func(f string) { files = append(files, f) })
 	return files
 }
 
-// addWholePackage feeds every indexed file of dir — its test files and its
-// production sources both — to add. Split out of CoveringFiles so that
-// method stays within the cognitive-complexity budget: inlined, its two
-// loops sit four levels deep inside the name resolution above.
-func (ti *TestIndex) addWholePackage(dir string, add func(string)) {
+// addWholePackage feeds every indexed file of dir — its test files,
+// production sources, production //go:embed inputs, and transitive local
+// test-dependency files (excluding excludeDir) — to add.
+func (ti *TestIndex) addWholePackage(dir, excludeDir string, add func(string)) {
 	for _, f := range ti.AllInDir(dir) {
 		add(f)
 	}
 	for _, f := range ti.srcDir[dir] {
 		add(f)
+	}
+	for _, rel := range ti.embeds[dir] {
+		add(filepath.Join(dir, filepath.FromSlash(rel)))
+	}
+	ti.addDepFiles(dir, excludeDir, add)
+}
+
+// addDepFiles feeds the production .go and //go:embed files of every
+// transitive local test dependency of ownerDir (excluding excludeDir) to add.
+func (ti *TestIndex) addDepFiles(ownerDir, excludeDir string, add func(string)) {
+	if ti == nil {
+		return
+	}
+	for _, depDir := range ti.testDeps[ownerDir] {
+		if depDir == excludeDir {
+			continue
+		}
+		for _, f := range ti.depFiles[depDir] {
+			add(f)
+		}
 	}
 }

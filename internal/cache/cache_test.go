@@ -471,17 +471,29 @@ func TestLoad_SchemaVersionMismatch(t *testing.T) {
 
 // TestLoad_SchemaVersionPinned hardcodes the current on-disk schema number
 // so that bumping or nudging the SchemaVersion constant without intent is
-// caught: a cache written at literal version 12 must load under the current
-// constant. (Pins SchemaVersion == 12; kills off-by-one mutations of it.)
+// caught: a cache written at literal version 13 must load under the current
+// constant. (Pins SchemaVersion == 13; kills off-by-one mutations of it.)
 func TestLoad_SchemaVersionPinned(t *testing.T) {
-	if SchemaVersion != 12 {
+	if SchemaVersion != 13 {
 		t.Fatalf("SchemaVersion = %d; update this pinned test and the on-disk fixture deliberately", SchemaVersion)
 	}
 	p := filepath.Join(t.TempDir(), "cache.json")
-	mustWrite(t, p, fmt.Sprintf(`{"schema_version":12,"go_module":"%s","tool_version":"%s","entries":[{"rel_file":"x.go","status":"KILLED"}]}`, testModule, testVersion))
+	mustWrite(t, p, fmt.Sprintf(`{"schema_version":13,"go_module":"%s","tool_version":"%s","entries":[{"rel_file":"x.go","status":"KILLED"}]}`, testModule, testVersion))
 	c := Load(p, testModule, testVersion, "", "", "")
 	if len(c.Entries) != 1 {
-		t.Fatalf("a literal-version-12 cache must load under SchemaVersion=12, got %d entries", len(c.Entries))
+		t.Fatalf("a literal-version-13 cache must load under SchemaVersion=13, got %d entries", len(c.Entries))
+	}
+}
+
+// TestLoad_V12CacheRejected pins the v13 bump's reason: v12 keys omitted
+// transitive forward dependencies, so a v12 KILLED or NOT VIABLE entry may
+// be stale after a dependency edit and must be discarded wholesale.
+func TestLoad_V12CacheRejected(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "cache.json")
+	mustWrite(t, p, fmt.Sprintf(`{"schema_version":12,"go_module":"%s","tool_version":"%s","entries":[{"rel_file":"x.go","status":"KILLED"}]}`, testModule, testVersion))
+	c := Load(p, testModule, testVersion, "", "", "")
+	if len(c.Entries) != 0 {
+		t.Fatalf("a v12 cache must be discarded under SchemaVersion=13, got %d entries", len(c.Entries))
 	}
 }
 
@@ -1692,5 +1704,148 @@ func TestInfraErrorCacheBehavior(t *testing.T) {
 	}
 	if got := parseStatus(mutator.StatusInfraError.String()); got != mutator.StatusPending {
 		t.Errorf("parseStatus(%q)=%v, want Pending", mutator.StatusInfraError, got)
+	}
+}
+
+func TestHashPkgFiles_IncludesProdDeps(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	dep := filepath.Join(root, "dep")
+	other := filepath.Join(root, "other")
+	for _, d := range []string{target, dep, other} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(t, filepath.Join(target, "a.go"), "package target\n")
+	mustWrite(t, filepath.Join(dep, "dep.go"), "package dep\nconst V = 1\n")
+	mustWrite(t, filepath.Join(dep, "dep_test.go"), "package dep\n")
+	mustWrite(t, filepath.Join(dep, "data.txt"), "v1\n")
+	mustWrite(t, filepath.Join(other, "other.go"), "package other\n")
+
+	hashWith := func() string {
+		t.Helper()
+		h := NewHasher(nil)
+		h.SetDeps(map[string][]string{target: {dep}}, nil)
+		h.SetEmbedFiles(map[string][]string{dep: {"data.txt"}})
+		v, err := h.HashPkgFiles(target)
+		if err != nil {
+			t.Fatalf("HashPkgFiles: %v", err)
+		}
+		return v
+	}
+
+	base := hashWith()
+
+	// Editing an unrelated package does not change target's pkg_hash.
+	mustWrite(t, filepath.Join(other, "other.go"), "package other // edited\n")
+	if got := hashWith(); got != base {
+		t.Errorf("unrelated package edit changed pkg_hash: %s != %s", got, base)
+	}
+
+	// Editing dep's _test.go does not change target's pkg_hash.
+	mustWrite(t, filepath.Join(dep, "dep_test.go"), "package dep // edited\n")
+	if got := hashWith(); got != base {
+		t.Errorf("dep _test.go edit changed pkg_hash: %s != %s", got, base)
+	}
+
+	// Editing dep's production .go changes target's pkg_hash.
+	mustWrite(t, filepath.Join(dep, "dep.go"), "package dep\nconst V = 2\n")
+	afterDep := hashWith()
+	if afterDep == base {
+		t.Error("dep.go edit did not change pkg_hash")
+	}
+
+	// Editing dep's embedded file changes target's pkg_hash.
+	mustWrite(t, filepath.Join(dep, "data.txt"), "v2\n")
+	if hashWith() == afterDep {
+		t.Error("dep embedded file edit did not change pkg_hash")
+	}
+}
+
+func TestHashCoverageInputs_IncludesExternalDeps(t *testing.T) {
+	dir, pkg := setupCoverageProject(t)
+	dep := filepath.Join(dir, "dep")
+	testDep := filepath.Join(dir, "testdep")
+	for _, d := range []string{dep, testDep} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(t, filepath.Join(dep, "dep.go"), "package dep\nconst V = 1\n")
+	mustWrite(t, filepath.Join(dep, "dep_test.go"), "package dep\n")
+	mustWrite(t, filepath.Join(dep, "data.txt"), "v1\n")
+	mustWrite(t, filepath.Join(testDep, "helper.go"), "package testdep\nconst H = 1\n")
+
+	hashKey := func(pkgDirs []string, prodDeps, testDeps, embeds map[string][]string) (string, error) {
+		h := NewHasher(nil)
+		h.SetDeps(prodDeps, testDeps)
+		h.SetEmbedFiles(embeds)
+		return h.HashCoverageInputs(pkgDirs, dir, "", "", "", "tc", "env")
+	}
+
+	prodDeps := map[string][]string{pkg: {dep}}
+	testDeps := map[string][]string{pkg: {testDep}}
+	embeds := map[string][]string{dep: {"data.txt"}}
+
+	base, err := hashKey([]string{pkg}, prodDeps, testDeps, embeds)
+	if err != nil {
+		t.Fatalf("base: %v", err)
+	}
+
+	// Editing dep_test.go must NOT change the coverage key (dep is external to pkgDirs).
+	mustWrite(t, filepath.Join(dep, "dep_test.go"), "package dep // edited\n")
+	if got, err := hashKey([]string{pkg}, prodDeps, testDeps, embeds); err != nil || got != base {
+		t.Fatalf("dep_test.go edit changed coverage key: got=%s base=%s err=%v", got, base, err)
+	}
+
+	// Editing prod dep's .go MUST change the coverage key.
+	mustWrite(t, filepath.Join(dep, "dep.go"), "package dep\nconst V = 2\n")
+	afterProd, err := hashKey([]string{pkg}, prodDeps, testDeps, embeds)
+	if err != nil || afterProd == base {
+		t.Fatalf("dep.go edit did not change coverage key: got=%s base=%s err=%v", afterProd, base, err)
+	}
+
+	// Editing test dep's .go MUST change the coverage key.
+	mustWrite(t, filepath.Join(testDep, "helper.go"), "package testdep\nconst H = 2\n")
+	afterTestDep, err := hashKey([]string{pkg}, prodDeps, testDeps, embeds)
+	if err != nil || afterTestDep == afterProd {
+		t.Fatalf("testdep helper.go edit did not change coverage key: got=%s prev=%s err=%v", afterTestDep, afterProd, err)
+	}
+
+	// Editing dep's embedded file MUST change the coverage key.
+	mustWrite(t, filepath.Join(dep, "data.txt"), "v2\n")
+	if afterEmbed, err := hashKey([]string{pkg}, prodDeps, testDeps, embeds); err != nil || afterEmbed == afterTestDep {
+		t.Fatalf("dep embedded file edit did not change coverage key: got=%s prev=%s err=%v", afterEmbed, afterTestDep, err)
+	}
+
+	// When dep IS already in pkgDirs, it must not be double-hashed under the dep: section.
+	bothNoDeps, err := hashKey([]string{pkg, dep}, nil, nil, embeds)
+	if err != nil {
+		t.Fatalf("bothNoDeps: %v", err)
+	}
+	bothWithDeps, err := hashKey([]string{pkg, dep}, prodDeps, nil, embeds)
+	if err != nil {
+		t.Fatalf("bothWithDeps: %v", err)
+	}
+	if bothWithDeps != bothNoDeps {
+		t.Errorf("dep already in pkgDirs was double-hashed: with=%s without=%s", bothWithDeps, bothNoDeps)
+	}
+
+	// Missing dep dir propagates error.
+	if _, err := hashKey([]string{pkg}, map[string][]string{pkg: {filepath.Join(dir, "missing")}}, nil, nil); err == nil {
+		t.Error("expected error for missing dep dir")
+	}
+
+	// Unreadable file inside dep dir (a symlink to a nonexistent target) propagates error.
+	badDep := filepath.Join(dir, "baddep")
+	if err := os.Mkdir(badDep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "nope.go"), filepath.Join(badDep, "broken.go")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hashKey([]string{pkg}, map[string][]string{pkg: {badDep}}, nil, nil); err == nil {
+		t.Error("expected error for unreadable dep file")
 	}
 }

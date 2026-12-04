@@ -544,3 +544,152 @@ func TestIncrementalCacheInvalidatesOnExcludedSuiteEdit(t *testing.T) {
 			probe.ID, got.Status, warm.MutantsCached)
 	}
 }
+
+// TestIntegrationCacheInvalidatesOnTransitiveDependencyEdit is a regression
+// test for #141: editing an intermediate package between the mutation target
+// and its covering test suite (with neither the target package nor the
+// covering test package modified) must invalidate cached verdicts rather than
+// replaying a stale KILLED.
+func TestIntegrationCacheInvalidatesOnTransitiveDependencyEdit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"go.mod": "module example.invalid/mutation-dependency\n\ngo 1.26\n",
+		"leaf/value.go": "package leaf\n\n" +
+			"func Eligible(value int) bool {\n\treturn value > 10\n}\n",
+		"adapter/check.go": "package adapter\n\n" +
+			"import \"example.invalid/mutation-dependency/leaf\"\n\n" +
+			"func Check(value int) bool {\n\treturn leaf.Eligible(value)\n}\n",
+		"consumer/check_test.go": "package consumer\n\n" +
+			"import (\n\t\"testing\"\n\n\t\"example.invalid/mutation-dependency/adapter\"\n)\n\n" +
+			"func TestBoundary(t *testing.T) {\n" +
+			"\tif adapter.Check(10) || !adapter.Check(11) {\n" +
+			"\t\tt.Fatal(\"incorrect boundary\")\n" +
+			"\t}\n}\n",
+		"unrelated/other.go": "package unrelated\n\nfunc Value() int { return 1 }\n",
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cachePath := filepath.Join(dir, ".gomutants-cache.json")
+	reportPath := filepath.Join(dir, "report.json")
+	args := []string{
+		"--integration",
+		"-w", "2",
+		"--only", "CONDITIONALS_BOUNDARY",
+		"--exclude-calls-defaults=false",
+		"-cache", cachePath,
+		"-o", reportPath,
+		"./leaf",
+	}
+
+	cold := runInDir(t, dir, args)
+	const probeID = "leaf/value.go:Eligible:CONDITIONALS_BOUNDARY#1"
+	probe := findMutationByID(t, cold, probeID)
+	if probe.Status != mutator.StatusKilled.String() {
+		t.Fatalf("cold run: %s status=%s, want KILLED", probeID, probe.Status)
+	}
+
+	// Editing an unrelated package must preserve cache reuse.
+	editedUnrelated := "package unrelated\n\nfunc Value() int { return 2 }\n"
+	if err := os.WriteFile(filepath.Join(dir, "unrelated", "other.go"), []byte(editedUnrelated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unrelatedWarm := runInDir(t, dir, args)
+	if unrelatedWarm.MutantsCached != 1 {
+		t.Errorf("warm run after unrelated edit: cached=%d, want 1", unrelatedWarm.MutantsCached)
+	}
+
+	// Edit ONLY adapter/check.go so leaf's `> → >=` boundary mutant now
+	// survives while leaf and consumer remain byte-identical.
+	editedAdapter := "package adapter\n\n" +
+		"import \"example.invalid/mutation-dependency/leaf\"\n\n" +
+		"func Check(value int) bool {\n\treturn leaf.Eligible(value) && value != 10\n}\n"
+	if err := os.WriteFile(filepath.Join(dir, "adapter", "check.go"), []byte(editedAdapter), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	warm := runInDir(t, dir, args)
+	got := findMutationByID(t, warm, probeID)
+	if warm.MutantsCached != 0 {
+		t.Errorf("warm run: cached=%d, want 0 after intermediate dependency edit", warm.MutantsCached)
+	}
+	if got.Status != mutator.StatusLived.String() {
+		t.Errorf("warm run: %s status=%s (cached=%d), want LIVED", probeID, got.Status, warm.MutantsCached)
+	}
+}
+
+// TestIntegrationCacheInvalidatesNotViableOnDependencyEdit is a regression
+// test for #141: editing an imported package so a previously non-compiling
+// mutant becomes compilable must invalidate cached NOT VIABLE verdicts.
+func TestIntegrationCacheInvalidatesNotViableOnDependencyEdit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"go.mod": "module example.invalid/not-viable-dependency\n\ngo 1.26\n",
+		"dep/dep.go": "package dep\n\n" +
+			"func Value() string {\n\treturn \"a\"\n}\n",
+		"target/combine.go": "package target\n\n" +
+			"import \"example.invalid/not-viable-dependency/dep\"\n\n" +
+			"func Combine() any {\n\treturn dep.Value() + dep.Value()\n}\n",
+		"target/combine_test.go": "package target\n\n" +
+			"import (\n\t\"testing\"\n\n\t\"example.invalid/not-viable-dependency/dep\"\n)\n\n" +
+			"func TestCombine(t *testing.T) {\n" +
+			"\tif Combine() != dep.Value()+dep.Value() {\n" +
+			"\t\tt.Fatal(\"unexpected result\")\n" +
+			"\t}\n}\n",
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cachePath := filepath.Join(dir, ".gomutants-cache.json")
+	reportPath := filepath.Join(dir, "report.json")
+	args := []string{
+		"-w", "2",
+		"--only", "ARITHMETIC_BASE",
+		"--exclude-calls-defaults=false",
+		"-cache", cachePath,
+		"-o", reportPath,
+		"./target",
+	}
+
+	cold := runInDir(t, dir, args)
+	probe := findArithmeticMutation(t, cold, "combine.go")
+	if probe.Status != mutator.StatusNotViable.String() {
+		t.Fatalf("cold run: %s status=%s, want NOT VIABLE", probe.ID, probe.Status)
+	}
+
+	// Edit ONLY dep/dep.go so `+ → -` now compiles and is killed by the
+	// unchanged test in target.
+	editedDep := "package dep\n\nfunc Value() int {\n\treturn 1\n}\n"
+	if err := os.WriteFile(filepath.Join(dir, "dep", "dep.go"), []byte(editedDep), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	warm := runInDir(t, dir, args)
+	got := findMutationByID(t, warm, probe.ID)
+	if warm.MutantsCached != 0 {
+		t.Errorf("warm run: cached=%d, want 0 after imported dependency edit", warm.MutantsCached)
+	}
+	if got.Status != mutator.StatusKilled.String() {
+		t.Errorf("warm run: %s status=%s (cached=%d), want KILLED", probe.ID, got.Status, warm.MutantsCached)
+	}
+}
