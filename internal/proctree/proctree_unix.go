@@ -7,8 +7,7 @@ import (
 	"syscall"
 )
 
-// syscallKillFunc is the kill killTreeOnCancel sends the group; a var so a
-// test can make it fail.
+// syscallKillFunc is the kill Kill sends the group; a var so tests can make it fail.
 var syscallKillFunc = syscall.Kill
 
 // killTreeOnCancel starts cmd in a process group of its own and, when its
@@ -19,19 +18,25 @@ func killTreeOnCancel(cmd *exec.Cmd) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Setpgid = true
-	cmd.Cancel = func() error {
-		// On macOS the child joins its group only after fork, so just
-		// after Start the group may not exist yet: kill cmd alone then.
-		if syscallKillFunc(-cmd.Process.Pid, syscall.SIGKILL) != nil {
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
+	cmd.Cancel = func() error { return Kill(cmd) }
 }
 
-// FailGroupKillForTesting makes the group kill of a Bound command's cancel
-// fail, as it can on macOS just after Start, so the cancel kills the
-// command alone, until restore is called.
+// Kill sends SIGKILL to cmd's entire process group, falling back to killing
+// cmd alone when the group cannot be signalled (e.g. on macOS just after Start,
+// before the child joins its group).
+func Kill(cmd *exec.Cmd) error {
+	if cmd.Process == nil {
+		return nil
+	}
+	if syscallKillFunc(-cmd.Process.Pid, syscall.SIGKILL) != nil {
+		return cmd.Process.Kill()
+	}
+	return nil
+}
+
+// FailGroupKillForTesting makes the group kill fail, as it can on macOS just
+// after Start, so Kill falls back to killing the command alone, until restore
+// is called.
 func FailGroupKillForTesting() (restore func()) {
 	orig := syscallKillFunc
 	syscallKillFunc = func(int, syscall.Signal) error { return syscall.ESRCH }

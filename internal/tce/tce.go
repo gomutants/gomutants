@@ -27,27 +27,23 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"sync"
 
 	"github.com/gomutants/gomutants/internal/mutator"
 	"github.com/gomutants/gomutants/internal/patch"
+	"github.com/gomutants/gomutants/internal/proctree"
 )
 
-// execCommandContext, writeFileFunc, and marshalFunc are package-level
-// indirections to exec.CommandContext, os.WriteFile, and json.Marshal so
-// tests can drive the subprocess and I/O failure paths without contriving
-// filesystem or PATH state. Mirrors the runner/cache packages.
+// execCommandContext and writeOverlayFunc are package-level indirections so
+// tests can drive subprocess and I/O failure paths cleanly.
 var (
 	execCommandContext = exec.CommandContext
-	writeFileFunc      = os.WriteFile
-	marshalFunc        = json.Marshal
+	writeOverlayFunc   = patch.WriteOverlay
 )
 
 // Detector memoizes per-package reference assembly hashes and checks
@@ -122,11 +118,7 @@ func (d *Detector) Check(ctx context.Context, m mutator.Mutant, tmpSrcPath, over
 	if err != nil {
 		return false, err
 	}
-	// gomutants:disable-next-line INTEGER_INCREMENT,INTEGER_DECREMENT reason="the mode of this throwaway temp source is observably irrelevant: it is written and then immediately read back by `go build -overlay` in the same process/user, so any owner-readable bits behave identically"
-	if err := writeFileFunc(tmpSrcPath, patched, 0o644); err != nil {
-		return false, err
-	}
-	if err := writeOverlay(overlayPath, m.File, tmpSrcPath); err != nil {
+	if err := writeOverlayFunc(tmpSrcPath, overlayPath, m.File, patched); err != nil {
 		return false, err
 	}
 	ref, err := d.referenceHash(ctx, m.Pkg)
@@ -145,10 +137,9 @@ func (d *Detector) Check(ctx context.Context, m mutator.Mutant, tmpSrcPath, over
 func (d *Detector) compileHash(ctx context.Context, importPath, overlayPath string) (string, error) {
 	cmd := execCommandContext(ctx, "go", buildArgs(importPath, overlayPath, d.tags)...)
 	cmd.Dir = d.projectDir
+	proctree.Bound(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	// gomutants:disable-next-line STATEMENT_REMOVE reason="a nil cmd.Stdout is already connected to the null device by os/exec, and `go build -S` emits assembly to stderr (stdout stays empty), so dropping this discard is observably identical"
-	cmd.Stdout = io.Discard
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("tce: go build -S %s: %w\n%s", importPath, err, stderr.String())
 	}
@@ -171,13 +162,7 @@ func buildArgs(importPath, overlayPath, tags string) []string {
 }
 
 // normalizeAsm hashes the `-S` assembly after dropping the single
-// `# <importpath>` package-header line and trailing whitespace. The header
-// is identical between the original and the mutant builds of the same
-// package, so stripping it is purely defensive against incidental churn —
-// and anchoring on the *exact* header (rather than any '#'-prefixed line)
-// keeps every signal-bearing line in the hash, including data dumps that
-// could legitimately begin with '#'. The file:line refs, symbol hashes, and
-// object byte dumps that encode real differences are all kept.
+// `# <importpath>` package-header line and trailing whitespace.
 func normalizeAsm(b []byte, importPath string) string {
 	header := append([]byte("# "), importPath...)
 	h := sha256.New()
@@ -192,30 +177,6 @@ func normalizeAsm(b []byte, importPath string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// overlay is the JSON structure for `go build -overlay`, mirroring the
-// shape the runner uses for `go test -overlay`.
-type overlay struct {
-	Replace map[string]string `json:"Replace"`
-}
-
-func writeOverlay(path, srcAbs, tmpSrc string) error {
-	b, err := marshalFunc(overlay{Replace: map[string]string{srcAbs: tmpSrc}})
-	if err != nil {
-		return err
-	}
-	// gomutants:disable-next-line INTEGER_INCREMENT,INTEGER_DECREMENT reason="overlay temp-file mode is observably irrelevant; it is read back by `go build -overlay` in the same process, so any owner-readable bits behave identically"
-	return writeFileFunc(path, b, 0o644)
-}
-
-// runShared bundles the per-run state every worker goroutine reads, so the
-// worker helpers stay below a sane parameter count.
-type runShared struct {
-	mutants  []mutator.Mutant
-	work     <-chan int
-	onResult func(mutator.Mutant)
-	outMu    *sync.Mutex // serializes the status write + onResult (and its reads)
-}
-
 // Run checks every StatusLived mutant for compiler equivalence in
 // parallel, flipping matches to StatusEquivalent in place and returning
 // how many it flipped. Mutants that error or aren't equivalent stay LIVED.
@@ -223,38 +184,52 @@ type runShared struct {
 // the status writes so a non-concurrent sink that reads the whole slice
 // (e.g. a cache checkpoint) is safe. Honors ctx cancellation.
 func (d *Detector) Run(ctx context.Context, mutants []mutator.Mutant, workers int, tmpDir string, onResult func(mutator.Mutant)) int {
-	lived := collectLived(mutants)
-	// No early return for an empty `lived`: the loop below feeds an empty
-	// work channel, so the workers spawn and exit immediately — keeping a
-	// guard here only adds a mutation-equivalent fast path.
-	//
+	var lived []int
+	for i := range mutants {
+		if mutants[i].Status == mutator.StatusLived {
+			lived = append(lived, i)
+		}
+	}
 	// Sort by (Pkg, File, StartOffset) so consecutive survivors share the
 	// per-package reference compile and the dependency build cache.
-	sort.SliceStable(lived, func(a, b int) bool {
-		return mutantLess(mutants[lived[a]], mutants[lived[b]])
+	slices.SortStableFunc(lived, func(a, b int) int {
+		return mutator.CompareMutant(mutants[a], mutants[b])
 	})
 
 	// gomutants:disable-next-line INTEGER_INCREMENT reason="raising the floor from 1 to 2 still clamps to a worker count >=1 that processes the same survivors, so it's observably equivalent; the killable decrement (floor 0 → no workers) is pinned by the workers=0 test"
 	workers = max(1, workers)
 	work := make(chan int, len(lived))
-	rs := &runShared{mutants: mutants, work: work, onResult: onResult, outMu: &sync.Mutex{}}
+	for _, idx := range lived {
+		work <- idx
+	}
+	close(work)
 
-	var wg sync.WaitGroup
+	var (
+		outMu sync.Mutex
+		wg    sync.WaitGroup
+	)
 	for w := range workers {
 		tmpSrc := filepath.Join(tmpDir, fmt.Sprintf("tce-%d.go", w))
 		overlayPath := filepath.Join(tmpDir, fmt.Sprintf("tce-overlay-%d.json", w))
 		wg.Go(func() {
-			d.worker(ctx, rs, tmpSrc, overlayPath)
+			for idx := range work {
+				if ctx.Err() != nil {
+					return
+				}
+				eq, _ := d.Check(ctx, mutants[idx], tmpSrc, overlayPath)
+				outMu.Lock()
+				if eq {
+					mutants[idx].Status = mutator.StatusEquivalent
+				}
+				if onResult != nil {
+					onResult(mutants[idx])
+				}
+				outMu.Unlock()
+			}
 		})
 	}
-	for _, idx := range lived {
-		work <- idx // buffered to len(lived); never blocks
-	}
-	close(work)
 	wg.Wait()
 
-	// Count the flips here (over the survivor indices only) so the caller
-	// doesn't re-scan the whole mutants slice for the same number.
 	equivalent := 0
 	for _, idx := range lived {
 		if mutants[idx].Status == mutator.StatusEquivalent {
@@ -262,61 +237,4 @@ func (d *Detector) Run(ctx context.Context, mutants []mutator.Mutant, workers in
 		}
 	}
 	return equivalent
-}
-
-// collectLived returns the indices of the StatusLived mutants.
-func collectLived(mutants []mutator.Mutant) []int {
-	var lived []int
-	for i := range mutants {
-		if mutants[i].Status == mutator.StatusLived {
-			lived = append(lived, i)
-		}
-	}
-	return lived
-}
-
-// worker drains the work channel, checking each survivor for equivalence
-// until the channel closes or ctx is cancelled.
-func (d *Detector) worker(ctx context.Context, rs *runShared, tmpSrc, overlayPath string) {
-	for idx := range rs.work {
-		if ctx.Err() != nil {
-			return
-		}
-		d.checkAndReport(ctx, rs, idx, tmpSrc, overlayPath)
-	}
-}
-
-// checkAndReport flips an equivalent survivor to StatusEquivalent and then
-// reports it via onResult. The compile (Check) runs unlocked, but the
-// status write and onResult are both held under outMu: a non-nil onResult
-// (e.g. a cache checkpoint) reads the whole mutants slice, so every worker's
-// Status write must take the same lock to stay race-free with that reader.
-func (d *Detector) checkAndReport(ctx context.Context, rs *runShared, idx int, tmpSrc, overlayPath string) {
-	eq, err := d.Check(ctx, rs.mutants[idx], tmpSrc, overlayPath)
-	rs.outMu.Lock()
-	if err == nil && eq {
-		rs.mutants[idx].Status = mutator.StatusEquivalent
-	}
-	if rs.onResult != nil {
-		rs.onResult(rs.mutants[idx])
-	}
-	rs.outMu.Unlock()
-}
-
-// mutantLess orders mutants by (Pkg, File, StartOffset). Paired `<`/`>`
-// comparisons keep each boundary observable to the mutation tester.
-func mutantLess(a, b mutator.Mutant) bool {
-	if a.Pkg < b.Pkg {
-		return true
-	}
-	if a.Pkg > b.Pkg {
-		return false
-	}
-	if a.File < b.File {
-		return true
-	}
-	if a.File > b.File {
-		return false
-	}
-	return a.StartOffset < b.StartOffset
 }

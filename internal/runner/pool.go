@@ -8,32 +8,30 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/gomutants/gomutants/internal/coverage"
 	"github.com/gomutants/gomutants/internal/mutator"
+	"github.com/gomutants/gomutants/internal/proctree"
 )
 
 // ResultCallback is called for each completed mutant.
 type ResultCallback func(m mutator.Mutant)
 
 // ExecOpts bundles the inner `go test` knobs forwarded to each worker:
-// TestCPU (0 omits -cpu, letting go test default to GOMAXPROCS), Tags
-// (empty omits -tags), TestFlags (user-supplied flags appended verbatim;
-// nil appends nothing), GOROOT (the toolchain's, put first on PATH for
-// every test binary as `go test` does; empty leaves PATH alone), and
-// MemoryCap (the memory cap of each build and test run in bytes, see
-// Worker.memCap; 0 keeps config.DefaultMemoryCap, config.NoMemoryCap
-// turns it off).
-// Grouped into one struct so NewPool stays within a sane parameter count.
+// TestCPU (0 omits -cpu), Tags (empty omits -tags), TestFlags (user-supplied
+// flags appended verbatim), GOROOT (prepended to PATH for test binaries),
+// MemoryCap (per-command RSS cap in bytes; 0 defaults to config.DefaultMemoryCap,
+// config.NoMemoryCap disables it), and Short (adds -short ahead of TestFlags).
 type ExecOpts struct {
 	TestCPU   int
 	Tags      string
 	TestFlags []string
 	GOROOT    string
 	MemoryCap int64
+	Short     bool
 }
 
 // Pool coordinates parallel mutation testing.
@@ -48,10 +46,7 @@ type Pool struct {
 }
 
 // childGOMAXPROCSFor returns the GOMAXPROCS cap for each child `go test`
-// when running with the given outer worker count. Goal: spread NumCPU cores
-// across workers so the host doesn't oversubscribe (50 threads on a 10-core
-// machine when each worker spawns a parallel-compiling subprocess).
-// Returns 0 (= inherit) when there's only one worker — no contention to fix.
+// when running with the given outer worker count (0 = inherit for 1 worker).
 func childGOMAXPROCSFor(workers int) int {
 	if workers <= 1 {
 		return 0
@@ -59,9 +54,10 @@ func childGOMAXPROCSFor(workers int) int {
 	return max(1, runtime.NumCPU()/workers)
 }
 
-// NewPool creates a worker pool. See ExecOpts for the inner `go test`
-// knobs (TestCPU, Tags).
+// NewPool creates a worker pool. Short is automatically enabled when
+// GOMUTANTS_TEST_SHORT=1 is set in the environment.
 func NewPool(workers int, exec ExecOpts, policy TimeoutPolicy, tmpDir string, srcCache map[string][]byte, projectDir string, testMap *coverage.TestMap) *Pool {
+	exec.Short = exec.Short || ShortFlagFromEnv()
 	return &Pool{
 		workers:    workers,
 		exec:       exec,
@@ -73,107 +69,64 @@ func NewPool(workers int, exec ExecOpts, policy TimeoutPolicy, tmpDir string, sr
 	}
 }
 
-// Run tests all pending mutants in parallel, calling onResult for each
-// completion. Mutant statuses are updated in place on the input slice.
+// Run tests all pending mutants in parallel, updating mutants in place and
+// calling onResult serially for each completion (safe for non-concurrent
+// checkpoint readers scanning mutants).
 func (p *Pool) Run(ctx context.Context, mutants []mutator.Mutant, onResult ResultCallback) {
-	// A run starts with a healthy RSS probe. Every monitor of an earlier Run
-	// has exited by now, so nothing can race this.
-	resetRSSProbe()
-
-	// Filter to only pending mutants.
 	var pending []int
 	for i, m := range mutants {
 		if m.Status == mutator.StatusPending {
 			pending = append(pending, i)
 		}
 	}
-
 	if len(pending) == 0 {
 		return
 	}
 
-	// EXP4: sort pending mutants by (Pkg, File, StartOffset) so consecutive
-	// mutants on the work channel target the same package + file. The first
-	// mutant in a package pays the cold compile; subsequent ones in that
-	// package hit the build cache for deps + stdlib.
-	sort.SliceStable(pending, func(a, b int) bool {
-		return mutantLess(mutants[pending[a]], mutants[pending[b]])
+	// Group by (Pkg, File, StartOffset) so consecutive mutants share the Go
+	// build cache for dependencies and stdlib.
+	slices.SortStableFunc(pending, func(a, b int) int {
+		return mutator.CompareMutant(mutants[a], mutants[b])
 	})
 
-	work := make(chan int, len(pending))
-	results := make(chan mutator.Mutant, len(pending))
-
-	workers := p.createWorkers()
-
-	// If no worker could be created, abort cleanly rather than deadlocking
-	// on a feeder blocked forever sending into `work` with no readers.
+	workers := p.createWorkers(newRSSMonitor())
 	if len(workers) == 0 {
 		fmt.Fprintln(os.Stderr, "gomutants: no workers could be started; no mutant could be tested")
 		failPending(mutants, pending, onResult)
 		return
 	}
 
-	var wg sync.WaitGroup
+	work := make(chan int, len(pending))
+	for _, idx := range pending {
+		work <- idx
+	}
+	close(work)
+
+	var (
+		outMu sync.Mutex
+		wg    sync.WaitGroup
+	)
 	for _, w := range workers {
-		wg.Add(1)
-		go func(w *Worker) {
-			defer wg.Done()
+		wg.Go(func() {
 			for idx := range work {
 				if ctx.Err() != nil {
 					return
 				}
 				result := w.Test(ctx, mutants[idx])
-				results <- result
+				outMu.Lock()
+				mutants[idx] = result
+				if onResult != nil {
+					onResult(result)
+				}
+				outMu.Unlock()
 			}
-		}(w)
+		})
 	}
-
-	// Feed work.
-	go func() {
-		defer close(work)
-		for _, idx := range pending {
-			select {
-			case work <- idx:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
-	// Collect results.
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	// Build ID → index lookup so we don't rely on IDs being a dense
-	// 1-based contiguous range. Future filter steps that drop mutants
-	// before Pool won't silently corrupt results with an off-by-one.
-	idToIdx := make(map[int]int, len(mutants))
-	for i, m := range mutants {
-		idToIdx[m.ID] = i
-	}
-
-	for result := range results {
-		if idx, ok := idToIdx[result.ID]; ok {
-			mutants[idx] = result
-		}
-		if onResult != nil {
-			onResult(result)
-		}
-	}
+	wg.Wait()
 }
 
-// failPending marks every still-pending mutant as an infrastructure error and
-// reports it through onResult, for the case where the run could not start at
-// all. Leaving them Pending is what makes a dead host look like a clean run:
-// Pending falls into no bucket in the report, so the count is invisible, the
-// stderr warning never fires, and the thresholds are evaluated over whatever
-// the cache happened to supply — a green gate on a run that tested nothing.
-//
-// InfraError rather than NotViable because the mutants themselves were never
-// in question: gomutants could not stage its own scratch files. NotViable is
-// cacheable and would freeze that verdict into the next run.
+// failPending marks every pending mutant as StatusInfraError when no workers
+// could be created, so they are reported rather than silently vanishing.
 func failPending(mutants []mutator.Mutant, pending []int, onResult ResultCallback) {
 	for _, idx := range pending {
 		mutants[idx].Status = mutator.StatusInfraError
@@ -183,36 +136,28 @@ func failPending(mutants []mutator.Mutant, pending []int, onResult ResultCallbac
 	}
 }
 
-// createWorkers spins up p.workers workers, logs and skips ones that fail
-// to construct, and applies the per-worker GOMAXPROCS cap. Extracted from
-// Run so the loop can be unit-tested directly: with a stub
-// newWorkerFunc, the test sees how many workers were created and what
-// childGOMAXPROCS each ended up with — neither of which is observable
-// through the pool's mutant return value. The workers share one read of
-// the arguments their test binaries are run with (see binArgsCache), and
-// each package's memory cap (see suiteCaps), whose base is
-// ExecOpts.MemoryCap.
-func (p *Pool) createWorkers() []*Worker {
+// createWorkers builds up to p.workers workers sharing one binArgsCache,
+// suiteCaps, and rssMonitor. When p.testMap already resolved test-binary
+// arguments, binArgsCache is pre-seeded to avoid a redundant `go test -n`.
+func (p *Pool) createWorkers(mon *rssMonitor) []*Worker {
 	workers := make([]*Worker, 0, p.workers)
-	cap := childGOMAXPROCSFor(p.workers)
+	gomax := childGOMAXPROCSFor(p.workers)
 	binArgs := &binArgsCache{}
+	if args, ok := p.testMap.TestArgs(); ok {
+		binArgs.args = append([]string{"-test.paniconexit0", "-test.failfast=true"}, args...)
+		binArgs.read = true
+	}
 	caps := &suiteCaps{}
 	for i := range p.workers {
-		w, err := newWorkerFunc(i, p.tmpDir, p.policy, p.srcCache, p.projectDir, p.testMap)
+		w, err := newWorkerFunc(i, p.exec, p.tmpDir, p.policy, p.srcCache, p.projectDir, p.testMap)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "gomutants: NewWorker %d failed: %v\n", i, err)
 			continue
 		}
-		w.childGOMAXPROCS = cap
-		w.testCPU = p.exec.TestCPU
-		w.tags = p.exec.Tags
-		w.goroot = p.exec.GOROOT
-		w.testFlags = p.exec.TestFlags
+		w.childGOMAXPROCS = gomax
 		w.binArgs = binArgs
 		w.suiteCaps = caps
-		if p.exec.MemoryCap != 0 {
-			w.memCap = p.exec.MemoryCap
-		}
+		w.rss = mon
 		workers = append(workers, w)
 	}
 	return workers
@@ -221,40 +166,9 @@ func (p *Pool) createWorkers() []*Worker {
 // newWorkerFunc is the constructor used by createWorkers; swappable for tests.
 var newWorkerFunc = NewWorker
 
-// mutantLess orders mutants by (Pkg, File, StartOffset) using paired `<`/`>`
-// comparisons so each `<` mutation flips behavior on the equality path. A
-// guarded `if a != b { return a < b }` would render `<` ↔ `<=` mutations
-// equivalent because the guard rules out the only case where the boundary
-// matters.
-func mutantLess(a, b mutator.Mutant) bool {
-	if a.Pkg < b.Pkg {
-		return true
-	}
-	if a.Pkg > b.Pkg {
-		return false
-	}
-	if a.File < b.File {
-		return true
-	}
-	if a.File > b.File {
-		return false
-	}
-	return a.StartOffset < b.StartOffset
-}
-
 // MeasureBaseline runs the test suite once to determine baseline duration.
-// testFlags are the user's --test-flags, forwarded here too so the baseline
-// measures the same work the per-mutant runs will do — otherwise a
-// `-short`-ed mutation run would be sized against a full-cost baseline.
-//
-// They land *after* the package arguments. `go test` keeps parsing its
-// own flags past one it does not recognize, but that first unrecognized
-// flag marks the package list as already seen, so any package name after
-// it is no longer read as a package — it is forwarded to the test binary
-// as a positional argument and `go test` falls back to `.`. A test-binary
-// flag (`-rapid.checks=N`) ahead of the packages therefore measures the
-// working directory instead of them. See Worker.buildArgs for the same
-// ordering on the mutant builds.
+// testFlags land after packages so unrecognized test-binary flags don't demote
+// package names to positional arguments (issue #75).
 func MeasureBaseline(ctx context.Context, projectDir string, packages []string, tags string, testFlags []string) (time.Duration, error) {
 	args := []string{"test", "-count=1"}
 	if tags != "" {
@@ -264,10 +178,10 @@ func MeasureBaseline(ctx context.Context, projectDir string, packages []string, 
 	args = append(args, testFlags...)
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = projectDir
+	proctree.Bound(cmd)
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	cmd.Stdout = nil
 
 	start := time.Now()
 	if err := cmd.Run(); err != nil {
@@ -276,16 +190,8 @@ func MeasureBaseline(ctx context.Context, projectDir string, packages []string, 
 	return time.Since(start), nil
 }
 
-// RunCoverage runs go test with coverage and returns the profile path.
-// testFlags are the user's --test-flags. Forwarding them here keeps the
-// profile consistent with what the per-mutant runs execute: a test that
-// `-short` skips must not be recorded as covering, or every mutant on its
-// lines would be reported as a survivor instead of NOT_COVERED.
-//
-// As in MeasureBaseline, the flags land after the package arguments so
-// that an unrecognized one cannot demote them to positional arguments for
-// the test binary — which here would profile the working directory and
-// report every mutant NOT_COVERED.
+// RunCoverage runs `go test -coverprofile` and returns the profile path.
+// testFlags land after packages (issue #75).
 func RunCoverage(ctx context.Context, projectDir string, packages []string, coverPkg, tags string, tmpDir string, testFlags []string) (string, error) {
 	profilePath := filepath.Join(tmpDir, "coverage.out")
 
@@ -301,14 +207,14 @@ func RunCoverage(ctx context.Context, projectDir string, packages []string, cove
 
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = projectDir
+	proctree.Bound(cmd)
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	cmd.Stdout = os.Stderr // Show test output.
+	cmd.Stdout = os.Stderr
 
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("coverage run failed: %w\n%s", err, stderr.String())
 	}
-
 	return profilePath, nil
 }

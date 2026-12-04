@@ -1794,7 +1794,7 @@ func TestRunBuildTestMapWarnings(t *testing.T) {
 	origBuild := buildTestMapFunc
 	defer func() { buildTestMapFunc = origBuild }()
 	buildTestMapFunc = func(context.Context, string, []string, coverage.BuildOptions) (*coverage.TestMap, error) {
-		return coverage.NewTestMapForTesting(nil, nil).WithWarningsForTesting("first lost", "second lost"), nil
+		return coverage.NewTestMapForTesting(coverage.TestMapFixture{Warnings: []string{"first lost", "second lost"}}), nil
 	}
 
 	var out, errBuf bytes.Buffer
@@ -1883,7 +1883,7 @@ func TestRunMutantsInterrupted(t *testing.T) {
 	// The interrupt lands as the map is done, so no worker starts a mutant.
 	buildTestMapFunc = func(context.Context, string, []string, coverage.BuildOptions) (*coverage.TestMap, error) {
 		cancel()
-		return coverage.NewTestMapForTesting(nil, nil), nil
+		return coverage.NewTestMapForTesting(coverage.TestMapFixture{}), nil
 	}
 
 	var out, errBuf bytes.Buffer
@@ -2115,7 +2115,7 @@ func TestPendingLines(t *testing.T) {
 		{CoverageFile: "m/a.go", Line: 7, Status: mutator.StatusNotCovered},
 		{CoverageFile: "m/b.go", Line: 9, Status: mutator.StatusPending},
 	})
-	want := map[string]bool{coverage.LineKey("m/a.go", 3): true, coverage.LineKey("m/b.go", 9): true}
+	want := map[coverage.LinePos]bool{{File: "m/a.go", Line: 3}: true, {File: "m/b.go", Line: 9}: true}
 	if !maps.Equal(got, want) {
 		t.Errorf("pendingLines = %v, want %v", got, want)
 	}

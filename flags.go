@@ -77,7 +77,7 @@ func parseConfigFlags(args []string, cfg *config.Config, o *cliOptions, out io.W
 	fs.StringVar(&cfg.CoverPkg, "coverpkg", cfg.CoverPkg, "coverage package pattern")
 	// The back-quoted `size` is the value placeholder; see the
 	// --test-flags comment below for why it must come first.
-	fs.StringVar(&cfg.MemoryCap, "memory-cap", cfg.MemoryCap, "memory cap: a mutant's build or test run whose process group uses more than this `size` (MiB or GiB, from 64MiB to 1024GiB, e.g. 4GiB, 3072MiB) is killed, and its mutant reads TIMED OUT, or INFRA ERROR if its package's build needs more than it, or its tests more than 4x it, without any mutant; off disables it (default: 2GiB). A package whose tests go over it without any mutant gets up to 4x it for its test runs. The coverage, per-test coverage-map, baseline and --detect-equivalent runs aren't capped. No effect on Windows")
+	fs.StringVar(&cfg.MemoryCap, "memory-cap", cfg.MemoryCap, "memory cap: a mutant's build or test run whose process group uses more than this `size` (MiB or GiB, from 64MiB to 1024GiB, e.g. 4GiB, 3072MiB) is killed — builds read INFRA ERROR, test runs read TIMED OUT (or INFRA ERROR if its tests need more than 4x it without any mutant); off disables it (default: 2GiB). A package whose tests go over it without any mutant gets up to 4x it for its test runs. The coverage, per-test coverage-map, baseline and --detect-equivalent runs aren't capped. No effect on Windows")
 	fs.StringVar(&cfg.Tags, "tags", cfg.Tags, "comma-separated build tags forwarded as -tags to the inner go list/go test (gremlins-compat)")
 	// fs.Func rather than StringVar so repeated --test-flags accumulate
 	// instead of the last one silently winning; a user building the value

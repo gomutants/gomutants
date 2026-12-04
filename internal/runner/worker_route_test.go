@@ -13,11 +13,10 @@ import (
 	"github.com/gomutants/gomutants/internal/mutator"
 )
 
-// routeMap builds a TestMap whose index routes one position to the given
-// (pkg, name) references.
-func routeMap(fileLine string, refs ...coverage.TestRef) *coverage.TestMap {
-	return coverage.NewTestMapForTesting(nil, map[string][]coverage.TestRef{
-		fileLine: refs,
+// routeMap builds a TestMap whose index routes one position to refs.
+func routeMap(pos coverage.LinePos, refs ...coverage.TestRef) *coverage.TestMap {
+	return coverage.NewTestMapForTesting(coverage.TestMapFixture{
+		Index: map[coverage.LinePos][]coverage.TestRef{pos: refs},
 	})
 }
 
@@ -32,24 +31,12 @@ func runArg(args []string) (string, bool) {
 	return "", false
 }
 
-// routedInvocations returns the per-package runs of m's routed run (see
-// Worker.Test).
-func (w *Worker) routedInvocations(m mutator.Mutant) []pkgRun {
-	return invocations(w.routeGroups(m), m.Pkg)
-}
-
-// recheckInvocations returns the per-package runs of m's re-check (see
-// Worker.Test), empty when it has none.
-func (w *Worker) recheckInvocations(m mutator.Mutant) []pkgRun {
-	return invocations(w.recheckGroups(m, w.routeGroups(m)), m.Pkg)
-}
-
 // invocationsFor builds a worker around tm and returns the per-package
 // runs it routes for a mutant in ownPkg at f.go:1.
 func invocationsFor(t *testing.T, tm *coverage.TestMap, ownPkg string) []pkgRun {
 	t.Helper()
 	w := &Worker{testMap: tm}
-	return w.routedInvocations(mutator.Mutant{Pkg: ownPkg, CoverageFile: "f.go", Line: 1})
+	return w.routeRuns(mutator.Mutant{Pkg: ownPkg, CoverageFile: "f.go", Line: 1})
 }
 
 // checkInvocation asserts that run i targets wantPkg and passes its binary
@@ -87,14 +74,14 @@ func TestRoutedInvocations(t *testing.T) {
 	}{
 		{
 			name:     "same package, one invocation",
-			tm:       routeMap("f.go:1", coverage.TestRef{Pkg: calc, Name: "TestA"}),
+			tm:       routeMap(coverage.LinePos{File: "f.go", Line: 1}, coverage.TestRef{Pkg: calc, Name: "TestA"}),
 			ownPkg:   calc,
 			wantPkgs: []string{calc},
 			wantRuns: []string{"-test.run=^(TestA)$"},
 		},
 		{
 			name: "cross package orders own first",
-			tm: routeMap("f.go:1",
+			tm: routeMap(coverage.LinePos{File: "f.go", Line: 1},
 				coverage.TestRef{Pkg: app, Name: "TestApp"},
 				coverage.TestRef{Pkg: calc, Name: "TestCalc"}),
 			ownPkg:   calc,
@@ -103,14 +90,14 @@ func TestRoutedInvocations(t *testing.T) {
 		},
 		{
 			name:     "importer only, never own package",
-			tm:       routeMap("f.go:1", coverage.TestRef{Pkg: app, Name: "TestApp"}),
+			tm:       routeMap(coverage.LinePos{File: "f.go", Line: 1}, coverage.TestRef{Pkg: app, Name: "TestApp"}),
 			ownPkg:   calc,
 			wantPkgs: []string{app},
 			wantRuns: []string{"-test.run=^(TestApp)$"},
 		},
 		{
 			name:     "no routing runs whole own package",
-			tm:       routeMap("other.go:9", coverage.TestRef{Pkg: calc, Name: "TestA"}),
+			tm:       routeMap(coverage.LinePos{File: "other.go", Line: 9}, coverage.TestRef{Pkg: calc, Name: "TestA"}),
 			ownPkg:   calc,
 			wantPkgs: []string{calc},
 			wantRuns: []string{""},
@@ -141,7 +128,16 @@ func TestRecheckInvocations(t *testing.T) {
 	suites := []coverage.Package{{ImportPath: calc}, {ImportPath: app}, {ImportPath: lib}}
 	// app's tests link calc; lib's don't; calc's own are calc's.
 	deps := map[string]map[string]bool{calc: {}, app: {calc: true}, lib: {}}
-	cross := func(tm *coverage.TestMap) *coverage.TestMap { return tm.WithSuitesForTesting(true, deps, suites...) }
+	f1 := coverage.LinePos{File: "f.go", Line: 1}
+	other := coverage.LinePos{File: "other.go", Line: 9}
+	mk := func(pos coverage.LinePos, crossPkg bool, d map[string]map[string]bool, s []coverage.Package, refs ...coverage.TestRef) *coverage.TestMap {
+		return coverage.NewTestMapForTesting(coverage.TestMapFixture{
+			Index:    map[coverage.LinePos][]coverage.TestRef{pos: refs},
+			Suites:   s,
+			CrossPkg: crossPkg,
+			TestDeps: d,
+		})
+	}
 	cases := []struct {
 		name     string
 		tm       *coverage.TestMap
@@ -149,46 +145,41 @@ func TestRecheckInvocations(t *testing.T) {
 		wantPkgs []string
 	}{
 		{"no map: the routed run was the whole package", nil, calc, nil},
-		{"own package routed to a subset", routeMap("f.go:1", coverage.TestRef{Pkg: calc, Name: "TestA"}), calc, []string{calc}},
+		{"own package routed to a subset", routeMap(f1, coverage.TestRef{Pkg: calc, Name: "TestA"}), calc, []string{calc}},
 		{
 			"own package routed to a subset, suites in scope",
-			routeMap("f.go:1", coverage.TestRef{Pkg: calc, Name: "TestA"}).WithSuitesForTesting(false, nil, suites...),
+			mk(f1, false, nil, suites, coverage.TestRef{Pkg: calc, Name: "TestA"}),
 			calc, []string{calc},
 		},
-		{"no covering tests: the whole own package already ran", routeMap("other.go:9", coverage.TestRef{Pkg: calc, Name: "TestA"}), calc, nil},
+		{"no covering tests: the whole own package already ran", routeMap(other, coverage.TestRef{Pkg: calc, Name: "TestA"}), calc, nil},
 		{
 			"cross-package, no covering tests: the linking importers",
-			cross(routeMap("other.go:9", coverage.TestRef{Pkg: calc, Name: "TestA"})),
+			mk(other, true, deps, suites, coverage.TestRef{Pkg: calc, Name: "TestA"}),
 			calc, []string{app},
 		},
 		{
 			"cross-package, routed to an importer: own package and the importer in full",
-			cross(routeMap("f.go:1", coverage.TestRef{Pkg: app, Name: "TestApp"})),
+			mk(f1, true, deps, suites, coverage.TestRef{Pkg: app, Name: "TestApp"}),
 			calc, []string{calc, app},
 		},
 		{
 			"cross-package, links unknown: every suite",
-			routeMap("f.go:1", coverage.TestRef{Pkg: calc, Name: "TestA"}).WithSuitesForTesting(true, nil, suites...),
+			mk(f1, true, nil, suites, coverage.TestRef{Pkg: calc, Name: "TestA"}),
 			calc, []string{calc, app, lib},
 		},
 		{
-			// m/types has no tests, so it isn't among the suites: running
-			// it would build and link for "no test files".
 			"cross-package, own package without tests: only the importer",
-			routeMap("f.go:1", coverage.TestRef{Pkg: app, Name: "TestApp"}).WithSuitesForTesting(true,
-				map[string]map[string]bool{calc: {}, app: {"m/types": true}, lib: {}}, suites...),
+			mk(f1, true, map[string]map[string]bool{calc: {}, app: {"m/types": true}, lib: {}}, suites, coverage.TestRef{Pkg: app, Name: "TestApp"}),
 			"m/types", []string{app},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			w := &Worker{testMap: tc.tm}
-			invs := w.recheckInvocations(mutator.Mutant{Pkg: tc.pkg, CoverageFile: "f.go", Line: 1})
-			if len(invs) != len(tc.wantPkgs) {
-				t.Fatalf("got %d invocations, want %d: %v", len(invs), len(tc.wantPkgs), invs)
-			}
-			for i, inv := range invs {
-				checkInvocation(t, i, inv, tc.wantPkgs[i], "")
+			m := mutator.Mutant{Pkg: tc.pkg, CoverageFile: "f.go", Line: 1}
+			got := w.recheckPkgs(m, w.routeRuns(m))
+			if !slices.Equal(got, tc.wantPkgs) {
+				t.Errorf("recheckPkgs = %v, want %v", got, tc.wantPkgs)
 			}
 		})
 	}
@@ -198,8 +189,13 @@ func TestRecheckInvocations(t *testing.T) {
 // test` runs it: the mutated file's for the mutant's own package, the
 // map's for one of its suites, none for a package the map doesn't hold.
 func TestPkgDir(t *testing.T) {
-	tm := routeMap("f.go:1").WithSuitesForTesting(true, nil,
-		coverage.Package{ImportPath: "m/app", Dir: "/src/app"}, coverage.Package{ImportPath: "m/lib", Dir: "/src/lib"})
+	tm := coverage.NewTestMapForTesting(coverage.TestMapFixture{
+		CrossPkg: true,
+		Suites: []coverage.Package{
+			{ImportPath: "m/app", Dir: "/src/app"},
+			{ImportPath: "m/lib", Dir: "/src/lib"},
+		},
+	})
 	w := &Worker{testMap: tm}
 	m := mutator.Mutant{Pkg: "m/calc", File: filepath.Join("/src", "calc", "c.go")}
 	cases := []struct {
@@ -218,14 +214,9 @@ func TestPkgDir(t *testing.T) {
 	}
 }
 
-func TestOrderRoutePackages(t *testing.T) {
-	// Go randomizes map iteration order, so a dropped slices.Sort surfaces as
-	// a non-sorted result only on some iterations. Using several keys and
-	// looping makes the "rest must be sorted" assertion reliably catch it
-	// (the odds of the unsorted result accidentally matching every iteration
-	// are vanishing).
+func TestOrderPackages(t *testing.T) {
 	groups := map[string][]string{
-		"m/calc": {"T"}, // own — must come first regardless of order
+		"m/calc": {"T"},
 		"m/zoo":  {"T"},
 		"m/app":  {"T"},
 		"m/qux":  {"T"},
@@ -233,22 +224,20 @@ func TestOrderRoutePackages(t *testing.T) {
 	}
 	want := []string{"m/calc", "m/app", "m/bar", "m/qux", "m/zoo"}
 	for range 50 {
-		if got := orderRoutePackages(groups, "m/calc"); !slices.Equal(got, want) {
-			t.Fatalf("orderRoutePackages = %v, want %v", got, want)
+		if got := orderPackages(groups, "m/calc"); !slices.Equal(got, want) {
+			t.Fatalf("orderPackages = %v, want %v", got, want)
 		}
 	}
 
-	// A whole-package (nil) entry for the own package still sorts first.
-	if got := orderRoutePackages(map[string][]string{"m/zoo": {"T"}, "m/calc": nil}, "m/calc"); !slices.Equal(got, []string{"m/calc", "m/zoo"}) {
-		t.Fatalf("orderRoutePackages (own runs whole) = %v, want [m/calc m/zoo]", got)
+	if got := orderPackages(map[string][]string{"m/zoo": {"T"}, "m/calc": nil}, "m/calc"); !slices.Equal(got, []string{"m/calc", "m/zoo"}) {
+		t.Fatalf("orderPackages (own runs whole) = %v, want [m/calc m/zoo]", got)
 	}
 
-	// Own package absent from the groups → just the sorted rest.
 	wantRest := []string{"m/app", "m/bar", "m/zoo"}
 	for range 50 {
-		got := orderRoutePackages(map[string][]string{"m/zoo": {"T"}, "m/app": {"T"}, "m/bar": {"T"}}, "m/calc")
+		got := orderPackages(map[string][]string{"m/zoo": {"T"}, "m/app": {"T"}, "m/bar": {"T"}}, "m/calc")
 		if !slices.Equal(got, wantRest) {
-			t.Fatalf("orderRoutePackages (own absent) = %v, want %v", got, wantRest)
+			t.Fatalf("orderPackages (own absent) = %v, want %v", got, wantRest)
 		}
 	}
 }
@@ -270,8 +259,8 @@ func recheckModule(t *testing.T, testSrc string) (*Worker, mutator.Mutant) {
 		}
 	}
 	file := filepath.Join(dir, "add.go")
-	tm := routeMap("testmod/add.go:4", coverage.TestRef{Pkg: "testmod", Name: "TestWeak"})
-	w, err := NewWorker(0, t.TempDir(), TimeoutPolicy{Global: 30 * time.Second}, map[string][]byte{file: []byte(src)}, dir, tm)
+	tm := routeMap(coverage.LinePos{File: "testmod/add.go", Line: 4}, coverage.TestRef{Pkg: "testmod", Name: "TestWeak"})
+	w, err := NewWorker(0, ExecOpts{}, t.TempDir(), TimeoutPolicy{Global: 30 * time.Second}, map[string][]byte{file: []byte(src)}, dir, tm)
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
 	}
@@ -308,7 +297,7 @@ func TestWorkerTestRecheckLives(t *testing.T) {
 // not re-checked.
 func TestWorkerTestNoRecheckAfterKill(t *testing.T) {
 	w, m := recheckModule(t, "")
-	w.testMap = routeMap("testmod/add.go:4", coverage.TestRef{Pkg: "testmod", Name: "TestKill"})
+	w.testMap = routeMap(coverage.LinePos{File: "testmod/add.go", Line: 4}, coverage.TestRef{Pkg: "testmod", Name: "TestKill"})
 	if err := os.WriteFile(filepath.Join(filepath.Dir(m.File), "kill_test.go"),
 		[]byte("package testpkg\n\nimport \"testing\"\n\nfunc TestKill(t *testing.T) {\n\tif Add(1, 2) != 3 {\n\t\tt.Fatal(\"add\")\n\t}\n}\n"), 0o644); err != nil {
 		t.Fatal(err)

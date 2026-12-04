@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gomutants/gomutants/internal/coverage"
+	"github.com/gomutants/gomutants/internal/gotest"
 )
 
 func decodeTestDeps(r io.Reader) (*PackageDeps, error) {
@@ -23,9 +23,9 @@ func decodeTestDeps(r io.Reader) (*PackageDeps, error) {
 
 func testGOROOT(t *testing.T, dir string) string {
 	t.Helper()
-	goroot, err := coverage.GOROOT(context.Background(), dir)
+	goroot, err := gotest.GOROOT(context.Background(), dir)
 	if err != nil {
-		t.Fatalf("coverage.GOROOT: %v", err)
+		t.Fatalf("gotest.GOROOT: %v", err)
 	}
 	return goroot
 }

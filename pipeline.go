@@ -35,7 +35,7 @@ type mutationRun struct {
 	goModule   string
 	// goroot is the GOROOT of the toolchain that builds projectDir's
 	// tests. Every run of a test binary gets its bin directory first on
-	// PATH, as under `go test` (see coverage.TestBinaryEnv).
+	// PATH, as under `go test` (see gotest.BinaryEnv).
 	goroot string
 	// term prints the header and phase lines; progress, created once the
 	// pending count is known, prints per-mutant results and the summary.
@@ -675,7 +675,14 @@ func (mr *mutationRun) runMutants(ctx context.Context) {
 	// baseline×coefficient ceiling. testTimeout stays the absolute cap.
 	policy := timeoutPolicyFor(&mr.cfg, mr.testTimeout)
 
-	pool := runner.NewPool(mr.cfg.Workers, runner.ExecOpts{TestCPU: mr.cfg.TestCPU, Tags: mr.cfg.Tags, TestFlags: mr.cfg.TestFlagFields(), GOROOT: mr.goroot, MemoryCap: mr.filters.memCap}, policy, mr.tmpDir, mr.srcCache, mr.projectDir, mr.testMap)
+	pool := runner.NewPool(mr.cfg.Workers, runner.ExecOpts{
+		TestCPU:   mr.cfg.TestCPU,
+		Tags:      mr.cfg.Tags,
+		TestFlags: mr.cfg.TestFlagFields(),
+		GOROOT:    mr.goroot,
+		MemoryCap: mr.filters.memCap,
+		Short:     runner.ShortFlagFromEnv(),
+	}, policy, mr.tmpDir, mr.srcCache, mr.projectDir, mr.testMap)
 	// Seed lastCheckpoint so the first periodic checkpoint fires one full
 	// interval into the run, not on the very first mutant.
 	mr.lastCheckpoint = time.Now()

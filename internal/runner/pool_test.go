@@ -15,6 +15,7 @@ import (
 	"github.com/gomutants/gomutants/internal/config"
 	"github.com/gomutants/gomutants/internal/coverage"
 	"github.com/gomutants/gomutants/internal/mutator"
+	"github.com/gomutants/gomutants/internal/patch"
 )
 
 // runWithDeadline runs fn in a goroutine and fails the test if it doesn't
@@ -132,105 +133,85 @@ func TestPoolRunNoPendingDoesNotCreateWorkers(t *testing.T) {
 	}
 }
 
-// TestMutantLessSortStability covers the (pkg, file, offset) ordering
-// directly. Using paired `<`/`>` checks (no `!=` guard) — see the
-// candidateLess refactor in internal/discover — keeps `<` ↔ `<=` mutations
-// observable on equal-key inputs.
-func TestMutantLessSortStability(t *testing.T) {
-	mk := func(pkg, file string, off int) mutator.Mutant {
-		return mutator.Mutant{Pkg: pkg, File: file, StartOffset: off}
-	}
-	cases := []struct {
-		name string
-		a, b mutator.Mutant
-		want bool
-	}{
-		{"pkg less", mk("a", "f", 0), mk("b", "f", 0), true},
-		{"pkg greater", mk("b", "f", 0), mk("a", "f", 0), false},
-		{"eqPkg fileLt", mk("p", "a", 0), mk("p", "b", 0), true},
-		{"eqPkg fileGt", mk("p", "b", 0), mk("p", "a", 0), false},
-		{"eqFile offLt", mk("p", "f", 1), mk("p", "f", 9), true},
-		{"eqFile offGt", mk("p", "f", 9), mk("p", "f", 1), false},
-		// Equal across the board — < returns false (not less than itself).
-		{"all equal", mk("p", "f", 5), mk("p", "f", 5), false},
-		// Pkg `>` decisive: BRANCH_IF on its `{ return false }` body falls
-		// through to file-`<` and returns true here. Original returns false.
-		{"aPkgGt bFileLt", mk("z", "a", 0), mk("a", "z", 0), false},
-		{"eqPkg aFileGt bOffLt", mk("p", "z", 0), mk("p", "a", 99), false},
-	}
-	for _, tt := range cases {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := mutantLess(tt.a, tt.b); got != tt.want {
-				t.Errorf("mutantLess = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-// TestPoolCreateWorkersAppliesGOMAXPROCS kills STATEMENT_REMOVE on
-// `w.childGOMAXPROCS = childGOMAXPROCSFor(p.workers)`. With the assignment
-// elided, every worker is created with childGOMAXPROCS=0 (the zero value),
-// so the GOMAXPROCS env override never gets propagated to inner go test.
+// TestPoolCreateWorkersAppliesGOMAXPROCS verifies GOMAXPROCS, shared caches,
+// shared rssMonitor, and pre-seeding binArgs from TestMap.TestArgs.
 func TestPoolCreateWorkersAppliesGOMAXPROCS(t *testing.T) {
 	p := NewPool(4, ExecOpts{}, TimeoutPolicy{Global: time.Second}, t.TempDir(), nil, ".", nil)
-	workers := p.createWorkers()
+	mon := newRSSMonitor()
+	workers := p.createWorkers(mon)
 	if len(workers) == 0 {
 		t.Fatal("expected workers; createWorkers returned none")
 	}
 	want := childGOMAXPROCSFor(4)
 	for i, w := range workers {
 		if w.childGOMAXPROCS != want {
-			t.Errorf("worker[%d].childGOMAXPROCS = %d, want %d (STATEMENT_REMOVE drops the assignment)",
-				i, w.childGOMAXPROCS, want)
+			t.Errorf("worker[%d].childGOMAXPROCS = %d, want %d", i, w.childGOMAXPROCS, want)
 		}
-		// One read of the binaries' arguments serves every worker.
 		if w.binArgs != workers[0].binArgs {
-			t.Errorf("worker[%d].binArgs is its own cache, want the pool's shared one", i)
+			t.Errorf("worker[%d].binArgs is not shared", i)
 		}
-		// So does one measurement of each package's suite.
 		if w.suiteCaps != workers[0].suiteCaps {
-			t.Errorf("worker[%d].suiteCaps is its own cache, want the pool's shared one", i)
+			t.Errorf("worker[%d].suiteCaps is not shared", i)
+		}
+		if w.rss != mon {
+			t.Errorf("worker[%d].rss is not the pool's monitor", i)
 		}
 	}
 }
 
-// TestPoolCreateWorkersPropagatesExecOpts kills STATEMENT_REMOVE on the
-// `w.testCPU = p.exec.TestCPU`, `w.tags = p.exec.Tags`,
-// `w.goroot = p.exec.GOROOT` and `w.testFlags = p.exec.TestFlags`
-// assignments in createWorkers. With any of them elided the worker keeps
-// the zero value, so the configured --test-cpu / --tags / --test-flags,
-// or the toolchain's GOROOT, never reaches the per-mutant runs even
-// though the pool was given a value.
+// TestPoolCreateWorkersReusesTestMapArgs verifies that when TestMap already
+// resolved test-binary args, createWorkers pre-seeds binArgsCache so workers
+// don't invoke `go test -n` a second time.
+func TestPoolCreateWorkersReusesTestMapArgs(t *testing.T) {
+	dir := setupTestProject(t)
+	tm, err := coverage.BuildTestMap(context.Background(), dir, []string{"testmod"}, coverage.BuildOptions{
+		TmpDir:    t.TempDir(),
+		Workers:   1,
+		TestFlags: []string{"-short"},
+	})
+	if err != nil {
+		t.Fatalf("BuildTestMap: %v", err)
+	}
+	p := NewPool(2, ExecOpts{TestFlags: []string{"-short"}}, TimeoutPolicy{Global: time.Second}, t.TempDir(), nil, dir, tm)
+	workers := p.createWorkers(newRSSMonitor())
+	if !workers[0].binArgs.read {
+		t.Fatal("binArgsCache was not pre-seeded from TestMap.TestArgs")
+	}
+	if !strings.Contains(strings.Join(workers[0].binArgs.args, " "), "-test.failfast=true") ||
+		!strings.Contains(strings.Join(workers[0].binArgs.args, " "), "-test.short=true") {
+		t.Errorf("pre-seeded args = %q, want -test.failfast=true and -test.short=true", workers[0].binArgs.args)
+	}
+}
+
 func TestPoolCreateWorkersPropagatesExecOpts(t *testing.T) {
+	t.Setenv("GOMUTANTS_TEST_SHORT", "1")
 	p := NewPool(2, ExecOpts{TestCPU: 3, Tags: "integration", TestFlags: []string{"-short"}, GOROOT: "/goroot", MemoryCap: 5 << 30}, TimeoutPolicy{Global: time.Second}, t.TempDir(), nil, ".", nil)
-	workers := p.createWorkers()
+	workers := p.createWorkers(newRSSMonitor())
 	if len(workers) == 0 {
 		t.Fatal("expected workers; createWorkers returned none")
 	}
 	for i, w := range workers {
-		if w.testCPU != 3 {
-			t.Errorf("worker[%d].testCPU = %d, want 3 (STATEMENT_REMOVE drops `w.testCPU = p.exec.TestCPU`)", i, w.testCPU)
+		if w.exec.TestCPU != 3 {
+			t.Errorf("worker[%d].exec.TestCPU = %d, want 3", i, w.exec.TestCPU)
 		}
-		if w.tags != "integration" {
-			t.Errorf("worker[%d].tags = %q, want %q (STATEMENT_REMOVE drops `w.tags = p.exec.Tags`)", i, w.tags, "integration")
+		if w.exec.Tags != "integration" {
+			t.Errorf("worker[%d].exec.Tags = %q, want integration", i, w.exec.Tags)
 		}
-		if w.goroot != "/goroot" {
-			t.Errorf("worker[%d].goroot = %q, want /goroot (STATEMENT_REMOVE drops `w.goroot = p.exec.GOROOT`)", i, w.goroot)
+		if w.exec.GOROOT != "/goroot" {
+			t.Errorf("worker[%d].exec.GOROOT = %q, want /goroot", i, w.exec.GOROOT)
 		}
-		// Length and element checked separately so a failure says which
-		// half broke: dropping the assignment leaves testFlags nil (len 0),
-		// while a wrong source would keep the length but change the value.
-		if len(w.testFlags) != 1 || w.testFlags[0] != "-short" {
-			t.Errorf("worker[%d].testFlags = %v, want [-short] (STATEMENT_REMOVE drops `w.testFlags = p.exec.TestFlags`)", i, w.testFlags)
+		if len(w.exec.TestFlags) != 1 || w.exec.TestFlags[0] != "-short" {
+			t.Errorf("worker[%d].exec.TestFlags = %v, want [-short]", i, w.exec.TestFlags)
 		}
-		if w.memCap != 5<<30 {
-			t.Errorf("worker[%d].memCap = %d, want %d from ExecOpts.MemoryCap", i, w.memCap, int64(5<<30))
+		if w.exec.MemoryCap != 5<<30 {
+			t.Errorf("worker[%d].exec.MemoryCap = %d, want %d", i, w.exec.MemoryCap, int64(5<<30))
+		}
+		if !w.exec.Short {
+			t.Errorf("worker[%d].exec.Short = false, want true from GOMUTANTS_TEST_SHORT=1", i)
 		}
 	}
 }
 
-// TestPoolCreateWorkersMemoryCap: an unset ExecOpts.MemoryCap keeps the
-// default cap, and config.NoMemoryCap turns it off.
 func TestPoolCreateWorkersMemoryCap(t *testing.T) {
 	for _, tt := range []struct {
 		set, want int64
@@ -239,53 +220,43 @@ func TestPoolCreateWorkersMemoryCap(t *testing.T) {
 		{config.NoMemoryCap, config.NoMemoryCap},
 	} {
 		p := NewPool(1, ExecOpts{MemoryCap: tt.set}, TimeoutPolicy{Global: time.Second}, t.TempDir(), nil, ".", nil)
-		workers := p.createWorkers()
-		if len(workers) != 1 || workers[0].memCap != tt.want {
-			t.Errorf("ExecOpts.MemoryCap = %d: workers = %d, want one with memCap %d", tt.set, len(workers), tt.want)
+		workers := p.createWorkers(newRSSMonitor())
+		if len(workers) != 1 || workers[0].exec.MemoryCap != tt.want {
+			t.Errorf("ExecOpts.MemoryCap = %d: workers = %d, want one with MemoryCap %d", tt.set, len(workers), tt.want)
 		}
 	}
 }
 
-// TestPoolCreateWorkersContinuesPastFailure kills INVERT_LOOP_CTRL on
-// the `continue` after a NewWorker failure and STATEMENT_REMOVE on the
-// stderr log. With newWorkerFunc stubbed to fail on the first call and
-// succeed on subsequent calls, the original returns 3 workers and logs a
-// diagnostic to stderr; the `continue` → `break` mutation returns 0;
-// removing the Fprintf drops the diagnostic.
 func TestPoolCreateWorkersContinuesPastFailure(t *testing.T) {
 	orig := newWorkerFunc
 	defer func() { newWorkerFunc = orig }()
 	var calls atomic.Int32
-	newWorkerFunc = func(id int, tmpDir string, policy TimeoutPolicy, srcCache map[string][]byte, projectDir string, testMap *coverage.TestMap) (*Worker, error) {
+	newWorkerFunc = func(id int, exec ExecOpts, tmpDir string, policy TimeoutPolicy, srcCache map[string][]byte, projectDir string, testMap *coverage.TestMap) (*Worker, error) {
 		n := calls.Add(1)
 		if n == 1 {
 			return nil, errors.New("first failure")
 		}
-		return &Worker{id: id, tmpSrcPath: filepath.Join(tmpDir, "src"), overlayPath: filepath.Join(tmpDir, "ovl"), policy: policy}, nil
+		return &Worker{id: id, exec: exec, tmpSrcPath: filepath.Join(tmpDir, "src"), overlayPath: filepath.Join(tmpDir, "ovl"), policy: policy}, nil
 	}
 
 	p := NewPool(4, ExecOpts{}, TimeoutPolicy{Global: time.Second}, t.TempDir(), nil, ".", nil)
 	var workers []*Worker
 	captured := captureStderr(t, func() {
-		workers = p.createWorkers()
+		workers = p.createWorkers(newRSSMonitor())
 	})
 	if len(workers) != 3 {
-		t.Errorf("got %d workers, want 3 (1 failure + 3 successes); INVERT_LOOP_CTRL turns the err-continue into break", len(workers))
+		t.Errorf("got %d workers, want 3", len(workers))
 	}
 	if !strings.Contains(captured, "NewWorker 0 failed") {
-		t.Errorf("stderr missing the per-failure diagnostic; got: %q — STATEMENT_REMOVE on the Fprintf elides the log", captured)
+		t.Errorf("stderr missing per-failure diagnostic; got: %q", captured)
 	}
 }
 
-// TestPoolNoWorkersLogsToStderr kills BRANCH_IF and STATEMENT_REMOVE on
-// the `if len(workers) == 0 { Fprintln(os.Stderr, ...) }` block. Without
-// the log call, callers downstream lose the diagnostic — the only signal
-// that the pool ran but did nothing.
 func TestPoolNoWorkersLogsToStderr(t *testing.T) {
 	captured := captureStderr(t, func() {
 		orig := newWorkerFunc
 		defer func() { newWorkerFunc = orig }()
-		newWorkerFunc = func(int, string, TimeoutPolicy, map[string][]byte, string, *coverage.TestMap) (*Worker, error) {
+		newWorkerFunc = func(int, ExecOpts, string, TimeoutPolicy, map[string][]byte, string, *coverage.TestMap) (*Worker, error) {
 			return nil, errors.New("always fail")
 		}
 		p := NewPool(2, ExecOpts{}, TimeoutPolicy{Global: time.Second}, t.TempDir(), nil, ".", nil)
@@ -299,17 +270,10 @@ func TestPoolNoWorkersLogsToStderr(t *testing.T) {
 	}
 }
 
-// TestPoolNoWorkersMarksPendingInfra pins what the stderr line above cannot
-// carry on its own. A mutant left Pending is counted in the report's total
-// but in none of its buckets, so a run where every worker failed to start
-// reports no infrastructure errors, warns about nothing, and evaluates its
-// thresholds over cached results alone — a green gate on a run that tested
-// nothing. Every pending mutant must come back as an INFRA ERROR, and must
-// be reported through onResult so the progress display and the report agree.
 func TestPoolNoWorkersMarksPendingInfra(t *testing.T) {
 	orig := newWorkerFunc
 	defer func() { newWorkerFunc = orig }()
-	newWorkerFunc = func(int, string, TimeoutPolicy, map[string][]byte, string, *coverage.TestMap) (*Worker, error) {
+	newWorkerFunc = func(int, ExecOpts, string, TimeoutPolicy, map[string][]byte, string, *coverage.TestMap) (*Worker, error) {
 		return nil, errors.New("write /tmp/gomutants-0.go: no space left on device")
 	}
 
@@ -407,14 +371,14 @@ func TestPoolRunWorkerCtxErrCheckHitDeterministic(t *testing.T) {
 	// start) but ctx is cancelled by the time the worker loops back to
 	// `for idx := range work`, so the pre-w.Test `if ctx.Err() != nil`
 	// check fires on the second iteration.
-	origWrite := writeFileFunc
-	defer func() { writeFileFunc = origWrite }()
-	var writeCalls atomic.Int32
-	writeFileFunc = func(name string, data []byte, perm os.FileMode) error {
-		if writeCalls.Add(1) == 3 {
+	origOverlay := writeOverlayFunc
+	defer func() { writeOverlayFunc = origOverlay }()
+	var overlayCalls atomic.Int32
+	writeOverlayFunc = func(srcPath, overlayPath, origFile string, content []byte) error {
+		if overlayCalls.Add(1) == 1 {
 			cancel()
 		}
-		return origWrite(name, data, perm)
+		return patch.WriteOverlay(srcPath, overlayPath, origFile, content)
 	}
 
 	// Single worker so the two mutants serialize through one goroutine —

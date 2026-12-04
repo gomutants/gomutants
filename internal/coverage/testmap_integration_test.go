@@ -152,7 +152,7 @@ func writeModule(t *testing.T, files map[string]string) string {
 // whose package is `importPath`.
 func compileFixture(t *testing.T, dir, importPath string) *compiledPkg {
 	t.Helper()
-	cp, err := compileTestBinary(context.Background(), dir, BuildOptions{TmpDir: t.TempDir()}, resolvedPkg{importPath: importPath, dir: dir})
+	cp, err := compileTestBinary(context.Background(), dir, BuildOptions{TmpDir: t.TempDir()}, Package{ImportPath: importPath, Dir: dir})
 	if err != nil {
 		t.Fatalf("compileTestBinary: %v", err)
 	}
@@ -436,11 +436,11 @@ func TestBuildTestMapContextCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var tests []testEntry
+	var tests []TestRef
 	for i := range 1000 {
-		tests = append(tests, testEntry{name: fmt.Sprintf("Test%d", i), pkg: "testmod"})
+		tests = append(tests, TestRef{Name: fmt.Sprintf("Test%d", i), Pkg: "testmod"})
 	}
-	stubBuildTestMapDeps(t, tests, []resolvedPkg{{importPath: "testmod", dir: t.TempDir()}})
+	stubBuildTestMapDeps(t, tests, []Package{{ImportPath: "testmod", Dir: t.TempDir()}})
 	var ran int32
 	runCompiledTestFunc = func(context.Context, *compiledPkg, string, string, time.Duration) ([]Block, time.Duration, error) {
 		atomic.AddInt32(&ran, 1)
@@ -477,9 +477,9 @@ func TestListTests(t *testing.T) {
 
 	names := make(map[string]bool)
 	for _, te := range tests {
-		names[te.name] = true
-		if te.pkg != "testmod" {
-			t.Errorf("test %q has pkg=%q, want testmod", te.name, te.pkg)
+		names[te.Name] = true
+		if te.Pkg != "testmod" {
+			t.Errorf("test %q has pkg=%q, want testmod", te.Name, te.Pkg)
 		}
 	}
 	if !names["TestAdd"] {
@@ -546,11 +546,11 @@ func writeTwoPkgModule(t *testing.T) string {
 // don't list a test twice.
 func TestListTestsKeysByImportPath(t *testing.T) {
 	dir := writeTwoPkgModule(t)
-	want := []testEntry{
-		{name: "TestOnlyA", pkg: "twopkg/a"},
-		{name: "TestOnlySub", pkg: "twopkg/sub"},
-		{name: "TestShared", pkg: "twopkg/a"},
-		{name: "TestShared", pkg: "twopkg/sub"},
+	want := []TestRef{
+		{Name: "TestOnlyA", Pkg: "twopkg/a"},
+		{Name: "TestOnlySub", Pkg: "twopkg/sub"},
+		{Name: "TestShared", Pkg: "twopkg/a"},
+		{Name: "TestShared", Pkg: "twopkg/sub"},
 	}
 	for _, patterns := range [][]string{{"./..."}, {"./...", "./sub"}} {
 		pkgs, err := resolvePackages(context.Background(), dir, patterns, "")
@@ -562,8 +562,8 @@ func TestListTestsKeysByImportPath(t *testing.T) {
 			t.Fatalf("buildPkgBins(%v): %v", patterns, failures)
 		}
 		got, _ := listTests(context.Background(), bins, 0, 2)
-		slices.SortFunc(got, func(x, y testEntry) int {
-			return strings.Compare(x.name+"\x00"+x.pkg, y.name+"\x00"+y.pkg)
+		slices.SortFunc(got, func(x, y TestRef) int {
+			return strings.Compare(x.Name+"\x00"+x.Pkg, y.Name+"\x00"+y.Pkg)
 		})
 		if !slices.Equal(got, want) {
 			t.Errorf("listTests(%v) =\n  %+v\nwant\n  %+v", patterns, got, want)
@@ -575,7 +575,7 @@ func TestListTestsKeysByImportPath(t *testing.T) {
 // rather than failing the listing, and its failure is returned naming its
 // package.
 func TestListTestsFailure(t *testing.T) {
-	bins := map[string]*compiledPkg{"gone": {binPath: "/nonexistent/absolutely/not/a/binary", importPath: "gone", dir: t.TempDir()}}
+	bins := map[string]*compiledPkg{"gone": {Package: Package{ImportPath: "gone", Dir: t.TempDir()}, binPath: "/nonexistent/absolutely/not/a/binary"}}
 	tests, failures := listTests(context.Background(), bins, 0, 1)
 	if len(tests) != 0 {
 		t.Fatalf("listTests = %+v, want no tests", tests)
@@ -596,11 +596,11 @@ func TestResolvePackagesCoverage(t *testing.T) {
 	if len(pkgs) != 1 {
 		t.Fatalf("expected 1 package, got %d", len(pkgs))
 	}
-	if pkgs[0].importPath != "testmod" {
-		t.Errorf("importPath=%q, want testmod", pkgs[0].importPath)
+	if pkgs[0].ImportPath != "testmod" {
+		t.Errorf("ImportPath=%q, want testmod", pkgs[0].ImportPath)
 	}
-	if pkgs[0].dir == "" {
-		t.Error("dir should not be empty")
+	if pkgs[0].Dir == "" {
+		t.Error("Dir should not be empty")
 	}
 }
 
@@ -608,7 +608,7 @@ func TestResolvePackagesCoverage(t *testing.T) {
 // be made fails the compile with the error.
 func TestCompileTestBinaryNoScratchDir(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
-	_, err := compileTestBinary(context.Background(), t.TempDir(), BuildOptions{TmpDir: missing}, resolvedPkg{importPath: "testmod"})
+	_, err := compileTestBinary(context.Background(), t.TempDir(), BuildOptions{TmpDir: missing}, Package{ImportPath: "testmod"})
 	if !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("err = %v, want the missing directory's error", err)
 	}
@@ -694,7 +694,7 @@ func TestResolvePackagesForwardsTags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tags=mytag: resolvePackages should succeed, got: %v", err)
 	}
-	if len(pkgs) != 1 || pkgs[0].importPath != "testmod/only" {
+	if len(pkgs) != 1 || pkgs[0].ImportPath != "testmod/only" {
 		t.Errorf("tags=mytag: want [testmod/only], got %+v", pkgs)
 	}
 }
@@ -759,7 +759,7 @@ func TestBuildTestMapResolveError(t *testing.T) {
 
 	// Stub resolvePackagesFunc to fail.
 	origResolve := resolvePackagesFunc
-	resolvePackagesFunc = func(ctx context.Context, projectDir string, patterns []string, _ string) ([]resolvedPkg, error) {
+	resolvePackagesFunc = func(ctx context.Context, projectDir string, patterns []string, _ string) ([]Package, error) {
 		return nil, fmt.Errorf("injected resolve error")
 	}
 	defer func() { resolvePackagesFunc = origResolve }()
@@ -775,8 +775,8 @@ func TestBuildTestMapCompileFailure(t *testing.T) {
 
 	// Stub resolvePackagesFunc to return a package that won't compile.
 	origResolve := resolvePackagesFunc
-	resolvePackagesFunc = func(ctx context.Context, projectDir string, patterns []string, _ string) ([]resolvedPkg, error) {
-		return []resolvedPkg{{importPath: "nonexistent/package", dir: projectDir}}, nil
+	resolvePackagesFunc = func(ctx context.Context, projectDir string, patterns []string, _ string) ([]Package, error) {
+		return []Package{{ImportPath: "nonexistent/package", Dir: projectDir}}, nil
 	}
 	defer func() { resolvePackagesFunc = origResolve }()
 
@@ -854,9 +854,8 @@ func TestRunCompiledTestStaleProfileNotReturned(t *testing.T) {
 		t.Fatal(err)
 	}
 	cp := &compiledPkg{
-		binPath:    "/nonexistent/absolutely/not/a/binary",
-		importPath: "testmod",
-		dir:        tmpDir,
+		Package: Package{ImportPath: "testmod", Dir: tmpDir},
+		binPath: "/nonexistent/absolutely/not/a/binary",
 	}
 	blocks, _, _ := runCompiledTest(ctx, cp, "TestAnything", profilePath, 0)
 	if blocks != nil {
@@ -880,26 +879,17 @@ func TestProcessWorkContextCancelledSkipsWork(t *testing.T) {
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("go test -c: %v", err)
 	}
-	cp := &compiledPkg{binPath: binPath, importPath: "testmod", dir: dir}
+	cp := &compiledPkg{Package: Package{ImportPath: "testmod", Dir: dir}, binPath: binPath}
 	pkgBins := map[string]*compiledPkg{"testmod": cp}
 
-	work := make(chan testEntry, 1)
-	results := make(chan testCoverage, 1)
-	work <- testEntry{name: "TestAdd", pkg: "testmod"}
-	close(work)
-
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // pre-cancel before processWork reads
+	cancel() // pre-cancel before runSoloTests runs
 
-	processWork(ctx, work, pkgBins, filepath.Join(tmpDir, "p.cov"), 0, nil, results)
-	close(results)
+	tm := newTestMap(false)
+	tm.runSoloTests(ctx, []TestRef{{Name: "TestAdd", Pkg: "testmod"}}, pkgBins, BuildOptions{TmpDir: tmpDir, Workers: 1})
 
-	count := 0
-	for range results {
-		count++
-	}
-	if count != 0 {
-		t.Errorf("processWork produced %d results on a cancelled ctx — BRANCH_IF on ctx.Err() check lets work through", count)
+	if len(tm.index) != 0 || len(tm.durations) != 0 {
+		t.Errorf("runSoloTests produced results on a cancelled ctx: index=%v durations=%v", tm.index, tm.durations)
 	}
 }
 
@@ -925,7 +915,7 @@ func compileTestmodBinary(t *testing.T) (context.Context, *compiledPkg, string) 
 		t.Fatalf("go test -c: %v", err)
 	}
 
-	return ctx, &compiledPkg{binPath: binPath, importPath: "testmod", dir: pkgs[0].dir}, tmpDir
+	return ctx, &compiledPkg{Package: Package{ImportPath: "testmod", Dir: pkgs[0].Dir}, binPath: binPath}, tmpDir
 }
 
 func TestRunCompiledTestFailure(t *testing.T) {
@@ -940,9 +930,8 @@ func TestRunCompiledTestFailure(t *testing.T) {
 
 	// Use a non-existent binary path — cmd.Run will fail.
 	cp := &compiledPkg{
-		binPath:    "/nonexistent/binary",
-		importPath: "testmod",
-		dir:        pkgs[0].dir,
+		Package: Package{ImportPath: "testmod", Dir: pkgs[0].Dir},
+		binPath: "/nonexistent/binary",
 	}
 
 	profilePath := filepath.Join(tmpDir, "test.cov")
@@ -1049,7 +1038,7 @@ func TestBuildTestMapLeavesOutOrderDependentTest(t *testing.T) {
 	if tests := testNames(tm, "ordermod/lib.go", 3); !slices.Equal(tests, []string{"TestSetup"}) {
 		t.Errorf("testNames(lib.go:3) = %v, want [TestSetup]", tests)
 	}
-	if _, ok := tm.SumDurationsFor("ordermod", []string{"TestNeedsSetup"}); ok {
+	if _, ok := tm.SumDurationsForRefs([]TestRef{{Pkg: "ordermod", Name: "TestNeedsSetup"}}); ok {
 		t.Error("TestNeedsSetup has a timing, want it left out of the map")
 	}
 	if got := tm.SuitePkgs("ordermod"); !slices.Equal(got, []Package{{ImportPath: "ordermod", Dir: dir}}) {
@@ -1328,7 +1317,7 @@ func TestBuildTestMapForwardsTestFlags(t *testing.T) {
 // fail the compile.
 func TestCompileTestBinaryForwardsBuildFlags(t *testing.T) {
 	dir := setupTaggedProject(t)
-	cp, err := compileTestBinary(context.Background(), dir, BuildOptions{TmpDir: t.TempDir(), TestFlags: []string{"-short", "-custom", "-tags", "mytag", "-args", "-race"}}, resolvedPkg{importPath: "testmod", dir: dir})
+	cp, err := compileTestBinary(context.Background(), dir, BuildOptions{TmpDir: t.TempDir(), TestFlags: []string{"-short", "-custom", "-tags", "mytag", "-args", "-race"}}, Package{ImportPath: "testmod", Dir: dir})
 	if err != nil {
 		t.Fatalf("compileTestBinary: %v", err)
 	}
@@ -1349,40 +1338,6 @@ func TestRunCompiledTestArgsComeFirst(t *testing.T) {
 	blocks, _, err := runCompiledTest(ctx, cp, "TestAdd", filepath.Join(tmpDir, "pos.cov"), 0)
 	if err != nil || len(blocks) == 0 {
 		t.Errorf("runCompiledTest = (%d blocks, %v), want coverage with a positional test arg", len(blocks), err)
-	}
-}
-
-// TestTestBinaryArgs reads real `go test -n` output: test flags come back
-// rewritten for the binary, custom flags after -args verbatim, and go
-// test's own bookkeeping arguments dropped.
-func TestTestBinaryArgs(t *testing.T) {
-	dir := setupTestProject(t)
-	got, err := TestBinaryArgs(context.Background(), dir, "", "testmod", []string{"-short", "-cpu", "2", "-race", "-args", "-foo"})
-	if err != nil {
-		t.Fatalf("TestBinaryArgs: %v", err)
-	}
-	want := []string{"-test.paniconexit0", "-test.short=true", "-test.cpu=2", "-foo"}
-	if !slices.Equal(got, want) {
-		t.Errorf("TestBinaryArgs = %q, want %q", got, want)
-	}
-}
-
-// TestTestBinaryArgsForwardsTags: `go test -n` must see the tags, or a
-// package whose files are all tag-gated doesn't exist for it. The error
-// carries go's output.
-func TestTestBinaryArgsForwardsTags(t *testing.T) {
-	dir := writeModule(t, map[string]string{
-		"go.mod":    "module gated\n\ngo 1.26\n",
-		"g.go":      "//go:build mytag\n\npackage gated\n",
-		"g_test.go": "//go:build mytag\n\npackage gated\n\nimport \"testing\"\n\nfunc TestG(t *testing.T) {}\n",
-	})
-	_, err := TestBinaryArgs(context.Background(), dir, "", "gated", []string{"-short"})
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || !strings.Contains(err.Error(), "build constraints exclude all Go files") {
-		t.Errorf("no tags: err = %v, want go's exit error and its build-constraint message", err)
-	}
-	if got, err := TestBinaryArgs(context.Background(), dir, "mytag", "gated", []string{"-short"}); err != nil || !slices.Contains(got, "-test.short=true") {
-		t.Errorf("tags=mytag: (%q, %v), want -test.short=true", got, err)
 	}
 }
 

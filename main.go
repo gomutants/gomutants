@@ -22,6 +22,7 @@ import (
 	"github.com/gomutants/gomutants/internal/config"
 	"github.com/gomutants/gomutants/internal/coverage"
 	"github.com/gomutants/gomutants/internal/discover"
+	"github.com/gomutants/gomutants/internal/gotest"
 	"github.com/gomutants/gomutants/internal/mutator"
 	"github.com/gomutants/gomutants/internal/report"
 	"github.com/gomutants/gomutants/internal/runner"
@@ -235,7 +236,7 @@ var (
 	resolveCoverPkgFunc = discover.ResolvePackages
 	resolveDepsFunc     = discover.ResolveDeps
 	goVersionFunc       = runGoVersion
-	goRootFunc          = coverage.GOROOT
+	goRootFunc          = gotest.GOROOT
 )
 
 // phaseDurationDisplay rounds a duration to 100ms precision for display
@@ -629,11 +630,11 @@ func embedFilesByDir(pkgs []discover.Package) map[string][]string {
 // pendingLines returns the positions of the mutants still to be tested, in
 // the coverage map's key format: the lines whose groups of covering tests
 // the map checks pass together (see coverage.BuildOptions.Lines).
-func pendingLines(mutants []mutator.Mutant) map[string]bool {
-	lines := map[string]bool{}
+func pendingLines(mutants []mutator.Mutant) map[coverage.LinePos]bool {
+	lines := map[coverage.LinePos]bool{}
 	for _, m := range mutants {
 		if m.Status == mutator.StatusPending {
-			lines[coverage.LineKey(m.CoverageFile, m.Line)] = true
+			lines[coverage.LinePos{File: m.CoverageFile, Line: m.Line}] = true
 		}
 	}
 	return lines
