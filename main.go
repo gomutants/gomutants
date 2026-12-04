@@ -28,8 +28,8 @@ import (
 	"github.com/gomutants/gomutants/internal/runner"
 )
 
-// Sentinel defaults; the effective* helpers upgrade these from build
-// info when the corresponding ldflag wasn't injected.
+// Sentinel defaults; readBuildMeta upgrades these from build info when the
+// corresponding ldflag wasn't injected.
 const (
 	devVersion   = "dev"
 	devCommit    = "none"
@@ -51,67 +51,62 @@ var (
 	buildDate = devBuildDate
 )
 
-// effectiveVersion returns the user-visible version. Ldflags-injected
-// builds win; otherwise we try Main.Version from build info (set by
-// `go install module@vX.Y.Z`); otherwise devVersion.
-func effectiveVersion() string {
-	if version != devVersion {
-		return version
+type buildMeta struct {
+	version   string
+	commit    string
+	buildDate string
+	vcsRev    string
+	vcsDirty  bool
+}
+
+// readBuildMeta resolves the binary's version, commit, build date, and VCS
+// metadata in a single debug.ReadBuildInfo() pass. Ldflags-injected values win
+// over build info; Main.Version (set by `go install module@vX.Y.Z`) upgrades
+// devVersion, and vcs.revision/vcs.time upgrade devCommit/devBuildDate.
+func readBuildMeta() buildMeta {
+	m := buildMeta{
+		version:   version,
+		commit:    commit,
+		buildDate: buildDate,
 	}
-	if info, ok := debug.ReadBuildInfo(); ok {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return m
+	}
+	if m.version == devVersion {
 		if v := info.Main.Version; v != "" && v != "(devel)" {
 			// Module versions carry a leading "v" (v0.4.0) while
 			// ldflags-injected versions don't (goreleaser's {{.Version}}
 			// strips it); trim so formatVersion's "v%s" doesn't print "vv".
-			return strings.TrimPrefix(v, "v")
+			m.version = strings.TrimPrefix(v, "v")
 		}
-	}
-	return version
-}
-
-// effectiveCommit returns the source commit. Ldflags win; otherwise
-// vcs.revision from build info (populated for `go build` from a git
-// tree, but not for `go install module@vX.Y.Z`); otherwise devCommit.
-func effectiveCommit() string {
-	if commit != devCommit {
-		return commit
-	}
-	if v := vcsSetting("vcs.revision"); v != "" {
-		return v
-	}
-	return commit
-}
-
-// effectiveBuildDate returns the build date. Ldflags win; otherwise
-// vcs.time from build info; otherwise devBuildDate.
-func effectiveBuildDate() string {
-	if buildDate != devBuildDate {
-		return buildDate
-	}
-	if v := vcsSetting("vcs.time"); v != "" {
-		return v
-	}
-	return buildDate
-}
-
-func vcsSetting(key string) string {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return ""
 	}
 	for _, s := range info.Settings {
-		if s.Key == key {
-			return s.Value
+		switch s.Key {
+		case "vcs.revision":
+			m.vcsRev = s.Value
+			if m.commit == devCommit && s.Value != "" {
+				m.commit = s.Value
+			}
+		case "vcs.time":
+			if m.buildDate == devBuildDate && s.Value != "" {
+				m.buildDate = s.Value
+			}
+		case "vcs.modified":
+			m.vcsDirty = s.Value == "true"
 		}
 	}
-	return ""
+	return m
 }
+
+func effectiveVersion() string { return readBuildMeta().version }
 
 // formatVersion renders the rich `--version` line: name + version,
 // then commit and build date when known.
 func formatVersion() string {
+	m := readBuildMeta()
 	return fmt.Sprintf("gomutants v%s (commit: %s, built: %s)\n",
-		effectiveVersion(), effectiveCommit(), effectiveBuildDate())
+		m.version, m.commit, m.buildDate)
 }
 
 // writeMutatorCatalog renders one greppable line per registered mutator. The
@@ -136,39 +131,22 @@ func writeMutatorCatalog(w io.Writer, entries []mutator.CatalogEntry) error {
 // against the same constant version string would produce silent stale
 // skips for each other (or for themselves across rebuilds).
 //
-// Format: "<version>" for clean release builds; "<version>+<short>"
-// for committed dev builds; "<version>+<short>.dirty" when the working
-// tree has uncommitted changes; "<version>+nobuildinfo" when build
-// info is unavailable (e.g. `go run`). Computed once via sync.Once
-// would be overkill — this runs exactly twice per process at most
-// (startup + cache integration).
+// Format: "<version>+<short>" for committed builds; "<version>+<short>.dirty"
+// when the working tree has uncommitted changes; "<version>+nobuildinfo" when
+// VCS build info is unavailable (e.g. `go run`).
 func cacheToolVersion() string {
-	v := effectiveVersion()
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return v + "+nobuildinfo"
+	m := readBuildMeta()
+	if m.vcsRev == "" {
+		return m.version + "+nobuildinfo"
 	}
-	var rev string
-	var modified bool
-	for _, s := range info.Settings {
-		switch s.Key {
-		case "vcs.revision":
-			rev = s.Value
-		case "vcs.modified":
-			modified = s.Value == "true"
-		}
-	}
-	if rev == "" {
-		return v + "+nobuildinfo"
-	}
-	short := rev
+	short := m.vcsRev
 	if len(short) > 12 {
 		short = short[:12]
 	}
-	if modified {
-		return v + "+" + short + ".dirty"
+	if m.vcsDirty {
+		return m.version + "+" + short + ".dirty"
 	}
-	return v + "+" + short
+	return m.version + "+" + short
 }
 
 func main() {
@@ -216,15 +194,10 @@ var stdout io.Writer = os.Stdout
 // stderr is the writer for warnings. Tests swap this to capture output.
 var stderr io.Writer = os.Stderr
 
-// buildTestMapFunc is the per-test coverage map builder. Swappable so
-// tests can drive the warning/skip path without engineering a real
-// coverage-map failure.
-var buildTestMapFunc = coverage.BuildTestMap
-
-// runCoverageFunc / measureBaselineFunc / parseProfileFunc / preReadFilesFunc
-// indirect through swappable variables so tests can selectively fail
-// individual pipeline steps and lock down each err-return wrap.
+// Pipeline function seams, swappable so tests can selectively fail
+// individual steps and lock down each error-handling path.
 var (
+	buildTestMapFunc    = coverage.BuildTestMap
 	runCoverageFunc     = runner.RunCoverage
 	measureBaselineFunc = runner.MeasureBaseline
 	parseBytesFunc      = coverage.ParseBytes

@@ -37,10 +37,8 @@ type mutationRun struct {
 	// tests. Every run of a test binary gets its bin directory first on
 	// PATH, as under `go test` (see gotest.BinaryEnv).
 	goroot string
-	// term prints the header and phase lines; progress, created once the
-	// pending count is known, prints per-mutant results and the summary.
-	term     *report.Terminal
-	progress *report.Terminal
+	// term prints the header, phase lines, per-mutant progress, and summary.
+	term *report.Terminal
 
 	enabledMutators []mutator.Mutator
 
@@ -661,13 +659,13 @@ func demoteEquivalents(mutants []mutator.Mutant) {
 // runMutants tests every pending mutant, runs the opt-in equivalence pass
 // over the survivors, and flushes the cache, checkpointing as it goes.
 func (mr *mutationRun) runMutants(ctx context.Context) {
-	mr.progress = report.NewTerminal(stdout, mr.pendingCount, mr.cfg.Verbose, mr.cfg.Quiet)
+	mr.term.BeginProgress(mr.pendingCount)
 	// Idle "(compiling)" heartbeat so the TTY doesn't sit silent during
 	// the first per-package go-test compile (no OnResult until the first
 	// mutant completes). First OnResult auto-stops it; the defer covers
 	// the all-cached / zero-pending paths where OnResult never fires.
-	mr.progress.StartHeartbeat()
-	defer mr.progress.StopHeartbeat()
+	mr.term.StartHeartbeat()
+	defer mr.term.StopHeartbeat()
 
 	// pool.Run mutates the slice in place.
 	// TimeoutPolicy resolves per-mutant deadlines from the per-test
@@ -687,13 +685,13 @@ func (mr *mutationRun) runMutants(ctx context.Context) {
 	// interval into the run, not on the very first mutant.
 	mr.lastCheckpoint = time.Now()
 	pool.Run(ctx, mr.mutants, func(m mutator.Mutant) {
-		mr.progress.OnResult(m)
+		mr.term.OnResult(m)
 		mr.checkpoint(false)
 	})
 	// End the bar's line now, before the equivalence phase prints on it.
 	// Stop the heartbeat first so its idle line can't repaint afterwards.
-	mr.progress.StopHeartbeat()
-	mr.progress.FinishProgress()
+	mr.term.StopHeartbeat()
+	mr.term.FinishProgress()
 
 	// Trivial Compiler Equivalence pass (opt-in). Recompile each
 	// surviving (LIVED) mutant with package-scoped `-gcflags=-S` and
@@ -752,15 +750,12 @@ func (mr *mutationRun) checkpoint(force bool) {
 // writeReports prints the summary and writes every requested report.
 func (mr *mutationRun) writeReports() (*report.Report, error) {
 	totalElapsed := time.Since(mr.coverStart)
-	r := report.Generate(mr.mutants, mr.goModule, totalElapsed, len(mr.suppressed))
-	// Breakdown only; the aggregate stays in MutantsSuppressed so the two
-	// suppression sources share one bucket everywhere else.
-	r.MutantsSuppressedByCalls = len(mr.callSuppressed)
-	mr.progress.Summary(r)
+	r := report.Generate(mr.mutants, mr.goModule, totalElapsed, len(mr.suppressed), len(mr.callSuppressed))
+	mr.term.Summary(r)
 	// Under --run-mutant-id the command line already is the re-check, so
 	// the hint would say nothing new.
 	if mr.cfg.RunMutantID == "" {
-		mr.progress.RecheckHint(r)
+		mr.term.RecheckHint(r)
 	}
 
 	if err := report.WriteJSON(r, mr.cfg.Output); err != nil {
@@ -768,18 +763,23 @@ func (mr *mutationRun) writeReports() (*report.Report, error) {
 	}
 	mr.term.Info("Report: %s", mr.cfg.Output)
 
-	if mr.opts.strykerOutput != "" {
-		if err := report.WriteStryker(mr.opts.strykerOutput, mr.mutants, mr.projectDir, effectiveVersion()); err != nil {
-			return nil, fmt.Errorf("writing Stryker report: %w", err)
+	if mr.opts.strykerOutput != "" || mr.opts.htmlOutput != "" {
+		strykerData, err := report.EncodeStryker(mr.mutants, mr.projectDir, effectiveVersion())
+		if err != nil {
+			return nil, fmt.Errorf("encoding Stryker report: %w", err)
 		}
-		mr.term.Info("Stryker report: %s", mr.opts.strykerOutput)
-	}
-
-	if mr.opts.htmlOutput != "" {
-		if err := report.WriteHTML(mr.opts.htmlOutput, mr.mutants, mr.projectDir, effectiveVersion()); err != nil {
-			return nil, fmt.Errorf("writing HTML report: %w", err)
+		if mr.opts.strykerOutput != "" {
+			if err := report.WriteStrykerBytes(mr.opts.strykerOutput, strykerData); err != nil {
+				return nil, fmt.Errorf("writing Stryker report: %w", err)
+			}
+			mr.term.Info("Stryker report: %s", mr.opts.strykerOutput)
 		}
-		mr.term.Info("HTML report: %s", mr.opts.htmlOutput)
+		if mr.opts.htmlOutput != "" {
+			if err := report.WriteHTMLBytes(mr.opts.htmlOutput, strykerData); err != nil {
+				return nil, fmt.Errorf("writing HTML report: %w", err)
+			}
+			mr.term.Info("HTML report: %s", mr.opts.htmlOutput)
+		}
 	}
 
 	if mr.opts.annotations == "github" {

@@ -49,8 +49,7 @@ type Report struct {
 	MutantsCached     int          `json:"mutants_cached,omitempty"`
 	MutantsSuppressed int          `json:"mutants_suppressed,omitempty"`
 	// MutantsSuppressedByCalls is the --exclude-calls share of
-	// MutantsSuppressed, not an additional bucket. Set by the caller after
-	// Generate, since only it knows the split.
+	// MutantsSuppressed, not an additional bucket.
 	MutantsSuppressedByCalls int            `json:"mutants_suppressed_by_calls,omitempty"`
 	MutantsEquivalent        int            `json:"mutants_equivalent,omitempty"`
 	MutantsRechecked         int            `json:"mutants_rechecked,omitempty"`
@@ -117,31 +116,39 @@ func (r *Report) count(m mutator.Mutant) {
 	}
 }
 
-// Generate builds a Report from the list of mutants. suppressedCount
-// is the number of mutants dropped before this point by
-// `// gomutants:disable*` directives or by --exclude-calls — they are not
-// in `mutants` and contribute to no count except `MutantsSuppressed`.
-// Callers that know the split set MutantsSuppressedByCalls afterwards.
-func Generate(mutants []mutator.Mutant, goModule string, elapsed time.Duration, suppressedCount int) *Report {
+// Generate builds a Report from the list of mutants. suppressed is the total
+// number of mutants dropped before this point by `// gomutants:disable*`
+// directives or by --exclude-calls, and suppressedByCalls is the
+// --exclude-calls share of that total. Suppressed mutants are not in `mutants`
+// and contribute to no count except MutantsSuppressed and
+// MutantsSuppressedByCalls.
+func Generate(mutants []mutator.Mutant, goModule string, elapsed time.Duration, suppressed, suppressedByCalls int) *Report {
 	r := &Report{
-		GoModule:          goModule,
-		ElapsedTime:       elapsed.Seconds(),
-		MutatorStatistics: make(map[string]int),
-		MutantsSuppressed: suppressedCount,
+		GoModule:                 goModule,
+		ElapsedTime:              elapsed.Seconds(),
+		MutatorStatistics:        make(map[string]int),
+		MutantsSuppressed:        suppressed,
+		MutantsSuppressedByCalls: suppressedByCalls,
 	}
 
-	fileMap := make(map[string][]MutationReport)
+	// Group mutations by file in first-seen order in a single pass.
+	fileIdx := make(map[string]int)
 
 	for _, m := range mutants {
 		r.count(m)
 
 		// Mutator statistics use lower_snake_case keys.
-		statKey := strings.ToLower(string(m.Type))
 		if m.Status != mutator.StatusNotCovered {
-			r.MutatorStatistics[statKey]++
+			r.MutatorStatistics[strings.ToLower(string(m.Type))]++
 		}
 
-		mr := MutationReport{
+		idx, ok := fileIdx[m.RelFile]
+		if !ok {
+			idx = len(r.Files)
+			fileIdx[m.RelFile] = idx
+			r.Files = append(r.Files, FileReport{FileName: m.RelFile})
+		}
+		r.Files[idx].Mutations = append(r.Files[idx].Mutations, MutationReport{
 			ID:          m.StableID,
 			Type:        string(m.Type),
 			Status:      m.Status.String(),
@@ -149,31 +156,11 @@ func Generate(mutants []mutator.Mutant, goModule string, elapsed time.Duration, 
 			Column:      m.Col,
 			Original:    m.Original,
 			Replacement: m.Replacement,
-		}
-		fileMap[m.RelFile] = append(fileMap[m.RelFile], mr)
-	}
-
-	// Build file reports in the order files appear.
-	seen := make(map[string]bool)
-	for _, m := range mutants {
-		if seen[m.RelFile] {
-			continue
-		}
-		seen[m.RelFile] = true
-		r.Files = append(r.Files, FileReport{
-			FileName:  m.RelFile,
-			Mutations: fileMap[m.RelFile],
 		})
 	}
 
-	// Compute efficacy and coverage.
-	tested := r.MutantsKilled + r.MutantsLived
-	if tested > 0 {
-		r.TestEfficacy = float64(r.MutantsKilled) / float64(tested) * 100
-	}
-	if r.MutantsTotal > 0 {
-		r.MutationsCoverage = float64(r.MutantsTotal-r.MutantsNotCovered) / float64(r.MutantsTotal) * 100
-	}
+	r.TestEfficacy = pct(r.MutantsKilled, r.MutantsKilled+r.MutantsLived)
+	r.MutationsCoverage = pct(r.MutantsTotal-r.MutantsNotCovered, r.MutantsTotal)
 
 	return r
 }
@@ -181,15 +168,9 @@ func Generate(mutants []mutator.Mutant, goModule string, elapsed time.Duration, 
 // marshalJSON is swappable for testing.
 var marshalJSON = json.Marshal
 
-// WriteJSON writes the report to a file.
+// WriteJSON writes the report to a file, creating parent directories as needed.
 func WriteJSON(r *Report, path string) error {
-	return writeJSONFile(path, r)
-}
-
-// writeJSONFile marshals v as JSON and writes it to path, creating parent
-// directories as needed. Shared by WriteJSON and WriteStryker.
-func writeJSONFile(path string, v any) error {
-	data, err := marshalJSON(v)
+	data, err := marshalJSON(r)
 	if err != nil {
 		return err
 	}
@@ -197,7 +178,7 @@ func writeJSONFile(path string, v any) error {
 }
 
 // writeFile writes data to path, creating parent directories as needed.
-// Shared by writeJSONFile and WriteHTML.
+// Shared by WriteJSON, WriteStrykerBytes, and WriteHTMLBytes.
 func writeFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err

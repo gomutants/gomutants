@@ -3282,8 +3282,7 @@ func TestWriteReportsRecheckHint(t *testing.T) {
 				mutants: []mutator.Mutant{{
 					StableID: "add.go:Add:ARITHMETIC_BASE#1", RelFile: "add.go", Status: mutator.StatusLived,
 				}},
-				term:     report.NewTerminal(&buf, 0, false, true),
-				progress: report.NewTerminal(&buf, 0, false, true),
+				term: report.NewTerminal(&buf, 0, false, true),
 			}
 			if _, err := mr.writeReports(); err != nil {
 				t.Fatal(err)
