@@ -32,9 +32,7 @@ func (c slotCtx) predeclared(name string) bool {
 
 // text returns e exactly as written in the source.
 func (c slotCtx) text(e ast.Expr) string {
-	start := c.fset.Position(e.Pos()).Offset
-	end := c.fset.Position(e.End()).Offset
-	return string(c.src[start:end])
+	return srcText(c.fset, c.src, e.Pos(), e.End())
 }
 
 // typeText returns the slot type exactly as written in the source. Because
@@ -119,17 +117,7 @@ func (m *returnValue) Discover(fset *token.FileSet, file *ast.File, src []byte) 
 			if ctx.text(ctx.expr) == replacement {
 				continue
 			}
-			pos := fset.Position(slot.Pos())
-			endOffset := fset.Position(slot.End()).Offset
-			original := string(src[pos.Offset:endOffset])
-			out = append(out, MutantCandidate{
-				Type:        m.typ,
-				Pos:         Position{Filename: pos.Filename, Line: pos.Line, Column: pos.Column, Offset: pos.Offset},
-				Original:    original,
-				Replacement: replacement,
-				StartOffset: pos.Offset,
-				EndOffset:   endOffset,
-			})
+			out = append(out, spanCandidate(fset, src, m.typ, slot.Pos(), slot.End(), replacement))
 		}
 	})
 	return out
