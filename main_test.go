@@ -609,16 +609,21 @@ func TestRunMemoryCapErrorsExitUsage(t *testing.T) {
 	}
 }
 
-// TestParseFlagsMemoryCap: a valid --memory-cap is parsed into the flags.
+// TestParseFlagsMemoryCap: a valid --memory-cap is parsed into the config.
 // TestRunMemoryCapErrorsExitUsage can't tell: a flag that isn't defined
 // is a usage error naming memory-cap too.
 func TestParseFlagsMemoryCap(t *testing.T) {
+	t.Chdir(t.TempDir())
 	opts, err := parseFlags([]string{"--memory-cap=4GiB", "./..."})
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
-	if opts.flags.MemoryCap != "4GiB" {
-		t.Errorf("MemoryCap = %q, want 4GiB", opts.flags.MemoryCap)
+	cfg, _, err := loadConfig(opts)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.MemoryCap != "4GiB" {
+		t.Errorf("MemoryCap = %q, want 4GiB", cfg.MemoryCap)
 	}
 }
 
@@ -949,15 +954,14 @@ func TestTimeoutPolicyFor(t *testing.T) {
 	want := func(adaptive bool) runner.TimeoutPolicy {
 		return runner.TimeoutPolicy{Global: global, Margin: margin, Min: floor, Adaptive: adaptive}
 	}
-	off := false
 	cases := []struct {
 		name string
 		cfg  config.Config
 		want runner.TimeoutPolicy
 	}{
-		{"no test flags", config.Config{}, want(true)},
-		{"test flags set", config.Config{TestFlags: "-race"}, want(true)},
-		{"adaptive off", config.Config{TestFlags: "-short", AdaptiveTimeout: &off}, want(false)},
+		{"no test flags", config.Config{AdaptiveTimeout: true}, want(true)},
+		{"test flags set", config.Config{TestFlags: "-race", AdaptiveTimeout: true}, want(true)},
+		{"adaptive off", config.Config{TestFlags: "-short", AdaptiveTimeout: false}, want(false)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -977,17 +981,16 @@ func TestTimeoutPolicyFor(t *testing.T) {
 // measured; a ceiling at the floor or above stays as it is either way.
 func TestTimeoutPolicyForFloorsCeiling(t *testing.T) {
 	const floor = 2 * time.Second
-	off := false
 	cases := []struct {
 		name     string
-		adaptive *bool
+		adaptive bool
 		global   time.Duration
 		want     time.Duration
 	}{
-		{"adaptive, ceiling below the floor", nil, 1887 * time.Millisecond, floor},
-		{"adaptive, ceiling at the floor", nil, floor, floor},
-		{"adaptive, ceiling above the floor", nil, 3 * time.Second, 3 * time.Second},
-		{"adaptive off, ceiling below the floor", &off, 1887 * time.Millisecond, 1887 * time.Millisecond},
+		{"adaptive, ceiling below the floor", true, 1887 * time.Millisecond, floor},
+		{"adaptive, ceiling at the floor", true, floor, floor},
+		{"adaptive, ceiling above the floor", true, 3 * time.Second, 3 * time.Second},
+		{"adaptive off, ceiling below the floor", false, 1887 * time.Millisecond, 1887 * time.Millisecond},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3414,5 +3417,122 @@ func TestRun_ResolveDepsIncludesCoverPkg(t *testing.T) {
 	}
 	if !slices.Contains(gotPatterns, "./...") {
 		t.Errorf("resolveDepsFunc patterns = %v, want --coverpkg entries included", gotPatterns)
+	}
+}
+
+func TestFlagName(t *testing.T) {
+	cases := []struct {
+		in             string
+		wantName       string
+		wantTestPrefix bool
+		wantOK         bool
+	}{
+		{"-short", "short", false, true},
+		{"--short", "short", false, true},
+		{"-count=2", "count", false, true},
+		{"--count=2", "count", false, true},
+		{"-rapid.checks=20", "rapid.checks", false, true},
+		{"-test.run=TestFoo", "run", true, true},
+		{"--test.run=TestFoo", "run", true, true},
+		{"-test.coverprofile=/tmp/c.out", "coverprofile", true, true},
+		{"-testdata=x", "testdata", false, true},
+		{"all=-N", "", false, false},
+		{"./...", "", false, false},
+		{"", "", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			name, hasTest, ok := flagName(tc.in)
+			if ok != tc.wantOK || hasTest != tc.wantTestPrefix || name != tc.wantName {
+				t.Errorf("flagName(%q) = (%q, %v, %v), want (%q, %v, %v)",
+					tc.in, name, hasTest, ok, tc.wantName, tc.wantTestPrefix, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestSplitAndTrim(t *testing.T) {
+	tests := []struct {
+		input string
+		want  []string
+	}{
+		{"a,b,c", []string{"a", "b", "c"}},
+		{" a , b , c ", []string{"a", "b", "c"}},
+		{"single", []string{"single"}},
+		{"  spaced  ", []string{"spaced"}},
+		{"", nil},
+		{",,,", nil},
+	}
+	for _, tc := range tests {
+		got := splitAndTrim(tc.input)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("splitAndTrim(%q) = %v, want %v", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestLoadConfigOverlaysCLIOnYAML(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, ".gomutants.yml")
+	yamlBody := `workers: 4
+test-cpu: 2
+timeout-coefficient: 15
+timeout-margin: 4.5
+timeout-min: 5s
+adaptive-timeout: true
+detect-equivalent: true
+checkpoint-interval: 30s
+tags: integration
+test-flags: -short
+memory-cap: 4GiB
+exclude-calls:
+  - "fromyaml.*"
+exclude-calls-defaults: false
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unpassed CLI flags preserve YAML values.
+	opts, err := parseFlags([]string{"--config", cfgPath})
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	cfg, _, err := loadConfig(opts)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Workers != 4 || cfg.TestCPU != 2 || cfg.TimeoutCoefficient != 15 ||
+		cfg.TimeoutMargin != 4.5 || cfg.TimeoutMin != 5*time.Second ||
+		!cfg.AdaptiveTimeout || !cfg.DetectEquivalent || cfg.CheckpointInterval != 30*time.Second ||
+		cfg.Tags != "integration" || cfg.TestFlags != "-short" || cfg.MemoryCap != "4GiB" ||
+		!slices.Equal(cfg.ExcludeCalls, []string{"fromyaml.*"}) || cfg.ExcludeCallsDefaults {
+		t.Fatalf("unpassed CLI flags clobbered YAML: %+v", cfg)
+	}
+
+	// Explicit CLI flags (including =false and =0) override YAML.
+	opts2, err := parseFlags([]string{
+		"--config", cfgPath,
+		"--workers=8",
+		"--adaptive-timeout=false",
+		"--detect-equivalent=false",
+		"--checkpoint-interval=0",
+		"--exclude-calls=log.Print*, *.Debug",
+		"--exclude-calls-defaults=true",
+		"--memory-cap=off",
+		"--integration",
+	})
+	if err != nil {
+		t.Fatalf("parseFlags override: %v", err)
+	}
+	cfg2, _, err := loadConfig(opts2)
+	if err != nil {
+		t.Fatalf("loadConfig override: %v", err)
+	}
+	if cfg2.Workers != 8 || cfg2.AdaptiveTimeout || cfg2.DetectEquivalent ||
+		cfg2.CheckpointInterval != 0 || !cfg2.ExcludeCallsDefaults ||
+		!slices.Equal(cfg2.ExcludeCalls, []string{"log.Print*", "*.Debug"}) ||
+		cfg2.MemoryCap != "off" || !cfg2.Integration || cfg2.Tags != "integration" {
+		t.Fatalf("CLI override mismatch: %+v", cfg2)
 	}
 }

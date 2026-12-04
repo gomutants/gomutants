@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"io"
 	"os"
@@ -21,16 +20,24 @@ var directivePrefixBytes = []byte(directivePrefix)
 
 type directiveKind int
 
-// directiveSameLine MUST stay at iota=0. The self-suppression on the
-// `case "disable":` arm of parseDirective relies on the var's zero-value
-// matching this constant — reorder these and the suppression silently
-// masks a real bug.
 const (
 	directiveSameLine directiveKind = iota
 	directiveNextLine
 	directiveFunc
 	directiveRegexp
 )
+
+var directiveKinds = map[string]directiveKind{
+	"disable":           directiveSameLine,
+	"disable-next-line": directiveNextLine,
+	"disable-func":      directiveFunc,
+	"disable-regexp":    directiveRegexp,
+}
+
+// defaultRegistry validates directive mutator names against the same
+// registered-type set as --only/--disable (independent of user filters so
+// typos always surface).
+var defaultRegistry = mutator.NewRegistry()
 
 // directive is a parsed `// gomutants:disable*` source annotation.
 // Mutators nil means "all mutators". FuncStart/FuncEnd are populated
@@ -54,116 +61,53 @@ func warnf(w io.Writer, relPath string, line int, format string, args ...any) {
 }
 
 // FilterByDirectives drops mutants matched by any `// gomutants:disable*`
-// directive in their source file. Returns the surviving mutants and the
-// suppressions for reporting. Malformed directives and unknown mutator
-// names are written to os.Stderr and the offending directive (or name)
-// is dropped.
-//
-// Not idempotent: warnings are emitted on each call. Call once per run,
-// after all other discovery filters have run.
-//
-// This entry point reads and parses each file itself. Prefer
-// FilterByDirectivesWithCache when you already have the parse cache from
-// Discover — it skips the duplicate read+parse.
-func FilterByDirectives(fset *token.FileSet, mutants []mutator.Mutant) ([]mutator.Mutant, []Suppression, error) {
-	return filterByDirectives(fset, mutants, nil, os.Stderr)
-}
-
-// FilterByDirectivesWithCache is the cache-aware variant: it reuses the
-// (src, *ast.File) entries from Discover.Files instead of reading and
-// parsing each file a second time. Files entries missing from the cache
-// fall back to the read+parse path so this also tolerates partial caches.
-func FilterByDirectivesWithCache(fset *token.FileSet, mutants []mutator.Mutant, files map[string]*ParsedFile) ([]mutator.Mutant, []Suppression, error) {
-	return filterByDirectives(fset, mutants, files, os.Stderr)
-}
-
-// FilterByDirectivesTo is FilterByDirectivesWithCache with its warnings
-// written to warn instead of os.Stderr, for a pre-check whose files a
-// later FilterByDirectivesWithCache call indexes again: it holds them back
-// and prints them only when that later call will not run, so a malformed
-// directive is reported once either way.
-func FilterByDirectivesTo(fset *token.FileSet, mutants []mutator.Mutant, files map[string]*ParsedFile, warn io.Writer) ([]mutator.Mutant, []Suppression, error) {
-	return filterByDirectives(fset, mutants, files, warn)
-}
-
-func filterByDirectives(fset *token.FileSet, mutants []mutator.Mutant, files map[string]*ParsedFile, warn io.Writer) ([]mutator.Mutant, []Suppression, error) {
-	if len(mutants) == 0 {
-		return mutants, nil, nil
+// directive in their source file, reusing the parse cache from Discover.
+// Malformed directives and unknown mutator names are written to warn (or
+// os.Stderr when warn is nil) and the offending directive (or name) is
+// dropped. A file absent from files is treated as having no directives.
+func FilterByDirectives(fset *token.FileSet, mutants []mutator.Mutant, files map[string]*ParsedFile, warn io.Writer) ([]mutator.Mutant, []Suppression) {
+	if warn == nil {
+		warn = os.Stderr
 	}
-
 	indexes := make(map[string]*fileIndex)
-	for _, m := range mutants {
-		if _, seen := indexes[m.File]; seen {
-			continue
-		}
-		idx, err := indexFor(fset, m.File, m.RelFile, files, warn)
-		if err != nil {
-			return nil, nil, err
-		}
-		indexes[m.File] = idx
-	}
-
 	kept := make([]mutator.Mutant, 0, len(mutants))
 	var suppressed []Suppression
 	for _, m := range mutants {
-		idx := indexes[m.File]
+		idx, seen := indexes[m.File]
+		if !seen {
+			idx = buildFileIndex(fset, files[m.File], m.RelFile, warn)
+			indexes[m.File] = idx
+		}
 		if d, ok := matchMutant(idx, m); ok {
 			suppressed = append(suppressed, Suppression{Mutant: m, Reason: d.Reason})
 			continue
 		}
 		kept = append(kept, m)
 	}
-	return kept, suppressed, nil
+	return kept, suppressed
 }
 
 // fileIndex organises directives so each mutant lookup is O(1) for
-// line-scoped directives and O(F+R) for func-scope and regexp.
+// line-scoped directives (same-line appended before next-line to preserve
+// priority) and O(F+R) for func-scope and regexp.
 type fileIndex struct {
-	sameLine map[int][]directive
-	nextLine map[int][]directive
-	funcs    []directive
-	regexps  []directive
-	lines    []string
+	byLine  map[int][]directive
+	funcs   []directive
+	regexps []directive
+	lines   []string
 }
 
-// indexFor returns the per-file directive index, preferring the parse
-// cache. Cache misses fall back to reading and parsing the file from disk.
-func indexFor(fset *token.FileSet, path, relPath string, files map[string]*ParsedFile, warn io.Writer) (*fileIndex, error) {
-	if pf, ok := files[path]; ok {
-		return buildFileIndex(fset, pf.Src, pf.File, relPath, warn), nil
-	}
-	src, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", path, err)
+func buildFileIndex(fset *token.FileSet, pf *ParsedFile, relPath string, warn io.Writer) *fileIndex {
+	if pf == nil {
+		return &fileIndex{}
 	}
 	// gomutants:disable-next-line BRANCH_IF reason="fast-path optimisation; identical observable when removed (the slow path also yields an empty index for files without the prefix)"
-	if !bytes.Contains(src, directivePrefixBytes) {
-		return &fileIndex{}, nil
-	}
-	// ParseComments is required so funcDecl.Doc is populated and we can
-	// distinguish a comment that sits on a function declaration from one
-	// that floats free in the file.
-	file, err := parser.ParseFile(fset, path, src, parser.ParseComments)
-	if err != nil {
-		return &fileIndex{}, nil
-	}
-	return buildFileIndex(fset, src, file, relPath, warn), nil
-}
-
-// buildFileIndex builds the per-file directive index from already-parsed
-// source. Both FilterByDirectives (after a fresh read+parse) and
-// FilterByDirectivesWithCache (via the Discover cache) funnel through here.
-func buildFileIndex(fset *token.FileSet, src []byte, file *ast.File, relPath string, warn io.Writer) *fileIndex {
-	// This guard is for the cache-path callers — indexFor's no-cache
-	// path already gates the parse on the same check, so it never
-	// reaches this point with a no-prefix file.
-	// gomutants:disable-next-line BRANCH_IF reason="fast-path optimisation; identical observable when removed (the slow path also yields an empty index for files without the prefix)"
-	if !bytes.Contains(src, directivePrefixBytes) {
+	if !bytes.Contains(pf.Src, directivePrefixBytes) {
 		return &fileIndex{}
 	}
 
 	funcRangeByDocPos := make(map[token.Pos][2]int)
-	for _, decl := range file.Decls {
+	for _, decl := range pf.File.Decls {
 		fd, ok := decl.(*ast.FuncDecl)
 		if !ok || fd.Doc == nil || fd.Body == nil {
 			continue
@@ -174,8 +118,7 @@ func buildFileIndex(fset *token.FileSet, src []byte, file *ast.File, relPath str
 	}
 
 	idx := &fileIndex{
-		sameLine: make(map[int][]directive),
-		nextLine: make(map[int][]directive),
+		byLine: make(map[int][]directive),
 	}
 
 	type pendingNextLine struct {
@@ -184,7 +127,7 @@ func buildFileIndex(fset *token.FileSet, src []byte, file *ast.File, relPath str
 	}
 	var pending []pendingNextLine
 
-	for _, cg := range file.Comments {
+	for _, cg := range pf.File.Comments {
 		funcRange, isFuncDoc := funcRangeByDocPos[cg.Pos()]
 		for _, c := range cg.List {
 			// Block comments (`/* ... */`) reach this point with their
@@ -201,7 +144,7 @@ func buildFileIndex(fset *token.FileSet, src []byte, file *ast.File, relPath str
 			}
 			switch d.Kind {
 			case directiveSameLine:
-				idx.sameLine[line] = append(idx.sameLine[line], d)
+				idx.byLine[line] = append(idx.byLine[line], d)
 			case directiveNextLine:
 				pending = append(pending, pendingNextLine{d, line})
 			case directiveFunc:
@@ -224,7 +167,7 @@ func buildFileIndex(fset *token.FileSet, src []byte, file *ast.File, relPath str
 	// this skips the allocation entirely.
 	// gomutants:disable-next-line CONDITIONALS_BOUNDARY reason="optimisation gate; widening to `>=` (always true) just allocates lines unnecessarily, no observable change"
 	if len(pending) > 0 || len(idx.regexps) > 0 {
-		idx.lines = strings.Split(string(src), "\n")
+		idx.lines = strings.Split(string(pf.Src), "\n")
 	}
 	for _, p := range pending {
 		target := nextNonCommentLine(idx.lines, p.sourceLine)
@@ -232,18 +175,13 @@ func buildFileIndex(fset *token.FileSet, src []byte, file *ast.File, relPath str
 			warnf(warn, relPath, p.sourceLine, "disable-next-line has no following code (skipped)")
 			continue
 		}
-		idx.nextLine[target] = append(idx.nextLine[target], p.d)
+		idx.byLine[target] = append(idx.byLine[target], p.d)
 	}
 	return idx
 }
 
 func matchMutant(idx *fileIndex, m mutator.Mutant) (directive, bool) {
-	for _, d := range idx.sameLine[m.Line] {
-		if directiveMatchesType(d, m.Type) {
-			return d, true
-		}
-	}
-	for _, d := range idx.nextLine[m.Line] {
+	for _, d := range idx.byLine[m.Line] {
 		if directiveMatchesType(d, m.Type) {
 			return d, true
 		}
@@ -280,20 +218,10 @@ func parseDirective(text string, line int, relPath string, warn io.Writer) (dire
 	rest := strings.TrimPrefix(text, directivePrefix)
 	kindStr, rest := splitFirstWord(rest)
 
-	var kind directiveKind
-	switch kindStr {
-	case "disable":
-		kind = directiveSameLine // gomutants:disable BRANCH_CASE,STATEMENT_REMOVE reason="directiveSameLine == 0 == zero-value of directiveKind, so the explicit assignment is observably identical to relying on the var's zero value"
-	case "disable-next-line":
-		kind = directiveNextLine
-	case "disable-func":
-		kind = directiveFunc
-	case "disable-regexp":
-		kind = directiveRegexp
-	default:
+	kind, ok := directiveKinds[kindStr]
+	if !ok {
 		// Unrecognised kind under the gomutants: namespace. Silent so a
-		// future kind added in a newer release doesn't break older
-		// runs.
+		// future kind added in a newer release doesn't break older runs.
 		return directive{}, false
 	}
 
@@ -330,7 +258,7 @@ func parseDirective(text string, line int, relPath string, warn io.Writer) (dire
 				continue
 			}
 			named++
-			if !isKnownMutator(name) {
+			if !defaultRegistry.IsKnown(name) {
 				if d.Kind == directiveRegexp {
 					warnf(warn, relPath, line, "unknown mutator %q in disable-regexp directive (note: patterns cannot contain whitespace; use \\s) (skipped)", name)
 				} else {
@@ -356,8 +284,7 @@ func parseDirective(text string, line int, relPath string, warn io.Writer) (dire
 func splitFirstWord(s string) (first, rest string) {
 	s = strings.TrimLeft(s, " \t")
 	i := strings.IndexAny(s, " \t")
-	// gomutants:disable-next-line CONDITIONALS_BOUNDARY reason="`< → <=` would also accept i==0; after the leading TrimLeft above, position 0 is never whitespace, so i==0 is unreachable and the boundary widening is observably identical"
-	if i < 0 {
+	if i == -1 {
 		return s, ""
 	}
 	return s[:i], strings.TrimLeft(s[i:], " \t")
@@ -391,15 +318,4 @@ func nextNonCommentLine(lines []string, directiveLine int) int {
 		return l
 	}
 	return 0
-}
-
-// defaultRegistry backs isKnownMutator so directive validation runs
-// against the same registered-type set as --only/--disable validation
-// (Registry.IsKnown). Names are validated independent of the user's
-// --only/--disable so directive typos surface even when the user has
-// narrowed their set.
-var defaultRegistry = mutator.NewRegistry()
-
-func isKnownMutator(name string) bool {
-	return defaultRegistry.IsKnown(name)
 }

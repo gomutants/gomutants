@@ -47,7 +47,7 @@ func FuzzParseDirective(f *testing.F) {
 			return
 		}
 		for typ := range d.Mutators {
-			if !isKnownMutator(string(typ)) {
+			if !defaultRegistry.IsKnown(string(typ)) {
 				t.Fatalf("directive %q accepted unknown mutator %q", text, typ)
 			}
 		}

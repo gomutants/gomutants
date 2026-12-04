@@ -1,6 +1,7 @@
 package discover
 
 import (
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -27,7 +28,7 @@ func TestNewExcluderSkipsBlanksKeepsLater(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e == nil || len(e.patterns) != 1 {
+	if e == nil || len(e.regexpSet) != 1 {
 		t.Fatalf("want 1 pattern after a leading blank, got %+v", e)
 	}
 	if !e.Match("x/vendor/y.go") {
@@ -53,8 +54,8 @@ func TestNewExcluderValid(t *testing.T) {
 	if e == nil {
 		t.Fatal("want non-nil Excluder")
 	}
-	if len(e.patterns) != 2 {
-		t.Errorf("want 2 compiled patterns, got %d", len(e.patterns))
+	if len(e.regexpSet) != 2 {
+		t.Errorf("want 2 compiled patterns, got %d", len(e.regexpSet))
 	}
 }
 
@@ -145,18 +146,18 @@ func TestApplyExcludes(t *testing.T) {
 	}
 }
 
-func TestExcludeRelPath(t *testing.T) {
-	got := excludeRelPath("/m", "/m/internal/foo", "bar.go")
+func TestRelSlashPath(t *testing.T) {
+	got := relSlashPath("/m", filepath.Join("/m/internal/foo", "bar.go"))
 	if got != "internal/foo/bar.go" {
 		t.Errorf("got %q, want internal/foo/bar.go", got)
 	}
 }
 
-func TestExcludeRelPathFallback(t *testing.T) {
+func TestRelSlashPathFallback(t *testing.T) {
 	// A relative moduleRoot against an absolute file path makes filepath.Rel
 	// fail; the fallback returns the slash-form absolute path so a pattern
 	// still gets a shot at matching.
-	got := excludeRelPath("rel/root", "/abs/dir", "f.go")
+	got := relSlashPath("rel/root", filepath.Join("/abs/dir", "f.go"))
 	if got != "/abs/dir/f.go" {
 		t.Errorf("got %q, want /abs/dir/f.go", got)
 	}

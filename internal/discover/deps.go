@@ -1,12 +1,8 @@
 package discover
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
-	"os/exec"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -31,26 +27,6 @@ type PackageDeps struct {
 	EmbedFiles map[string][]string
 }
 
-type goListModuleJSON struct {
-	Main    bool `json:"Main"`
-	Replace *struct {
-		Version string `json:"Version"`
-	} `json:"Replace"`
-}
-
-type goListDepJSON struct {
-	Dir        string            `json:"Dir"`
-	ImportPath string            `json:"ImportPath"`
-	ForTest    string            `json:"ForTest"`
-	Standard   bool              `json:"Standard"`
-	Module     *goListModuleJSON `json:"Module"`
-	Deps       []string          `json:"Deps"`
-	EmbedFiles []string          `json:"EmbedFiles"`
-	Error      *struct {
-		Err string `json:"Err"`
-	} `json:"Error"`
-}
-
 // ResolveDeps runs `go list -deps -test -json` using the Go toolchain at
 // goroot to resolve the transitive local production and test dependencies
 // (plus production //go:embed inputs) of patterns. tags, when non-empty, is
@@ -61,101 +37,54 @@ type goListDepJSON struct {
 // versioned modules are pinned by go.mod/go.sum. Main-module packages and
 // local filesystem `replace` targets are included.
 func ResolveDeps(ctx context.Context, dir, goroot string, patterns []string, tags string) (*PackageDeps, error) {
-	args := []string{"list", "-deps", "-test", "-json"}
-	if tags != "" {
-		args = append(args, "-tags="+tags)
-	}
-	args = append(args, patterns...)
-	goBin := filepath.Join(goroot, "bin", "go")
-	cmd := exec.CommandContext(ctx, goBin, args...)
-	cmd.Dir = dir
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("go list deps: %w\n%s", err, stderr.String())
-	}
-
-	return decodeGoListDeps(&stdout)
-}
-
-// decodeGoListDeps parses the JSON stream produced by `go list -deps -test -json`
-// into per-directory production and test dependency closures.
-func decodeGoListDeps(r io.Reader) (*PackageDeps, error) {
-	entries, err := parseGoListDeps(r)
+	entries, err := runGoList(ctx, filepath.Join(goroot, "bin", "go"), dir, "go list deps", []string{"-deps", "-test"}, patterns, tags)
 	if err != nil {
 		return nil, err
 	}
 	return buildPackageDeps(entries), nil
 }
 
-func parseGoListDeps(r io.Reader) ([]goListDepJSON, error) {
-	var entries []goListDepJSON
-	dec := json.NewDecoder(r)
-	for dec.More() {
-		var p goListDepJSON
-		if err := dec.Decode(&p); err != nil {
-			return nil, fmt.Errorf("parsing go list deps output: %w", err)
-		}
-		if p.Error != nil {
-			return nil, fmt.Errorf("go list deps error for %s: %s", p.ImportPath, p.Error.Err)
-		}
-		entries = append(entries, p)
-	}
-	return entries, nil
-}
-
-func indexLocalPackages(entries []goListDepJSON) (prodEntries, testEntries []goListDepJSON, dirByImport map[string]string, embedFiles map[string][]string) {
-	dirByImport = make(map[string]string)
-	embedFiles = make(map[string][]string)
+func buildPackageDeps(entries []goListPkg) *PackageDeps {
+	dirByImport := make(map[string]string)
+	embedFiles := make(map[string][]string)
 	for _, p := range entries {
-		if p.ForTest != "" {
-			testEntries = append(testEntries, p)
-			continue
-		}
 		// Synthetic test-main binaries (ImportPath "<pkg>.test", ForTest "")
 		// carry the test binary's combined Deps under the package's Dir;
 		// skip them so test imports never leak into ProdDeps.
-		if strings.HasSuffix(p.ImportPath, ".test") || !isLocalPkg(p) {
+		if p.ForTest != "" || strings.HasSuffix(p.ImportPath, ".test") || !isLocalPkg(p) {
 			continue
 		}
 		dirByImport[p.ImportPath] = p.Dir
 		if len(p.EmbedFiles) > 0 {
 			embedFiles[p.Dir] = p.EmbedFiles
 		}
-		prodEntries = append(prodEntries, p)
 	}
-	return prodEntries, testEntries, dirByImport, embedFiles
-}
-
-func buildPackageDeps(entries []goListDepJSON) *PackageDeps {
-	prodEntries, testEntries, dirByImport, embedFiles := indexLocalPackages(entries)
 
 	prodDeps := make(map[string][]string)
 	testDepSets := make(map[string]map[string]struct{})
-	for _, p := range prodEntries {
-		deps := localDepDirs(p.Dir, p.Deps, dirByImport)
-		if len(deps) > 0 {
-			prodDeps[p.Dir] = deps
-			addDirSet(testDepSets, p.Dir, deps)
-		}
-	}
-	for _, p := range testEntries {
-		ownerDir, ok := dirByImport[p.ForTest]
-		if !ok {
+	for _, p := range entries {
+		if p.ForTest != "" {
+			ownerDir, ok := dirByImport[p.ForTest]
+			if !ok {
+				continue
+			}
+			if deps := localDepDirs(ownerDir, p.Deps, dirByImport); len(deps) > 0 {
+				addDirSet(testDepSets, ownerDir, deps)
+			}
 			continue
 		}
-		deps := localDepDirs(ownerDir, p.Deps, dirByImport)
-		if len(deps) > 0 {
-			addDirSet(testDepSets, ownerDir, deps)
+		if _, ok := dirByImport[p.ImportPath]; !ok {
+			continue
+		}
+		if deps := localDepDirs(p.Dir, p.Deps, dirByImport); len(deps) > 0 {
+			prodDeps[p.Dir] = deps
+			addDirSet(testDepSets, p.Dir, deps)
 		}
 	}
 
 	testDeps := make(map[string][]string, len(testDepSets))
 	for ownerDir, set := range testDepSets {
-		testDeps[ownerDir] = sortedKeys(set)
+		testDeps[ownerDir] = slices.Sorted(maps.Keys(set))
 	}
 
 	return &PackageDeps{
@@ -165,19 +94,10 @@ func buildPackageDeps(entries []goListDepJSON) *PackageDeps {
 	}
 }
 
-func sortedKeys(set map[string]struct{}) []string {
-	out := make([]string, 0, len(set))
-	for k := range set {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
-}
-
 // isLocalPkg reports whether p is a mutable local package whose files on
 // disk can change without editing go.mod/go.sum: either part of a main
 // module or targeted by a filesystem `replace` directive (empty Version).
-func isLocalPkg(p goListDepJSON) bool {
+func isLocalPkg(p goListPkg) bool {
 	if p.Standard || p.Dir == "" || p.Module == nil {
 		return false
 	}
@@ -190,21 +110,15 @@ func isLocalPkg(p goListDepJSON) bool {
 // so cycles through external test packages resolve back to the real package.
 func localDepDirs(ownerDir string, deps []string, dirByImport map[string]string) []string {
 	seen := make(map[string]struct{})
-	var out []string
 	for _, dep := range deps {
 		imp, _, _ := strings.Cut(dep, " ")
 		depDir, ok := dirByImport[imp]
 		if !ok || depDir == ownerDir {
 			continue
 		}
-		if _, dup := seen[depDir]; dup {
-			continue
-		}
 		seen[depDir] = struct{}{}
-		out = append(out, depDir)
 	}
-	slices.Sort(out)
-	return out
+	return slices.Sorted(maps.Keys(seen))
 }
 
 func addDirSet(sets map[string]map[string]struct{}, owner string, dirs []string) {
@@ -216,4 +130,112 @@ func addDirSet(sets map[string]map[string]struct{}, owner string, dirs []string)
 	for _, d := range dirs {
 		s[d] = struct{}{}
 	}
+}
+
+// resolvePackagesFn indirects ResolvePackages so IntegrationClosure can be
+// unit-tested against canned package sets without shelling out to `go list`.
+var resolvePackagesFn = ResolvePackages
+
+// IntegrationClosure computes the reverse-dependency closure of the target
+// packages: R = targets ∪ {module-local packages whose imports or test
+// imports transitively reach a target}. Only R's tests can possibly kill a
+// mutant in a target package, so only R needs its test binaries built and its
+// tests run for the cross-package per-test coverage map.
+//
+// It returns the R import paths (usable directly as `go test` arguments),
+// their directories, and the -coverpkg value (the comma-joined target import
+// paths) so that tests in importing packages record coverage on the mutated
+// target code.
+func IntegrationClosure(ctx context.Context, dir string, targetImportPaths []string, moduleName, tags string) (rPatterns, rDirs []string, coverPkg string, err error) {
+	pkgs, err := resolvePackagesFn(ctx, dir, []string{moduleName + "/..."}, tags)
+	if err != nil {
+		return nil, nil, "", err
+	}
+
+	fwd, dirs := buildImportGraph(pkgs, moduleName)
+	r := reverseClosure(targetImportPaths, fwd)
+	return r, dirsFor(r, dirs), strings.Join(targetImportPaths, ","), nil
+}
+
+// buildImportGraph indexes the listed packages into a module-local forward
+// import graph (package → the in-module packages its production OR test code
+// imports) and an import-path → directory lookup.
+func buildImportGraph(pkgs []Package, moduleName string) (fwd map[string][]string, dirs map[string]string) {
+	fwd = make(map[string][]string, len(pkgs))
+	dirs = make(map[string]string, len(pkgs))
+	for _, p := range pkgs {
+		dirs[p.ImportPath] = p.Dir
+		fwd[p.ImportPath] = moduleLocalImports(p, moduleName)
+	}
+	return fwd, dirs
+}
+
+// dirsFor maps import paths to their directories in order, skipping any not
+// present in the lookup (a target outside the listed module set has no dir).
+func dirsFor(importPaths []string, dirs map[string]string) []string {
+	out := make([]string, 0, len(importPaths))
+	for _, ip := range importPaths {
+		if d, ok := dirs[ip]; ok {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// moduleLocalImports returns the union of a package's regular, in-test, and
+// external-test imports, keeping only those within moduleName. Deduplicated
+// so a package imported from both production and test code appears once.
+func moduleLocalImports(p Package, moduleName string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, group := range [][]string{p.Imports, p.TestImports, p.XTestImports} {
+		for _, imp := range group {
+			if !inModule(imp, moduleName) || seen[imp] {
+				continue
+			}
+			seen[imp] = true
+			out = append(out, imp)
+		}
+	}
+	return out
+}
+
+// inModule reports whether import path imp belongs to module moduleName —
+// either the module root package itself or a subpackage. The "/" guard stops
+// a sibling module sharing a name prefix from being treated as local.
+func inModule(imp, moduleName string) bool {
+	return imp == moduleName || strings.HasPrefix(imp, moduleName+"/")
+}
+
+// reverseClosure returns the set of packages that can reach any target by
+// following forward import edges — i.e. the targets plus every (transitive)
+// importer of a target — as a sorted, deduplicated slice.
+func reverseClosure(targets []string, fwd map[string][]string) []string {
+	rev := make(map[string][]string)
+	for pkg, deps := range fwd {
+		for _, dep := range deps {
+			rev[dep] = append(rev[dep], pkg)
+		}
+	}
+
+	visited := make(map[string]bool, len(targets))
+	var queue []string
+	for _, t := range targets {
+		if !visited[t] {
+			visited[t] = true
+			queue = append(queue, t)
+		}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, importer := range rev[cur] {
+			if !visited[importer] {
+				visited[importer] = true
+				queue = append(queue, importer)
+			}
+		}
+	}
+
+	return slices.Sorted(maps.Keys(visited))
 }

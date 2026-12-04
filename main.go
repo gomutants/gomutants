@@ -418,15 +418,14 @@ func runGoVersion(ctx context.Context) string {
 // floor), and the mutants that fall back to the ceiling would get less
 // time than the floor promises every mutant.
 func timeoutPolicyFor(cfg *config.Config, global time.Duration) runner.TimeoutPolicy {
-	adaptive := cfg.AdaptiveTimeoutEnabled()
-	if adaptive {
+	if cfg.AdaptiveTimeout {
 		global = max(global, cfg.TimeoutMin)
 	}
 	return runner.TimeoutPolicy{
 		Global:   global,
 		Margin:   cfg.TimeoutMargin,
 		Min:      cfg.TimeoutMin,
-		Adaptive: adaptive,
+		Adaptive: cfg.AdaptiveTimeout,
 	}
 }
 
@@ -451,8 +450,25 @@ var managedTestFlags = map[string]string{
 	"timeout": "the per-mutant deadline is computed by gomutants; see --timeout-coefficient, --timeout-margin, and --timeout-min",
 }
 
+// flagName extracts the flag name from one `go test` argv fragment:
+// leading dashes and any `=value` suffix stripped, plus the `test.`
+// prefix `go test` accepts as an alias for its own flags (`-test.run` and
+// `-run` are the same flag by the time the test binary parses them, and
+// the aliased spelling wins where both appear). hasTestPrefix reports
+// whether that `test.` prefix was present; ok is false for a field that
+// isn't a flag at all — a value sitting in its own field, as in
+// `-gcflags all=-N`.
+func flagName(field string) (name string, hasTestPrefix, ok bool) {
+	if !strings.HasPrefix(field, "-") {
+		return "", false, false
+	}
+	spelled, _, _ := strings.Cut(strings.TrimLeft(field, "-"), "=")
+	name, hasTestPrefix = strings.CutPrefix(spelled, "test.")
+	return name, hasTestPrefix, true
+}
+
 // checkTestFlags rejects --test-flags entries that collide with a flag
-// gomutants manages. Matching is on the flag name via config.FlagName, so
+// gomutants manages. Matching is on the flag name via flagName, so
 // `-overlay=x`, `-overlay x`, `--overlay`, and the `-test.`-prefixed
 // spelling are all caught, while a non-flag field never matches.
 //
@@ -484,17 +500,14 @@ func checkTestFlags(flags []string) error {
 			afterArgs = true
 			continue
 		}
-		if afterArgs {
-			spelled, _, _ := strings.Cut(strings.TrimLeft(f, "-"), "=")
-			if !strings.HasPrefix(spelled, "test.") {
-				continue
-			}
-		}
-		// FlagName yields "" for a field that isn't a flag at all (a
+		// flagName yields "" for a field that isn't a flag at all (a
 		// detached value, as in `-gcflags all=-N`), and "" is never a
 		// managed name — so a value that happens to spell one can't trip
 		// the check, with no separate skip branch to keep in sync.
-		name, _ := config.FlagName(f)
+		name, hasTestPrefix, _ := flagName(f)
+		if afterArgs && !hasTestPrefix {
+			continue
+		}
 		if reason, ok := managedTestFlags[name]; ok {
 			// Echo the spelling the user typed, not the canonical name:
 			// being told "-run is managed" after passing `-test.run` reads

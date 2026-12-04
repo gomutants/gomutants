@@ -223,7 +223,7 @@ func (mr *mutationRun) checkRunMutantID(ctx context.Context) error {
 func (mr *mutationRun) resolveEarlyTarget(ctx context.Context, scope []discover.Package, warn io.Writer) error {
 	id := mr.cfg.RunMutantID
 	fset := token.NewFileSet()
-	found := discover.DiscoverTo(fset, scope, mr.enabledMutators, mr.projectDir, mr.goModule, warn)
+	found := discover.Discover(fset, scope, mr.enabledMutators, mr.projectDir, warn)
 	target, err := discover.FilterByStableID(found.Mutants, id)
 	if err != nil {
 		return usageError(err)
@@ -430,7 +430,7 @@ func (mr *mutationRun) measureBaseline(ctx context.Context) error {
 	// Without this, users see "timeout: 4m" and assume each mutant has
 	// 4 minutes; in reality fast packages get sub-second deadlines.
 	timeoutLabel := "timeout"
-	if mr.cfg.AdaptiveTimeoutEnabled() {
+	if mr.cfg.AdaptiveTimeout {
 		timeoutLabel = "ceiling"
 	}
 	mr.term.PhaseDone(fmt.Sprintf("done (%s, %s: %s)", phaseDurationDisplay(baseline), timeoutLabel, mr.testTimeout.Round(time.Second)))
@@ -445,7 +445,7 @@ func (mr *mutationRun) measureBaseline(ctx context.Context) error {
 func (mr *mutationRun) discoverMutants(ctx context.Context) (map[string]*discover.ParsedFile, error) {
 	mr.term.Phase("Discovering mutants...")
 	fset := token.NewFileSet()
-	found := discover.DiscoverTo(fset, mr.discoveryPkgs(), mr.enabledMutators, mr.projectDir, mr.goModule, stderr)
+	found := discover.Discover(fset, mr.discoveryPkgs(), mr.enabledMutators, mr.projectDir, stderr)
 	mr.mutants = found.Mutants
 	if mr.cfg.RunMutantID != "" {
 		// checkRunMutantID resolved the id against the source as it was
@@ -476,7 +476,7 @@ func (mr *mutationRun) discoverMutants(ctx context.Context) (map[string]*discove
 	}
 	// Coverage only sets a status, so it can run after the filters that
 	// drop: it then skips the mutants they removed.
-	discover.FilterByCoverage(mr.mutants, mr.profile, mr.pkgs, mr.goModule)
+	discover.FilterByCoverage(mr.mutants, mr.profile)
 	mr.profile = nil
 	if mr.cfg.Verbose {
 		for _, s := range mr.suppressed {
@@ -526,10 +526,7 @@ func (mr *mutationRun) filterBySource(ctx context.Context, fset *token.FileSet, 
 		}
 		kept = discover.FilterByDiff(kept, ranges, gitRoot)
 	}
-	kept, suppressed, err = discover.FilterByDirectivesTo(fset, kept, files, warn)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("applying directives: %w", err)
-	}
+	kept, suppressed = discover.FilterByDirectives(fset, kept, files, warn)
 	// Directives run first so that where both could apply, the reason
 	// surfaced under --verbose is the one a human wrote at the site.
 	kept, callSuppressed = discover.FilterByCalls(fset, kept, files, mr.filters.callExcluder)
@@ -646,7 +643,7 @@ func (mr *mutationRun) applyCache() {
 	mr.pendingCount -= hits
 	// When equivalence detection is off this run, a cached EQUIVALENT
 	// must not surface — report the survivor honestly as LIVED.
-	if !mr.cfg.DetectEquivalentEnabled() {
+	if !mr.cfg.DetectEquivalent {
 		demoteEquivalents(mr.mutants)
 	}
 	mr.term.Info("Cache: %d mutant outcomes reused from %s", hits, mr.cfg.Cache)
@@ -699,7 +696,7 @@ func (mr *mutationRun) runMutants(ctx context.Context) {
 	// the detector), so a hard kill mid-pass keeps the equivalence work done
 	// so far. Cached EQUIVALENT survivors stay EQUIVALENT and are skipped
 	// (their Status is no longer LIVED).
-	if mr.cfg.DetectEquivalentEnabled() {
+	if mr.cfg.DetectEquivalent {
 		mr.term.Phase("Detecting equivalent mutants...")
 		det := tce.NewDetector(mr.projectDir, mr.cfg.Tags, mr.srcCache)
 		equiv := det.Run(ctx, mr.mutants, mr.cfg.Workers, mr.tmpDir, func(mutator.Mutant) {

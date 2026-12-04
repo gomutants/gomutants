@@ -2,6 +2,7 @@ package discover
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,9 +13,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
+	"github.com/gomutants/gomutants/internal/coverage"
 	"github.com/gomutants/gomutants/internal/mutator"
 )
 
@@ -40,102 +42,117 @@ type Package struct {
 	EmbedFiles []string
 }
 
-// goListJSON mirrors the fields we need from `go list -json`.
-type goListJSON struct {
-	Dir          string   `json:"Dir"`
-	ImportPath   string   `json:"ImportPath"`
-	GoFiles      []string `json:"GoFiles"`
-	TestGoFiles  []string `json:"TestGoFiles"`
-	Imports      []string `json:"Imports"`
-	TestImports  []string `json:"TestImports"`
-	XTestImports []string `json:"XTestImports"`
-	EmbedFiles   []string `json:"EmbedFiles"`
-	Error        *struct {
+type goListModuleJSON struct {
+	Main    bool `json:"Main"`
+	Replace *struct {
+		Version string `json:"Version"`
+	} `json:"Replace"`
+}
+
+// goListPkg mirrors the fields we decode from `go list -json` (both plain
+// package resolution and `-deps -test` dependency resolution). Embedding
+// Package lets encoding/json populate all eight Package fields directly.
+type goListPkg struct {
+	Package
+	ForTest  string            `json:"ForTest"`
+	Standard bool              `json:"Standard"`
+	Module   *goListModuleJSON `json:"Module"`
+	Deps     []string          `json:"Deps"`
+	Error    *struct {
 		Err string `json:"Err"`
 	} `json:"Error"`
 }
 
-// ResolvePackages runs `go list -json` to resolve package patterns. tags,
-// when non-empty, is forwarded as `-tags=<value>` so packages whose only
-// files are behind matching build constraints are still resolved.
-func ResolvePackages(ctx context.Context, dir string, patterns []string, tags string) ([]Package, error) {
-	args := []string{"list", "-json"}
+// execCmd runs bin with args in dir and returns its captured stdout, stderr,
+// and run error.
+func execCmd(ctx context.Context, dir, bin string, args ...string) (stdout []byte, stderr string, err error) {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = dir
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err = cmd.Run()
+	return outBuf.Bytes(), errBuf.String(), err
+}
+
+// runGoList executes `<goBin> list <extraArgs...> -json [-tags=...] <patterns...>`
+// in dir and decodes the resulting JSON stream.
+func runGoList(ctx context.Context, goBin, dir, errPrefix string, extraArgs, patterns []string, tags string) ([]goListPkg, error) {
+	args := append([]string{"list"}, extraArgs...)
+	args = append(args, "-json")
 	if tags != "" {
 		args = append(args, "-tags="+tags)
 	}
 	args = append(args, patterns...)
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = dir
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("go list: %w\n%s", err, stderr.String())
+	stdout, stderr, err := execCmd(ctx, dir, goBin, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w\n%s", errPrefix, err, stderr)
 	}
-
-	return decodeGoListJSON(&stdout)
+	return decodeGoList(bytes.NewReader(stdout))
 }
 
-// decodeGoListJSON parses JSON output from `go list -json`.
-func decodeGoListJSON(r io.Reader) ([]Package, error) {
-	var pkgs []Package
+// decodeGoList parses the JSON stream produced by `go list -json`.
+func decodeGoList(r io.Reader) ([]goListPkg, error) {
+	var pkgs []goListPkg
 	dec := json.NewDecoder(r)
 	for dec.More() {
-		var p goListJSON
+		var p goListPkg
 		if err := dec.Decode(&p); err != nil {
 			return nil, fmt.Errorf("parsing go list output: %w", err)
 		}
 		if p.Error != nil {
 			return nil, fmt.Errorf("go list error for %s: %s", p.ImportPath, p.Error.Err)
 		}
-		pkgs = append(pkgs, Package{
-			Dir:          p.Dir,
-			ImportPath:   p.ImportPath,
-			GoFiles:      p.GoFiles,
-			TestGoFiles:  p.TestGoFiles,
-			Imports:      p.Imports,
-			TestImports:  p.TestImports,
-			XTestImports: p.XTestImports,
-			EmbedFiles:   p.EmbedFiles,
-		})
+		pkgs = append(pkgs, p)
+	}
+	return pkgs, nil
+}
+
+// ResolvePackages runs `go list -json` to resolve package patterns. tags,
+// when non-empty, is forwarded as `-tags=<value>` so packages whose only
+// files are behind matching build constraints are still resolved.
+func ResolvePackages(ctx context.Context, dir string, patterns []string, tags string) ([]Package, error) {
+	raw, err := runGoList(ctx, "go", dir, "go list", nil, patterns, tags)
+	if err != nil {
+		return nil, err
+	}
+	pkgs := make([]Package, len(raw))
+	for i, p := range raw {
+		pkgs[i] = p.Package
 	}
 	return pkgs, nil
 }
 
 // ParsedFile is a cached source file: bytes plus the AST parsed with
-// parser.ParseComments. FilterByDirectivesWithCache reuses both so it
-// doesn't re-read or re-parse during the directives pass.
+// parser.ParseComments. FilterByDirectives and FilterByCalls reuse both so
+// they don't re-read or re-parse during filtering.
 type ParsedFile struct {
 	Src  []byte
 	File *ast.File
 }
 
 // Result is the discovery output: the candidate mutants plus the per-file
-// parse cache keyed by absolute path. Pass Files into
-// FilterByDirectivesWithCache to skip the duplicate read+parse.
+// parse cache keyed by absolute path.
 type Result struct {
 	Mutants []mutator.Mutant
 	Files   map[string]*ParsedFile
 }
 
+// readFileBytesFunc is swappable for testing.
+var readFileBytesFunc = os.ReadFile
+
 // Discover walks the given packages, parses each source file, invokes all
 // mutators, and returns a sorted list of Mutants with sequential IDs
 // alongside the parse cache so downstream filters can reuse the AST.
-// moduleRoot is the absolute path to the project root (for computing absolute paths).
-// goModule is the Go module name (for computing gremlins-compatible relative paths).
-func Discover(fset *token.FileSet, pkgs []Package, mutators []mutator.Mutator, moduleRoot, goModule string) *Result {
-	return DiscoverTo(fset, pkgs, mutators, moduleRoot, goModule, os.Stderr)
-}
-
-// DiscoverTo is Discover with its warnings written to warn instead of
-// os.Stderr, for a pre-check that parses files a later Discover parses
-// again: it holds them back and prints them only when that later call
-// will not run.
-func DiscoverTo(fset *token.FileSet, pkgs []Package, mutators []mutator.Mutator, moduleRoot, goModule string, warn io.Writer) *Result {
+// moduleRoot is the absolute path to the project root. Warnings for
+// unparseable files go to warn (or os.Stderr when warn is nil).
+func Discover(fset *token.FileSet, pkgs []Package, mutators []mutator.Mutator, moduleRoot string, warn io.Writer) *Result {
+	if warn == nil {
+		warn = os.Stderr
+	}
 	var allCandidates []mutator.MutantCandidate
 	files := make(map[string]*ParsedFile)
+	filePkg := make(map[string]string)
 	// Function spans per file, for resolving each candidate's stable-ID
 	// anchor. Kept local rather than on ParsedFile so the parse cache's
 	// contract stays unchanged.
@@ -144,6 +161,7 @@ func DiscoverTo(fset *token.FileSet, pkgs []Package, mutators []mutator.Mutator,
 	for _, pkg := range pkgs {
 		for _, filename := range pkg.GoFiles {
 			absPath := filepath.Join(pkg.Dir, filename)
+			filePkg[absPath] = pkg.ImportPath
 			src, file, err := parseFile(fset, absPath)
 			if err != nil {
 				// Soft failure: skip unparseable files. Log so silent
@@ -154,32 +172,31 @@ func DiscoverTo(fset *token.FileSet, pkgs []Package, mutators []mutator.Mutator,
 			files[absPath] = &ParsedFile{Src: src, File: file}
 			spansByFile[absPath] = funcSpans(fset, file)
 			for _, m := range mutators {
-				candidates := m.Discover(fset, file, src)
-				allCandidates = append(allCandidates, candidates...)
+				allCandidates = append(allCandidates, m.Discover(fset, file, src)...)
 			}
 		}
 	}
 
-	// Sort into candidateLess order: deterministic output, and the total
-	// order the stable-ID ordinals below are counted in.
-	sort.Slice(allCandidates, func(i, j int) bool {
-		return candidateLess(allCandidates[i], allCandidates[j])
+	// Sort into a total order: deterministic output, and the order the
+	// stable-ID ordinals below are counted in. EndOffset separates nested
+	// same-start spans innermost-first; Replacement breaks identical-span ties.
+	slices.SortFunc(allCandidates, func(a, b mutator.MutantCandidate) int {
+		return cmp.Or(
+			cmp.Compare(a.Pos.Filename, b.Pos.Filename),
+			cmp.Compare(a.Pos.Line, b.Pos.Line),
+			cmp.Compare(a.Pos.Column, b.Pos.Column),
+			cmp.Compare(a.Type, b.Type),
+			cmp.Compare(a.EndOffset, b.EndOffset),
+			cmp.Compare(a.Replacement, b.Replacement),
+		)
 	})
-
-	// Build file→package lookup.
-	filePkg := make(map[string]string)
-	for _, p := range pkgs {
-		for _, f := range p.GoFiles {
-			filePkg[filepath.Join(p.Dir, f)] = p.ImportPath
-		}
-	}
 
 	// Find common import path prefix for gremlins-compatible relative paths.
 	// e.g. if all packages are under "github.com/foo/bar/pkg/diffyml",
 	// then RelFile for "github.com/foo/bar/pkg/diffyml/cli/cli.go" is "cli/cli.go".
 	commonPrefix := longestCommonPrefix(pkgs)
 
-	// Convert candidates to mutants. The loop runs in candidateLess order,
+	// Convert candidates to mutants. The loop runs in total sorted order,
 	// so the per-group ordinals feeding stable IDs are deterministic.
 	mutants := make([]mutator.Mutant, len(allCandidates))
 	ordinals := make(map[ordinalKey]int)
@@ -194,7 +211,7 @@ func DiscoverTo(fset *token.FileSet, pkgs []Package, mutators []mutator.Mutator,
 		coverageFile := pkg + "/" + filepath.Base(absPath)
 
 		key := ordinalKey{
-			file:   stableIDFile(absPath, moduleRoot),
+			file:   relSlashPath(moduleRoot, absPath),
 			anchor: anchorFor(spansByFile[absPath], c.Pos.Offset),
 			typ:    c.Type,
 		}
@@ -222,17 +239,13 @@ func DiscoverTo(fset *token.FileSet, pkgs []Package, mutators []mutator.Mutator,
 }
 
 // parseFile reads and parses one file with parser.ParseComments so the
-// returned *ast.File can be reused by FilterByDirectivesWithCache without
-// re-parsing. The bytes are read once and handed to the parser.
+// returned *ast.File can be reused by downstream filters without re-parsing.
 //
-// The read error is wrapped with a "read <path>:" prefix so callers
-// know which file failed. The prefix is also load-bearing: without it,
-// dropping the early return would let parser.ParseFile fall through
-// with src==nil, re-read `path` from disk, and either silently succeed
-// or surface a parser-shaped error — both observably equivalent to the
-// original from a caller that only checks `err != nil`.
+// The read error is wrapped with a "read <path>:" prefix so callers know
+// which file failed and so dropping the early return cannot silently fall
+// through to parser.ParseFile re-reading path from disk.
 func parseFile(fset *token.FileSet, path string) ([]byte, *ast.File, error) {
-	src, err := readFileBytes(path)
+	src, err := readFileBytesFunc(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read %s: %w", path, err)
 	}
@@ -243,64 +256,58 @@ func parseFile(fset *token.FileSet, path string) ([]byte, *ast.File, error) {
 	return src, file, nil
 }
 
-// candidateLess orders candidates by (file, line, column, type, end offset,
-// replacement) so Discover produces deterministic output regardless of the
-// AST-walk order.
+// PreReadFiles reads all source files from the given packages into memory.
+// Returns a map from absolute path to file contents.
 //
-// The last two fields make the order total, which the stable-ID ordinals
-// depend on. Position and type alone do not separate every candidate: in a
-// nested boolean expression like `a && b && c`, EXPRESSION_REMOVE emits one
-// candidate for the outer left operand (`a && b`) and one for the inner
-// (`a`), both starting at `a`. Left tied, sort.Slice — which is not stable —
-// could order them either way, and the two would swap the `#1` and `#2`
-// suffixes of an otherwise identical ID, so the same string would name a
-// different mutation from run to run. End offset separates them by span,
-// innermost first; replacement is a final backstop for same-type candidates
-// covering the identical span.
+// A file already in parsed (Discover's parse cache) contributes the bytes
+// it was parsed from rather than a fresh read. Mutant offsets were computed
+// against those bytes, so overlays built from them patch the right place
+// even if the file changed on disk since discovery. Only files Discover
+// skipped are read from disk.
+func PreReadFiles(pkgs []Package, parsed map[string]*ParsedFile) (map[string][]byte, error) {
+	files := make(map[string][]byte)
+	for _, pkg := range pkgs {
+		for _, filename := range pkg.GoFiles {
+			absPath := filepath.Join(pkg.Dir, filename)
+			if _, ok := files[absPath]; ok {
+				continue
+			}
+			if pf, ok := parsed[absPath]; ok {
+				files[absPath] = pf.Src
+				continue
+			}
+			data, err := readFileBytesFunc(absPath)
+			if err != nil {
+				return nil, err
+			}
+			files[absPath] = data
+		}
+	}
+	return files, nil
+}
+
+// FilterByCoverage marks pending mutants whose positions are not covered by
+// profile as StatusNotCovered.
 //
-// Each field is compared with a < / > pair (no `!=` guard). The pattern
-// keeps every `<` mutation observable: a guarded `if a != b { return a < b }`
-// is equivalent under `<` ↔ `<=` mutation because the guard rules out the
-// equal case where the boundary would matter.
-func candidateLess(a, b mutator.MutantCandidate) bool {
-	if a.Pos.Filename < b.Pos.Filename {
-		return true
+// A position is considered covered if (a) it sits inside a block with
+// Count > 0, or (b) the file has at least one Count > 0 block AND the
+// position sits outside every block in the profile. Positions inside a
+// Count == 0 block remain uncovered.
+func FilterByCoverage(mutants []mutator.Mutant, profile *coverage.Profile) {
+	for i := range mutants {
+		if mutants[i].Status != mutator.StatusPending {
+			continue
+		}
+		if mutants[i].CoverageFile == "" || !profile.CoversPosition(mutants[i].CoverageFile, mutants[i].Line, mutants[i].Col) {
+			mutants[i].Status = mutator.StatusNotCovered
+		}
 	}
-	if a.Pos.Filename > b.Pos.Filename {
-		return false
-	}
-	if a.Pos.Line < b.Pos.Line {
-		return true
-	}
-	if a.Pos.Line > b.Pos.Line {
-		return false
-	}
-	if a.Pos.Column < b.Pos.Column {
-		return true
-	}
-	if a.Pos.Column > b.Pos.Column {
-		return false
-	}
-	if a.Type < b.Type {
-		return true
-	}
-	if a.Type > b.Type {
-		return false
-	}
-	if a.EndOffset < b.EndOffset {
-		return true
-	}
-	if a.EndOffset > b.EndOffset {
-		return false
-	}
-	return a.Replacement < b.Replacement
 }
 
 // computeRelFile produces a gremlins-compatible module-relative path.
 // If the candidate's package shares the common prefix, we strip it and
 // append the file base; otherwise we fall back to filepath.Rel against
-// moduleRoot. Factored out so the empty / no-prefix / non-matching-pkg
-// cases can be unit-tested independently of Discover's wiring.
+// moduleRoot.
 func computeRelFile(commonPrefix, pkg, absPath, moduleRoot string) string {
 	if commonPrefix != "" && strings.HasPrefix(pkg, commonPrefix) {
 		sub := strings.TrimPrefix(pkg, commonPrefix)
@@ -322,12 +329,6 @@ func longestCommonPrefix(pkgs []Package) string {
 	prefix := pkgs[0].ImportPath
 	for _, p := range pkgs[1:] {
 		for !strings.HasPrefix(p.ImportPath, prefix) {
-			// Compare against the sentinel returned by LastIndex when the
-			// substring is absent. `< 0` is equivalent to `<= 0` here:
-			// LastIndex never returns 0 for "/" since the path can't start
-			// with one, so the slash==0 case never fires and `<` ↔ `<=` is
-			// indistinguishable. Using `== -1` lets the boundary mutator
-			// no-op and exposes the negation mutant `!= -1` to tests.
 			slash := strings.LastIndex(prefix, "/")
 			if slash == -1 {
 				return ""

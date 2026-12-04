@@ -24,7 +24,7 @@ func discoverFixture(t *testing.T, src string) (*Result, *token.FileSet) {
 	}
 	pkgs := []Package{{Dir: dir, ImportPath: "example.com/test", GoFiles: []string{"src.go"}}}
 	fset := token.NewFileSet()
-	return Discover(fset, pkgs, mutator.NewRegistry().Mutators(), dir, "example.com/test"), fset
+	return Discover(fset, pkgs, mutator.NewRegistry().Mutators(), dir, nil), fset
 }
 
 // mustExcluder builds a CallExcluder, failing the test on a rejected spec.
@@ -104,8 +104,8 @@ func TestNewCallExcluderSkipsBlanksKeepsLater(t *testing.T) {
 	// A blank entry must be skipped (continue), not stop the loop (break):
 	// the valid pattern after it has to survive.
 	ce := mustExcluder(t, "", "log.Print*")
-	if len(ce.patterns) != 1 {
-		t.Fatalf("want 1 pattern after a leading blank, got %d", len(ce.patterns))
+	if len(ce.regexpSet) != 1 {
+		t.Fatalf("want 1 pattern after a leading blank, got %d", len(ce.regexpSet))
 	}
 	if !ce.Match("log.Printf") {
 		t.Error("pattern after blank must still match")

@@ -874,7 +874,7 @@ func assertChangedSinceKeepsMutants(t *testing.T, ctx context.Context, projectDi
 		t.Fatalf("GitRoot: %v", err)
 	}
 	result := Discover(token.NewFileSet(), pkgs,
-		mutator.NewRegistry().Mutators(), gitRoot, "testmod")
+		mutator.NewRegistry().Mutators(), gitRoot, nil)
 	if len(result.Mutants) == 0 {
 		t.Fatalf("Discover produced no mutants; expected at least ARITHMETIC_BASE on `3 + 4`")
 	}

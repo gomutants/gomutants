@@ -3,6 +3,7 @@ package discover
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,14 @@ import (
 
 	"github.com/gomutants/gomutants/internal/coverage"
 )
+
+func decodeTestDeps(r io.Reader) (*PackageDeps, error) {
+	entries, err := decodeGoList(r)
+	if err != nil {
+		return nil, err
+	}
+	return buildPackageDeps(entries), nil
+}
 
 func testGOROOT(t *testing.T, dir string) string {
 	t.Helper()
@@ -130,7 +139,7 @@ func TestResolveDeps_Error(t *testing.T) {
 
 func TestDecodeGoListDeps_Errors(t *testing.T) {
 	t.Run("malformed JSON", func(t *testing.T) {
-		_, err := decodeGoListDeps(strings.NewReader("{bad"))
+		_, err := decodeTestDeps(strings.NewReader("{bad"))
 		if err == nil {
 			t.Fatal("expected error on malformed JSON")
 		}
@@ -140,7 +149,7 @@ func TestDecodeGoListDeps_Errors(t *testing.T) {
 	})
 	t.Run("package error field", func(t *testing.T) {
 		raw := `{"ImportPath":"m/bad","Error":{"Err":"broken import"}}`
-		_, err := decodeGoListDeps(strings.NewReader(raw))
+		_, err := decodeTestDeps(strings.NewReader(raw))
 		if err == nil || !strings.Contains(err.Error(), "m/bad") || !strings.Contains(err.Error(), "broken import") {
 			t.Fatalf("err = %v, want package import path and error message", err)
 		}
@@ -181,9 +190,9 @@ func TestDecodeGoListDeps_FilteringAndNormalization(t *testing.T) {
 		`{"Dir":"/m/leaf","ImportPath":"m/leaf [m/leaf.test]","ForTest":"m/leaf","Module":{"Main":true},"Deps":["fmt"]}`,
 	}, "\n")
 
-	got, err := decodeGoListDeps(strings.NewReader(stream))
+	got, err := decodeTestDeps(strings.NewReader(stream))
 	if err != nil {
-		t.Fatalf("decodeGoListDeps: %v", err)
+		t.Fatalf("decodeTestDeps: %v", err)
 	}
 
 	wantProd := []string{"/local/rep", "/m/leaf"}

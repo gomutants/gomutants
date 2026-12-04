@@ -63,8 +63,10 @@ func tokenSwap(
 			var candidates []MutantCandidate
 			ast.Inspect(file, func(n ast.Node) bool {
 				pos, tok := extract(n)
-				if replacement, ok := swaps[tok]; ok {
-					candidates = append(candidates, tokenCandidate(fset, typ, pos, tok.String(), replacement.String()))
+				if tok != token.ILLEGAL {
+					if replacement, ok := swaps[tok]; ok {
+						candidates = append(candidates, tokenCandidate(fset, typ, pos, tok.String(), replacement.String()))
+					}
 				}
 				return true
 			})
