@@ -129,7 +129,7 @@ func buildFileIndex(fset *token.FileSet, pf *ParsedFile, relPath string, warn io
 	// Only materialise the line array if we actually need to scan source
 	// text — for files with only same-line and disable-func directives,
 	// this skips the allocation entirely.
-	// gomutants:disable-next-line CONDITIONALS_BOUNDARY reason="optimisation gate; widening to `>=` (always true) just allocates lines unnecessarily, no observable change"
+	// gomutants:disable-next-line CONDITIONALS_BOUNDARY,INTEGER_DECREMENT reason="optimisation gate; widening `> 0` to `>= 0` or `> -1` (always true) just allocates lines unnecessarily, no observable change"
 	if len(b.pending) > 0 || len(b.idx.regexps) > 0 {
 		b.idx.lines = strings.Split(string(pf.Src), "\n")
 	}

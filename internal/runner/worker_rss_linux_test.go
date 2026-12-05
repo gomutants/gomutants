@@ -125,6 +125,13 @@ func TestScanGroupRSS(t *testing.T) {
 	}
 }
 
+func TestReadProcFileMissingReturnsNil(t *testing.T) {
+	buf := make([]byte, 16)
+	if got := readProcFile(filepath.Join(t.TempDir(), "missing"), buf); got != nil {
+		t.Errorf("readProcFile(missing) = %#v, want nil", got)
+	}
+}
+
 const sharedMapEnv = "GOMUTANTS_TEST_SHARED_MAP"
 
 func TestSharedMapHelper(t *testing.T) {

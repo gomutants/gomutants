@@ -701,6 +701,12 @@ func TestFormatCandidatesTruncatesExactly(t *testing.T) {
 	if got != want {
 		t.Errorf("formatCandidates =\n%q\nwant\n%q", got, want)
 	}
+	// Exactly one candidate past the cap must still emit the summary line.
+	gotOneExtra := formatCandidates(mutantsWithIDs(ids[:maxAmbiguousListed+1]...))
+	wantOneExtra := "  a.go:F:T#1\n  a.go:F:T#2\n  a.go:F:T#3\n  a.go:F:T#4\n  a.go:F:T#5\n  ... and 1 more"
+	if gotOneExtra != wantOneExtra {
+		t.Errorf("formatCandidates(cap+1) =\n%q\nwant\n%q", gotOneExtra, wantOneExtra)
+	}
 }
 
 func TestFormatCandidatesSingle(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -22,6 +23,9 @@ func TestGOROOT(t *testing.T) {
 	cancel()
 	if _, err := GOROOT(ctx, t.TempDir()); !errors.Is(err, context.Canceled) {
 		t.Errorf("GOROOT with cancelled ctx: err = %v, want context.Canceled", err)
+	}
+	if _, err := GOROOT(context.Background(), filepath.Join(t.TempDir(), "no-such-dir")); err == nil {
+		t.Error("GOROOT with nonexistent dir succeeded, want error")
 	}
 }
 
@@ -108,8 +112,8 @@ func TestBinaryArgs(t *testing.T) {
 			t.Errorf("%s: BinaryArgs = %q, want %q", tc.name, got, want)
 		}
 	}
-	if _, err := BinaryArgs(context.Background(), dir, filepath.Join(t.TempDir(), "no-such-goroot"), "testmod", "", nil); err == nil {
-		t.Error("BinaryArgs with bogus goroot succeeded, want error")
+	if _, err := BinaryArgs(context.Background(), dir, filepath.Join(t.TempDir(), "no-such-goroot"), "testmod", "", nil); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("BinaryArgs with bogus goroot: err = %v, want wrapped os.ErrNotExist", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -129,8 +133,10 @@ func TestBinaryArgsForwardsTags(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := BinaryArgs(context.Background(), dir, "", "gated", "", []string{"-short"}); err == nil {
-		t.Fatal("BinaryArgs without tags succeeded on a tag-gated package")
+	_, err := BinaryArgs(context.Background(), dir, "", "gated", "", []string{"-short"})
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("BinaryArgs without tags: err = %v, want wrapped *exec.ExitError", err)
 	}
 	got, err := BinaryArgs(context.Background(), dir, "", "gated", "mytag", []string{"-short"})
 	if err != nil || !slices.Contains(got, "-test.short=true") {

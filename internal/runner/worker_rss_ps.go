@@ -31,8 +31,8 @@ func parsePsTable(out []byte, watched map[int]bool) map[int]int64 {
 		if len(f) != 2 {
 			continue
 		}
-		pgid, err := strconv.Atoi(string(f[0]))
-		if err != nil || !watched[pgid] {
+		pgid, _ := strconv.Atoi(string(f[0]))
+		if !watched[pgid] {
 			continue
 		}
 		kb, _ := strconv.Atoi(string(f[1]))

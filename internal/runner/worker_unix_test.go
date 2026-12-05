@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -114,8 +115,12 @@ func TestRSSMonitorOutageAndRecovery(t *testing.T) {
 		fail = "fail"
 		gone = "gone"
 	)
-	var next string
+	var (
+		next      string
+		scanCalls int
+	)
 	scanGroupRSSFunc = func(watched map[int]bool) (map[int]int64, error) {
+		scanCalls++
 		switch next {
 		case ok:
 			out := make(map[int]int64, len(watched))
@@ -131,8 +136,11 @@ func TestRSSMonitorOutageAndRecovery(t *testing.T) {
 	}
 
 	mon := newRSSMonitor()
-	// Calling tick with no active watches is a no-op.
+	// Calling tick with no active watches is a no-op and must not scan.
 	mon.tick()
+	if scanCalls != 0 {
+		t.Fatalf("tick with no active watches called scanGroupRSS %d times, want 0", scanCalls)
+	}
 
 	h := &rssHandle{mon: mon, pgid: deadPgid, cap: 1 << 20}
 	mon.watches[h] = struct{}{}
@@ -245,6 +253,163 @@ func TestRSSMonitorSkipsHandleAddedMidScan(t *testing.T) {
 	mon.tick()
 	if mon.fails != 0 {
 		t.Errorf("mon.fails = %d, want 0 (newly added watch must not count as missing)", mon.fails)
+	}
+}
+
+func TestRSSMonitorWatchAndStopLifecycle(t *testing.T) {
+	origPoll := monitorPollInterval
+	origScan := scanGroupRSSFunc
+	origKill := killCmdFunc
+	t.Cleanup(func() {
+		monitorPollInterval = origPoll
+		scanGroupRSSFunc = origScan
+		killCmdFunc = origKill
+	})
+	monitorPollInterval = 5 * time.Millisecond
+
+	var (
+		blockNext   atomic.Bool
+		inScan      = make(chan struct{}, 1)
+		releaseScan = make(chan struct{})
+		releaseOnce sync.Once
+		release     = func() { releaseOnce.Do(func() { close(releaseScan) }) }
+		h2Polled    = make(chan struct{}, 1)
+	)
+	t.Cleanup(release)
+
+	killCmdFunc = func(*exec.Cmd) error { return nil }
+	scanGroupRSSFunc = func(watched map[int]bool) (map[int]int64, error) {
+		if blockNext.CompareAndSwap(true, false) {
+			inScan <- struct{}{}
+			<-releaseScan
+		}
+		if watched[1002] && !watched[1001] {
+			select {
+			case h2Polled <- struct{}{}:
+			default:
+			}
+		}
+		out := make(map[int]int64, len(watched))
+		for pgid := range watched {
+			out[pgid] = 50
+		}
+		return out, nil
+	}
+
+	mon := newRSSMonitor()
+	cmd1 := &exec.Cmd{Process: &os.Process{Pid: 1001}}
+	cmd2 := &exec.Cmd{Process: &os.Process{Pid: 1002}}
+
+	h1 := mon.watch(cmd1, 100)
+	h2 := mon.watch(cmd2, 100)
+
+	mon.mu.Lock()
+	stopCh := mon.stopCh
+	mon.mu.Unlock()
+	if stopCh == nil {
+		t.Fatal("watch did not initialize stopCh")
+	}
+
+	// Stopping h1 while h2 is still active must NOT stop the ticker.
+	h1.stop()
+	mon.mu.Lock()
+	stillRunning := mon.stopCh == stopCh
+	mon.mu.Unlock()
+	if !stillRunning {
+		t.Fatal("stopping first of two handles stopped the shared ticker")
+	}
+
+	// Confirm h2 continues to be polled after h1 stopped.
+	select {
+	case <-h2Polled:
+	case <-time.After(time.Second):
+		t.Fatal("remaining handle was not polled after stopping first handle")
+	}
+
+	// Hold the next scan in flight, then stop the last handle and verify
+	// stop() closes stopCh and waits for the in-flight tick to finish.
+	blockNext.Store(true)
+	select {
+	case <-inScan:
+	case <-time.After(time.Second):
+		t.Fatal("scan never entered blocking tick")
+	}
+
+	stopReturned := make(chan struct{})
+	go func() {
+		defer close(stopReturned)
+		h2.stop()
+	}()
+
+	select {
+	case <-stopCh:
+	case <-stopReturned:
+		t.Fatal("stop returned without closing stopCh")
+	case <-time.After(time.Second):
+		t.Fatal("stop did not close stopCh")
+	}
+
+	select {
+	case <-stopReturned:
+		t.Fatal("stop returned before in-flight tick finished")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case <-stopReturned:
+	case <-time.After(time.Second):
+		t.Fatal("stop did not return after in-flight tick finished")
+	}
+
+	// A subsequent watch/stop cycle must work cleanly after stopCh/doneCh reset.
+	h3 := mon.watch(cmd1, 100)
+	h3.stop()
+}
+
+func TestRSSMonitorApplyRSSSampleVisitsAllWatches(t *testing.T) {
+	origKill := killCmdFunc
+	t.Cleanup(func() { killCmdFunc = origKill })
+	killCmdFunc = func(*exec.Cmd) error { return nil }
+
+	for range 64 {
+		mon := newRSSMonitor()
+		unwatched := &rssHandle{mon: mon, pgid: 1, cap: 100}
+		h1 := &rssHandle{mon: mon, pgid: 2, cap: 100}
+		h2 := &rssHandle{mon: mon, pgid: 3, cap: 100}
+		mon.watches[unwatched] = struct{}{}
+		mon.watches[h1] = struct{}{}
+		mon.watches[h2] = struct{}{}
+
+		watched := map[int]bool{2: true, 3: true}
+		table := map[int]int64{2: 50, 3: 60}
+		anySuccess, anyMissingAlive := mon.applyRSSSample(watched, table)
+		if !anySuccess || anyMissingAlive {
+			t.Fatalf("applyRSSSample = (%v, %v), want (true, false)", anySuccess, anyMissingAlive)
+		}
+		if unwatched.peak != 0 || h1.peak != 50 || h2.peak != 60 {
+			t.Fatalf("peaks = (%d, %d, %d), want (0, 50, 60)", unwatched.peak, h1.peak, h2.peak)
+		}
+	}
+}
+
+func TestRSSHandleRecordRSSKillsOnce(t *testing.T) {
+	origKill := killCmdFunc
+	t.Cleanup(func() { killCmdFunc = origKill })
+	var kills int
+	killCmdFunc = func(*exec.Cmd) error {
+		kills++
+		return nil
+	}
+
+	h := &rssHandle{cap: 100}
+	h.recordRSS(150)
+	h.recordRSS(200)
+	if kills != 1 {
+		t.Errorf("killCmdFunc called %d times, want 1", kills)
+	}
+	if !h.killed || h.peak != 200 {
+		t.Errorf("killed=%v peak=%d, want true, 200", h.killed, h.peak)
 	}
 }
 

@@ -40,7 +40,7 @@ func scanGroupRSS(watched map[int]bool) (map[int]int64, error) {
 			continue
 		}
 		pgid, rssPages := parseProcStat(readProcFile(procRoot+"/"+name+"/stat", statBuf))
-		if pgid == 0 || !watched[pgid] {
+		if !watched[pgid] {
 			continue
 		}
 		byGroup[pgid] = append(byGroup[pgid], proc{pid: name, rss: int64(rssPages) * page})

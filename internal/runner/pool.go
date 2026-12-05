@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -176,7 +175,7 @@ func MeasureBaseline(ctx context.Context, projectDir string, packages []string, 
 	}
 	args = append(args, packages...)
 	args = append(args, testFlags...)
-	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd := execCommandContext(ctx, "go", args...)
 	cmd.Dir = projectDir
 	proctree.Bound(cmd)
 
@@ -205,7 +204,7 @@ func RunCoverage(ctx context.Context, projectDir string, packages []string, cove
 	args = append(args, packages...)
 	args = append(args, testFlags...)
 
-	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd := execCommandContext(ctx, "go", args...)
 	cmd.Dir = projectDir
 	proctree.Bound(cmd)
 

@@ -175,9 +175,10 @@ func TestDecodeGoListDeps_FilteringAndNormalization(t *testing.T) {
 		`{"Dir":"/local/rep","ImportPath":"example.com/lrep","Module":{"Main":false,"Replace":{"Version":""}}}`,
 		// Main-module leaf with embed.
 		`{"Dir":"/m/leaf","ImportPath":"m/leaf","Module":{"Main":true},"EmbedFiles":["a.txt"]}`,
-		// Main-module helper with no prod deps, no embeds, and a single-dep test variant.
+		// Main-module helper with no prod deps, no embeds, and a single-dep test variant
+		// carrying EmbedFiles so skipping ForTest entries is observable.
 		`{"Dir":"/m/helper","ImportPath":"m/helper","Module":{"Main":true}}`,
-		`{"Dir":"/m/helper","ImportPath":"m/helper [m/helper.test]","ForTest":"m/helper","Module":{"Main":true},"Deps":["m/leaf"]}`,
+		`{"Dir":"/m/helper","ImportPath":"m/helper [m/helper.test]","ForTest":"m/helper","Module":{"Main":true},"Deps":["m/leaf"],"EmbedFiles":["testonly.txt"]}`,
 		// Main-module target importing leaf (duplicated with test-variant suffix)
 		// BEFORE /local/rep so unsorted output fails slices.Equal and continue→break
 		// on the dup skips /local/rep.

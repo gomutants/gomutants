@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -203,28 +204,25 @@ func NewWorker(id int, exec ExecOpts, tmpDir string, policy TimeoutPolicy, sourc
 }
 
 // stageMutant patches m's source and writes the worker's temp source and
-// overlay files, returning StatusPending on success or the failure status.
-func (w *Worker) stageMutant(m mutator.Mutant) mutator.MutantStatus {
+// overlay files.
+func (w *Worker) stageMutant(m mutator.Mutant) error {
 	original, ok := w.sourceCache[m.File]
 	if !ok {
-		return mutator.StatusNotViable
+		return errors.New("source not cached")
 	}
 	patched, err := patch.ApplyMutant(m.File, original, m.StartOffset, m.EndOffset, m.Replacement)
 	if err != nil {
-		return mutator.StatusNotViable
+		return err
 	}
-	if err := writeOverlayFunc(w.tmpSrcPath, w.overlayPath, m.File, patched); err != nil {
-		return setupErrorStatus(err)
-	}
-	return mutator.StatusPending
+	return writeOverlayFunc(w.tmpSrcPath, w.overlayPath, m.File, patched)
 }
 
 // Test applies a mutation and runs its covering tests (plus a full-suite
 // re-check on survival), returning the updated mutant.
 func (w *Worker) Test(ctx context.Context, m mutator.Mutant) mutator.Mutant {
 	start := time.Now()
-	if status := w.stageMutant(m); status != mutator.StatusPending {
-		m.Status = status
+	if err := w.stageMutant(m); err != nil {
+		m.Status = setupErrorStatus(err)
 		m.Duration = max(time.Since(start), time.Nanosecond)
 		return m
 	}

@@ -92,7 +92,7 @@ func (h *rssHandle) stop() (killed bool, peak int64) {
 	m.mu.Lock()
 	delete(m.watches, h)
 	var doneCh chan struct{}
-	if len(m.watches) == 0 && m.stopCh != nil {
+	if len(m.watches) == 0 {
 		close(m.stopCh)
 		doneCh = m.doneCh
 		m.stopCh = nil
@@ -124,7 +124,7 @@ func (m *rssMonitor) loop(stopCh <-chan struct{}, doneCh chan<- struct{}) {
 // peaks, kills groups over their cap, and tracks probe health (issue #107).
 func (m *rssMonitor) tick() {
 	watched := m.snapshotWatched()
-	if watched == nil {
+	if len(watched) == 0 {
 		return
 	}
 
@@ -152,9 +152,6 @@ func (m *rssMonitor) tick() {
 func (m *rssMonitor) snapshotWatched() map[int]bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.watches) == 0 {
-		return nil
-	}
 	watched := make(map[int]bool, len(m.watches))
 	for h := range m.watches {
 		watched[h.pgid] = true

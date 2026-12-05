@@ -1135,6 +1135,22 @@ func TestCompileErrorRegex(t *testing.T) {
 	}
 }
 
+func TestSuiteCapsGetBoundary(t *testing.T) {
+	caps := &suiteCaps{}
+	caps.measure(context.Background(), "m/zero", func() suiteCapResult {
+		return suiteCapResult{cap: 0}
+	})
+	if got := caps.get("m/zero", 100); got != 100 {
+		t.Errorf("get(cap=0) = %d, want base 100", got)
+	}
+	caps.measure(context.Background(), "m/one", func() suiteCapResult {
+		return suiteCapResult{cap: 1}
+	})
+	if got := caps.get("m/one", 100); got != 1 {
+		t.Errorf("get(cap=1) = %d, want 1", got)
+	}
+}
+
 // onlyRun returns the single per-package run routed for m, failing the
 // test if routing produced any other number.
 func onlyRun(t *testing.T, w *Worker, m mutator.Mutant) pkgRun {

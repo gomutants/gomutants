@@ -106,10 +106,11 @@ func TestTestMapSumDurationsForRefs(t *testing.T) {
 func TestNewTestMapForTestingPopulatesAllMaps(t *testing.T) {
 	tm := NewTestMapForTesting(TestMapFixture{
 		Durations: map[TestRef]time.Duration{
-			{Pkg: "p", Name: "TestA"}: 30 * time.Millisecond,
-			{Pkg: "p", Name: "TestB"}: 70 * time.Millisecond,
-			{Pkg: "q", Name: "TestA"}: 100 * time.Millisecond,
-			{Pkg: "p", Name: "Test0"}: 0,
+			{Pkg: "p", Name: "TestA"}:    30 * time.Millisecond,
+			{Pkg: "p", Name: "TestB"}:    70 * time.Millisecond,
+			{Pkg: "q", Name: "TestA"}:    100 * time.Millisecond,
+			{Pkg: "p", Name: "TestTiny"}: time.Nanosecond,
+			{Pkg: "p", Name: "Test0"}:    0,
 		},
 		Index: map[LinePos][]TestRef{
 			{File: "f.go", Line: 10}: {{Pkg: "p", Name: "TestA"}, {Pkg: "p", Name: "TestB"}},
@@ -126,6 +127,9 @@ func TestNewTestMapForTestingPopulatesAllMaps(t *testing.T) {
 	}
 	if got := tm.durations[TestRef{Pkg: "q", Name: "TestA"}]; got != 100*time.Millisecond {
 		t.Errorf("durations[q,TestA]=%v, want 100ms", got)
+	}
+	if got := tm.durations[TestRef{Pkg: "p", Name: "TestTiny"}]; got != time.Nanosecond {
+		t.Errorf("durations[p,TestTiny]=%v, want 1ns", got)
 	}
 	if _, ok := tm.durations[TestRef{Pkg: "p", Name: "Test0"}]; ok {
 		t.Error("zero duration must not be recorded")
@@ -153,7 +157,11 @@ func TestNewTestMapForTestingPopulatesAllMaps(t *testing.T) {
 func TestRunSoloTestsRecordsBlocksAndDurations(t *testing.T) {
 	orig := runCompiledTestFunc
 	t.Cleanup(func() { runCompiledTestFunc = orig })
-	runCompiledTestFunc = func(_ context.Context, _ *compiledPkg, name, _ string, _ time.Duration) ([]Block, time.Duration, error) {
+	runCompiledTestFunc = func(_ context.Context, cp *compiledPkg, name, _ string, _ time.Duration) ([]Block, time.Duration, error) {
+		if cp == nil {
+			t.Errorf("runCompiledTestFunc called with nil compiledPkg for %s", name)
+			return nil, 0, errors.New("nil compiledPkg")
+		}
 		switch name {
 		case "TestNoCovButSlow":
 			return nil, 50 * time.Millisecond, nil
@@ -230,7 +238,11 @@ func TestRunSoloTestsSkipsStalledPackages(t *testing.T) {
 	orig := runCompiledTestFunc
 	t.Cleanup(func() { runCompiledTestFunc = orig })
 	var ran []string
-	runCompiledTestFunc = func(_ context.Context, _ *compiledPkg, name, _ string, _ time.Duration) ([]Block, time.Duration, error) {
+	runCompiledTestFunc = func(_ context.Context, cp *compiledPkg, name, _ string, _ time.Duration) ([]Block, time.Duration, error) {
+		if cp == nil {
+			t.Errorf("runCompiledTestFunc called with nil compiledPkg for %s", name)
+			return nil, 0, errors.New("nil compiledPkg")
+		}
 		ran = append(ran, name)
 		switch name {
 		case "TestHang":

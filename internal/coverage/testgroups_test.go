@@ -218,25 +218,42 @@ func TestCheckGroupsRetriesOutOfPorts(t *testing.T) {
 }
 
 // TestCheckGroupsCancelledWhileWaiting: a cancel during the wait before a
-// re-run ends the check at once.
+// re-run ends the check at once and returns both failed and out-of-ports groups sorted.
 func TestCheckGroupsCancelledWhileWaiting(t *testing.T) {
 	orig := runGroupFunc
 	t.Cleanup(func() { runGroupFunc = orig })
 	setGroupRetryWaits(t, time.Hour)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	runs := 0
-	runGroupFunc = func(context.Context, *compiledPkg, []string, time.Duration) groupResult {
+	var (
+		mu   sync.Mutex
+		runs int
+	)
+	gOut := testGroup{pkg: "p", tests: []string{"TestA", "TestB"}}
+	gFail := testGroup{pkg: "q", tests: []string{"TestC", "TestD"}}
+	runGroupFunc = func(_ context.Context, cp *compiledPkg, _ []string, _ time.Duration) groupResult {
+		mu.Lock()
 		runs++
+		mu.Unlock()
+		if cp.ImportPath == gFail.pkg {
+			return groupFailed
+		}
 		time.AfterFunc(10*time.Millisecond, cancel)
 		return groupOutOfPorts
 	}
-	g := testGroup{pkg: "p", tests: []string{"TestA", "TestB"}}
+	bins := map[string]*compiledPkg{
+		"p": {Package: Package{ImportPath: "p"}},
+		"q": {Package: Package{ImportPath: "q"}},
+	}
+	var failed []testGroup
 	runWithDeadline(t, 10*time.Second, func() {
-		checkGroups(ctx, []testGroup{g}, map[string]*compiledPkg{"p": {Package: Package{ImportPath: "p"}}}, 0, 1)
+		failed = checkGroups(ctx, []testGroup{gFail, gOut}, bins, 0, 1)
 	})
-	if runs != 1 {
-		t.Errorf("group ran %d times, want once: no re-run after the cancel", runs)
+	if runs != 2 {
+		t.Errorf("groups ran %d times, want 2: no re-run after the cancel", runs)
+	}
+	if want := []testGroup{gOut, gFail}; !equalGroups(failed, want) {
+		t.Errorf("failed = %v, want %v", failed, want)
 	}
 }
 

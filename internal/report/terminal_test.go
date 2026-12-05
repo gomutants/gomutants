@@ -152,16 +152,14 @@ func TestOnResultTTYBarEmptyWhenStarting(t *testing.T) {
 	}
 }
 
-// TestOnResultTTYTotalZeroSkipsPct covers the `t.total > 0` guard in OnResult.
-// With total=0, the pct branch is skipped and progress bar is NOT rendered
-// (because `barWidth * t.done / t.total` would divide by zero).
-// Actually the code unconditionally computes `filled := barWidth * t.done / t.total`
-// even when total=0. Let's verify the guarded behavior: only pctDone is guarded.
+// TestOnResultTTYTotalZero covers the `total > 0` guard in renderProgressLine,
+// ensuring total=0 renders an empty bar and 0% without dividing by zero.
 func TestOnResultTTYTotalZero(t *testing.T) {
-	// If total == 0, we expect a panic on division... actually total=0 with isTTY
-	// means pctDone stays 0, but `filled := barWidth * t.done / t.total` divides by 0.
-	// So this is an untested edge case. Skip — not realistic (total always > 0 in practice).
-	t.Skip("total=0 in TTY path would divide by zero; not a real code path")
+	got := renderProgressLine(0, 0, 0, "")
+	want := fmt.Sprintf("\rTesting mutants [%s] 0/0  0%%  0s", strings.Repeat(" ", barWidth))
+	if got != want {
+		t.Errorf("renderProgressLine(0, 0, 0, \"\") = %q, want %q", got, want)
+	}
 }
 
 // TestSummaryExact pins the full Summary output for a known Report.

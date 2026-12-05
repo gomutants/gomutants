@@ -320,7 +320,14 @@ func f(a, b int) {
 }
 `
 	res, fset := discoverFixture(t, src)
-	_, suppressed := FilterByCalls(fset, res.Mutants, res.Files, mustExcluder(t, "log.Print*", "scale"))
+	ce := mustExcluder(t, "log.Print*", "scale")
+	_, suppressed := FilterByCalls(fset, res.Mutants, res.Files, ce)
+
+	for _, pf := range res.Files {
+		if spans := buildCallSpans(fset, pf, ce); len(spans) != 1 {
+			t.Errorf("buildCallSpans returned %d spans, want 1 disjoint outer span: %+v", len(spans), spans)
+		}
+	}
 
 	var arith []Suppression
 	for _, s := range suppressed {
@@ -333,6 +340,35 @@ func f(a, b int) {
 	}
 	if want := "exclude-calls: log.Printf"; arith[0].Reason != want {
 		t.Errorf("Reason = %q, want %q (outermost matching call)", arith[0].Reason, want)
+	}
+}
+
+func TestFilterByCallsDescendsPastUnmatchedOuterCall(t *testing.T) {
+	// A non-matching outer call must still descend into its arguments so
+	// a matching inner call is found and suppressed.
+	src := `package p
+
+func outer(v int) int { return v }
+func scale(v int) int { return v }
+
+func f(a, b int) int {
+	return outer(scale(a + b))
+}
+`
+	res, fset := discoverFixture(t, src)
+	_, suppressed := FilterByCalls(fset, res.Mutants, res.Files, mustExcluder(t, "scale"))
+
+	var arith []Suppression
+	for _, s := range suppressed {
+		if s.Mutant.Type == mutator.ArithmeticBase {
+			arith = append(arith, s)
+		}
+	}
+	if len(arith) != 1 {
+		t.Fatalf("want inner `+` suppressed once, got %d", len(arith))
+	}
+	if want := "exclude-calls: scale"; arith[0].Reason != want {
+		t.Errorf("Reason = %q, want %q", arith[0].Reason, want)
 	}
 }
 

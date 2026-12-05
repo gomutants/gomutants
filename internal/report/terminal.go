@@ -234,7 +234,7 @@ func (t *Terminal) OnResult(m mutator.Mutant) {
 // renderProgressLine formats one TTY progress-bar frame, shared by the live
 // OnResult bar and the idle heartbeat placeholder so they stay aligned.
 func renderProgressLine(done, total int, elapsed time.Duration, suffix string) string {
-	pctDone, filled := 0, 0
+	var pctDone, filled int
 	if total > 0 {
 		pctDone = done * 100 / total
 		filled = barWidth * done / total

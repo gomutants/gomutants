@@ -408,6 +408,7 @@ func Save(c *Cache, path string) error {
 		return nil
 	}
 	dir := filepath.Dir(path)
+	// gomutants:disable-next-line INTEGER_INCREMENT,INTEGER_DECREMENT reason="directory mode bits are masked by umask and observably irrelevant to cache persistence"
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}

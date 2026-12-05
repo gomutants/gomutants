@@ -5,8 +5,10 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"github.com/gomutants/gomutants/internal/coverage"
 	"github.com/gomutants/gomutants/internal/mutator"
 	"github.com/gomutants/gomutants/internal/patch"
+	"github.com/gomutants/gomutants/internal/proctree"
 )
 
 // runWithDeadline runs fn in a goroutine and fails the test if it doesn't
@@ -1050,5 +1053,60 @@ func TestMeasureBaselineArgsForwardsCollidingTestBinaryFlag(t *testing.T) {
 	}
 	if _, err := MeasureBaseline(context.Background(), dir, []string{"testmod/sub"}, "", []string{"-args", "-short"}); err == nil {
 		t.Fatal("baseline succeeded: -args did not forward the colliding custom -short flag to the test binary")
+	}
+}
+
+func TestNewPoolHonorsExecShort(t *testing.T) {
+	t.Setenv("GOMUTANTS_TEST_SHORT", "")
+	p := NewPool(1, ExecOpts{Short: true}, TimeoutPolicy{Global: time.Second}, t.TempDir(), nil, ".", nil)
+	if !p.exec.Short {
+		t.Fatal("NewPool(ExecOpts{Short: true}) cleared Short when GOMUTANTS_TEST_SHORT is unset")
+	}
+	p2 := NewPool(1, ExecOpts{Short: false}, TimeoutPolicy{Global: time.Second}, t.TempDir(), nil, ".", nil)
+	if p2.exec.Short {
+		t.Fatal("NewPool(ExecOpts{Short: false}) set Short when GOMUTANTS_TEST_SHORT is unset")
+	}
+}
+
+func TestPoolRunSortsPendingByMutantOrder(t *testing.T) {
+	p := NewPool(1, ExecOpts{}, TimeoutPolicy{Global: time.Second}, t.TempDir(), nil, ".", nil)
+	mutants := []mutator.Mutant{
+		{ID: 1, Pkg: "b", File: "/b.go", StartOffset: 10, Status: mutator.StatusPending},
+		{ID: 2, Pkg: "a", File: "/b.go", StartOffset: 5, Status: mutator.StatusPending},
+		{ID: 3, Pkg: "a", File: "/a.go", StartOffset: 1, Status: mutator.StatusPending},
+		{ID: 4, Pkg: "a", File: "/a.go", StartOffset: 1, Status: mutator.StatusPending},
+	}
+	var order []int
+	p.Run(context.Background(), mutants, func(m mutator.Mutant) {
+		order = append(order, m.ID)
+	})
+	want := []int{3, 4, 2, 1}
+	if !slices.Equal(order, want) {
+		t.Errorf("dispatch order = %v, want %v", order, want)
+	}
+}
+
+func TestMeasureBaselineAndRunCoverageBoundProcessTree(t *testing.T) {
+	orig := execCommandContext
+	t.Cleanup(func() { execCommandContext = orig })
+
+	var lastCmd *exec.Cmd
+	execCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		lastCmd = exec.CommandContext(ctx, name, args...)
+		return lastCmd
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, _ = MeasureBaseline(ctx, t.TempDir(), []string{"testmod"}, "", nil)
+	if lastCmd == nil || lastCmd.WaitDelay != proctree.DrainDelay {
+		t.Errorf("MeasureBaseline: cmd.WaitDelay = %v, want proctree.DrainDelay (%v)", lastCmd.WaitDelay, proctree.DrainDelay)
+	}
+
+	lastCmd = nil
+	_, _ = RunCoverage(ctx, t.TempDir(), []string{"testmod"}, "", "", t.TempDir(), nil)
+	if lastCmd == nil || lastCmd.WaitDelay != proctree.DrainDelay {
+		t.Errorf("RunCoverage: cmd.WaitDelay = %v, want proctree.DrainDelay (%v)", lastCmd.WaitDelay, proctree.DrainDelay)
 	}
 }

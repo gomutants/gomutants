@@ -148,11 +148,7 @@ func (tm *TestMap) TestRefsFor(file string, line int) []TestRef {
 	if tm == nil {
 		return nil
 	}
-	testSet := tm.index[LinePos{File: file, Line: line}]
-	if len(testSet) == 0 {
-		return nil
-	}
-	return slices.Collect(maps.Keys(testSet))
+	return slices.Collect(maps.Keys(tm.index[LinePos{File: file, Line: line}]))
 }
 
 // SumDurationsForRefs sums the recorded wall-time of refs and reports whether
@@ -190,7 +186,7 @@ func NewTestMapForTesting(f TestMapFixture) *TestMap {
 	tm := newTestMap(f.CrossPkg)
 	for k, d := range f.Durations {
 		if d > 0 {
-			tm.durations[k] += d
+			tm.durations[k] = d
 		}
 	}
 	for pos, refs := range f.Index {
@@ -333,9 +329,6 @@ func suitePkgs(pkgBins map[string]*compiledPkg, failures []pkgFailure) []Package
 // runParallel fans items out across bounded worker goroutines, passing each
 // worker's stable 0..N-1 ID and item to fn until items are drained or ctx ends.
 func runParallel[T any](ctx context.Context, workers int, items []T, fn func(workerID int, item T)) {
-	if len(items) == 0 {
-		return
-	}
 	work := make(chan T, len(items))
 	for _, item := range items {
 		work <- item
@@ -531,23 +524,26 @@ func checkGroups(ctx context.Context, groups []testGroup, pkgBins map[string]*co
 			}
 		})
 		failed = append(failed, roundFailed...)
-		if len(outOfPorts) == 0 || round == len(groupRetryWaits) {
+		if len(outOfPorts) == 0 || round == len(groupRetryWaits) || !waitRetry(ctx, groupRetryWaits[round]) {
 			failed = append(failed, outOfPorts...)
 			break
 		}
-		t := time.NewTimer(groupRetryWaits[round])
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			failed = append(failed, outOfPorts...)
-			slices.SortFunc(failed, compareGroups)
-			return failed
-		case <-t.C:
-		}
-		groups, workers = outOfPorts, max(1, workers/2)
+		groups, workers = outOfPorts, workers/2
 	}
 	slices.SortFunc(failed, compareGroups)
 	return failed
+}
+
+func waitRetry(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		// gomutants:disable-next-line STATEMENT_REMOVE reason="timer cleanup only; Go 1.23+ GC collects unreferenced timers"
+		t.Stop()
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 // runGroup runs tests together against cp's binary within timeout.

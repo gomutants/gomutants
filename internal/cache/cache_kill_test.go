@@ -383,8 +383,10 @@ func TestSave_ErrorPaths(t *testing.T) {
 		root := t.TempDir()
 		blocker := filepath.Join(root, "file")
 		mustWrite(t, blocker, "not a dir")
-		if err := Save(&Cache{SchemaVersion: SchemaVersion}, filepath.Join(blocker, "sub", "cache.json")); err == nil {
-			t.Fatal("expected error from MkdirAll under regular file")
+		err := Save(&Cache{SchemaVersion: SchemaVersion}, filepath.Join(blocker, "sub", "cache.json"))
+		var pathErr *os.PathError
+		if !errors.As(err, &pathErr) || pathErr.Op != "mkdir" {
+			t.Fatalf("got err=%v, want *os.PathError with Op=mkdir", err)
 		}
 	})
 
