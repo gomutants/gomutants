@@ -1,6 +1,9 @@
 package patch_test
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/gomutants/gomutants/internal/patch"
@@ -139,5 +142,48 @@ func TestApplyDoesNotMutateOriginal(t *testing.T) {
 	}
 	if string(original) != snapshot {
 		t.Error("Apply mutated the original slice")
+	}
+}
+
+func TestWriteOverlay(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "tmp.go")
+	overlayPath := filepath.Join(dir, "overlay.json")
+	origFile := "/abs/orig.go"
+	content := []byte("package p\n")
+
+	if err := patch.WriteOverlay(srcPath, overlayPath, origFile, content); err != nil {
+		t.Fatalf("WriteOverlay: %v", err)
+	}
+	gotSrc, err := os.ReadFile(srcPath)
+	if err != nil || string(gotSrc) != string(content) {
+		t.Errorf("src = (%q, %v), want %q", gotSrc, err, content)
+	}
+	raw, err := os.ReadFile(overlayPath)
+	if err != nil {
+		t.Fatalf("reading overlay: %v", err)
+	}
+	var ov struct {
+		Replace map[string]string `json:"Replace"`
+	}
+	if err := json.Unmarshal(raw, &ov); err != nil {
+		t.Fatalf("unmarshal overlay: %v", err)
+	}
+	if ov.Replace[origFile] != srcPath || len(ov.Replace) != 1 {
+		t.Errorf("Replace = %v, want {%q: %q}", ov.Replace, origFile, srcPath)
+	}
+
+	// Failing source write returns error and does not write overlay.
+	badOverlay := filepath.Join(dir, "should-not-exist.json")
+	if err := patch.WriteOverlay(dir, badOverlay, origFile, content); err == nil {
+		t.Error("WriteOverlay with directory as srcPath: want error")
+	}
+	if _, err := os.Stat(badOverlay); err == nil {
+		t.Error("overlay written despite srcPath failure")
+	}
+
+	// Failing overlay write returns error.
+	if err := patch.WriteOverlay(srcPath, dir, origFile, content); err == nil {
+		t.Error("WriteOverlay with directory as overlayPath: want error")
 	}
 }

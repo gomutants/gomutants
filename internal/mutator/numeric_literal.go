@@ -7,49 +7,40 @@ import (
 	"strings"
 )
 
-// numericLiteralCandidates discovers every *ast.BasicLit of the given Kind
-// and emits a MutantCandidate that replaces its source text with the value
-// shifted by delta. Shared by the integer/float increment/decrement
-// mutators so the parse/format/skip logic lives in one place.
+// literalStep is the single Mutator implementation behind the four
+// numeric-literal stepping mutators (INTEGER_INCREMENT / INTEGER_DECREMENT /
+// FLOAT_INCREMENT / FLOAT_DECREMENT). Each registered instance carries the
+// (MutationType, target literal kind, ±1 delta) tuple it stamps onto its
+// candidates.
 //
-// Behaviour notes that the wrappers rely on:
+// Behaviour notes:
 //   - For token.INT, signed-overflow on the increment side is detected by
 //     sign-flip after wrap; such literals are skipped (no usable mutation).
 //     The mirror case (decrementing past MinInt64) is unreachable because
-//     every BasicLit reaching here has v ≥ 0 — Go's parser models `-N` as
+//     every BasicLit reaching here has v >= 0 — Go's parser models `-N` as
 //     unary minus around the positive literal `N`.
 //   - For token.FLOAT, the result is re-formatted in `'g'` form and ".0" is
 //     appended when the formatted string would otherwise parse as an int
-//     literal (e.g. `1.0+1.0 → 2 → 2.0`); this keeps the file parseable.
+//     literal (e.g. `1.0+1.0 -> 2 -> 2.0`); this keeps the file parseable.
 //   - No "skip when replacement == source" guard exists or is needed: with
-//     delta ≠ 0 and re-formatting that normalises representation (hex/oct/
-//     binary → decimal, underscores stripped, floats round-tripped through
-//     'g'), the canonical output can never collide byte-for-byte with the
-//     source span. An earlier defensive check was removed because it was
-//     dead in practice and a kept mutation could not be killed.
-func numericLiteralCandidates(
-	fset *token.FileSet, file *ast.File,
-	typ MutationType, kind token.Token, delta int,
-) []MutantCandidate {
+//     delta != 0 and re-formatting that normalises representation, the
+//     canonical output can never collide byte-for-byte with the source span.
+type literalStep struct {
+	typ   MutationType
+	kind  token.Token
+	delta int
+}
+
+func (m *literalStep) Type() MutationType { return m.typ }
+
+func (m *literalStep) Discover(fset *token.FileSet, file *ast.File, _ []byte) []MutantCandidate {
 	var out []MutantCandidate
 	ast.Inspect(file, func(n ast.Node) bool {
-		lit, ok := n.(*ast.BasicLit)
-		if !ok || lit.Kind != kind {
-			return true
+		if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == m.kind {
+			if replacement, ok := mutateNumericLiteral(lit.Value, m.kind, m.delta); ok {
+				out = append(out, tokenCandidate(fset, m.typ, lit.ValuePos, lit.Value, replacement))
+			}
 		}
-		replacement, ok := mutateNumericLiteral(lit.Value, kind, delta)
-		if !ok {
-			return true
-		}
-		pos := fset.Position(lit.ValuePos)
-		out = append(out, MutantCandidate{
-			Type:        typ,
-			Pos:         Position{Filename: pos.Filename, Line: pos.Line, Column: pos.Column, Offset: pos.Offset},
-			Original:    lit.Value,
-			Replacement: replacement,
-			StartOffset: pos.Offset,
-			EndOffset:   pos.Offset + len(lit.Value),
-		})
 		return true
 	})
 	return out

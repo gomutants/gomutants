@@ -476,6 +476,10 @@ func TestRunGitDiffBadRef(t *testing.T) {
 	if !strings.Contains(err.Error(), "git fetch") {
 		t.Errorf("error should hint at `git fetch` for unknown ref, got: %v", err)
 	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Errorf("error should unwrap to git's *exec.ExitError, got %T", err)
+	}
 }
 
 // TestRunGitDiffUsesMergeBase is the regression test for scoping a run to a
@@ -570,6 +574,10 @@ func TestRunGitDiffNonRepoErrorNoHint(t *testing.T) {
 	if strings.Contains(err.Error(), "fetch-depth: 0") {
 		t.Errorf("non-repo error should not carry the shallow-clone hint, got: %v", err)
 	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Errorf("error should unwrap to git's *exec.ExitError, got %T", err)
+	}
 }
 
 func TestGitRootNotARepo(t *testing.T) {
@@ -591,6 +599,10 @@ func TestGitRootNotARepo(t *testing.T) {
 	// that drops the assignment is detected.
 	if !strings.Contains(err.Error(), "not a git repository") {
 		t.Errorf("error should include git stderr (\"not a git repository\"); got: %v", err)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Errorf("error should unwrap to git's *exec.ExitError, got %T", err)
 	}
 }
 
@@ -874,7 +886,7 @@ func assertChangedSinceKeepsMutants(t *testing.T, ctx context.Context, projectDi
 		t.Fatalf("GitRoot: %v", err)
 	}
 	result := Discover(token.NewFileSet(), pkgs,
-		mutator.NewRegistry().Mutators(), gitRoot, "testmod")
+		mutator.NewRegistry().Mutators(), gitRoot, nil)
 	if len(result.Mutants) == 0 {
 		t.Fatalf("Discover produced no mutants; expected at least ARITHMETIC_BASE on `3 + 4`")
 	}

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/gomutants/gomutants/internal/mutator"
+	"github.com/gomutants/gomutants/internal/proctree"
 )
 
 func TestNormalizeAsm_StripsHeaderAndTrailingWhitespace(t *testing.T) {
@@ -188,73 +189,75 @@ func validMutant() mutator.Mutant {
 
 func TestCheck_SourceNotCached(t *testing.T) {
 	d := NewDetector(t.TempDir(), "", map[string][]byte{}) // empty cache
-	// Valid empty-range patch on the (missing) source, so a removed guard
-	// would proceed to a *different* failure rather than re-erroring here.
 	m := mutator.Mutant{File: "/nope.go", Pkg: "x", StartOffset: 0, EndOffset: 0, Replacement: "x"}
-	_, err := d.Check(context.Background(), m, filepath.Join(t.TempDir(), "w.go"), filepath.Join(t.TempDir(), "ov.json"))
-	if err == nil || !strings.Contains(err.Error(), "not cached") {
-		t.Errorf("want a 'not cached' error, got %v", err)
+	eq, err := d.Check(context.Background(), m, filepath.Join(t.TempDir(), "w.go"), filepath.Join(t.TempDir(), "ov.json"))
+	if eq || err == nil || !strings.Contains(err.Error(), "not cached") {
+		t.Errorf("want (false, 'not cached'), got (%v, %v)", eq, err)
 	}
 }
 
 func TestCheck_PatchOutOfRange(t *testing.T) {
 	d := cachedDetector(t)
 	m := mutator.Mutant{File: "/p.go", Pkg: "x", StartOffset: 0, EndOffset: 9999, Replacement: "-"}
-	_, err := d.Check(context.Background(), m, filepath.Join(t.TempDir(), "w.go"), filepath.Join(t.TempDir(), "ov.json"))
-	if err == nil || !strings.Contains(err.Error(), "patch:") {
-		t.Errorf("want a 'patch:' error, got %v", err)
-	}
-}
-
-func TestCheck_TmpSourceWriteFails(t *testing.T) {
-	d := cachedDetector(t)
-	defer swapWriteFile(failWriteSuffix(".go"))() // overlay (.json) still writes
-	_, err := d.Check(context.Background(), validMutant(), filepath.Join(t.TempDir(), "w.go"), filepath.Join(t.TempDir(), "ov.json"))
-	if !errors.Is(err, errInjected) {
-		t.Errorf("want injected write error, got %v", err)
+	eq, err := d.Check(context.Background(), m, filepath.Join(t.TempDir(), "w.go"), filepath.Join(t.TempDir(), "ov.json"))
+	if eq || err == nil || !strings.Contains(err.Error(), "patch:") {
+		t.Errorf("want (false, 'patch:'), got (%v, %v)", eq, err)
 	}
 }
 
 func TestCheck_OverlayWriteFails(t *testing.T) {
 	d := cachedDetector(t)
-	defer swapWriteFile(failWriteSuffix(".json"))() // tmp source (.go) still writes
-	_, err := d.Check(context.Background(), validMutant(), filepath.Join(t.TempDir(), "w.go"), filepath.Join(t.TempDir(), "ov.json"))
-	if !errors.Is(err, errInjected) {
-		t.Errorf("want injected overlay-write error, got %v", err)
+	defer swapWriteOverlay(func(string, string, string, []byte) error { return errInjected })()
+	eq, err := d.Check(context.Background(), validMutant(), filepath.Join(t.TempDir(), "w.go"), filepath.Join(t.TempDir(), "ov.json"))
+	if eq || !errors.Is(err, errInjected) {
+		t.Errorf("want (false, errInjected), got (%v, %v)", eq, err)
 	}
 }
 
-func TestWriteOverlay_MarshalFails(t *testing.T) {
-	d := cachedDetector(t)
-	defer swapMarshal(func(any) ([]byte, error) { return nil, errInjected })()
-	_, err := d.Check(context.Background(), validMutant(), filepath.Join(t.TempDir(), "w.go"), filepath.Join(t.TempDir(), "ov.json"))
-	if !errors.Is(err, errInjected) {
-		t.Errorf("want injected marshal error, got %v", err)
-	}
-}
-
-// TestCheck_ReferenceError seeds a sticky reference error and stubs the
-// mutant compile to succeed: correct code returns the reference error,
-// while dropping the guard would swallow it and return (false, nil).
 func TestCheck_ReferenceError(t *testing.T) {
 	d := cachedDetector(t)
 	seedRefErr(d, "x", errInjected)
 	defer swapExec(succeedExec)()
-	_, err := d.Check(context.Background(), validMutant(), filepath.Join(t.TempDir(), "w.go"), filepath.Join(t.TempDir(), "ov.json"))
-	if !errors.Is(err, errInjected) {
-		t.Errorf("want the seeded reference error to propagate, got %v", err)
+	eq, err := d.Check(context.Background(), validMutant(), filepath.Join(t.TempDir(), "w.go"), filepath.Join(t.TempDir(), "ov.json"))
+	if eq || !errors.Is(err, errInjected) {
+		t.Errorf("want (false, errInjected), got (%v, %v)", eq, err)
 	}
 }
 
-// TestCheck_MutantCompileError seeds a good reference, then the mutant
-// compile (stubbed) fails — covers the compileHash error branch.
 func TestCheck_MutantCompileError(t *testing.T) {
 	d := cachedDetector(t)
 	seedRef(d, "x", "deadbeef")
-	defer swapExec(failingExec)()
-	_, err := d.Check(context.Background(), validMutant(), filepath.Join(t.TempDir(), "w.go"), filepath.Join(t.TempDir(), "ov.json"))
-	if err == nil || !strings.Contains(err.Error(), "go build -S") {
-		t.Errorf("want a 'go build -S' compile error, got %v", err)
+	var captured *exec.Cmd
+	defer swapExec(func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		captured = exec.CommandContext(ctx, "false")
+		return captured
+	})()
+	eq, err := d.Check(context.Background(), validMutant(), filepath.Join(t.TempDir(), "w.go"), filepath.Join(t.TempDir(), "ov.json"))
+	var exitErr *exec.ExitError
+	if eq || err == nil || !strings.Contains(err.Error(), "go build -S") || !errors.As(err, &exitErr) {
+		t.Errorf("want (false, wrapped *exec.ExitError), got (%v, %v)", eq, err)
+	}
+	if captured == nil || captured.WaitDelay != proctree.DrainDelay {
+		t.Errorf("compileHash did not bind process tree via proctree.Bound (WaitDelay=%v)", captured.WaitDelay)
+	}
+}
+
+func TestRun_SortsWorkByMutantOrder(t *testing.T) {
+	d := NewDetector(t.TempDir(), "", map[string][]byte{"/p.go": []byte(cachedSrc)})
+	seedRef(d, "pkg/a", "h")
+	seedRef(d, "pkg/b", "h")
+	var order []string
+	defer swapExec(func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+		order = append(order, args[len(args)-1])
+		return exec.CommandContext(ctx, "true")
+	})()
+	mB := validMutant()
+	mB.Pkg = "pkg/b"
+	mA := validMutant()
+	mA.Pkg = "pkg/a"
+	d.Run(context.Background(), []mutator.Mutant{mB, mA}, 1, t.TempDir(), nil)
+	if len(order) != 2 || order[0] != "pkg/a" || order[1] != "pkg/b" {
+		t.Errorf("compile order = %v, want [pkg/a pkg/b]", order)
 	}
 }
 
@@ -322,31 +325,6 @@ func TestRun_SerializesCallback(t *testing.T) {
 	}
 }
 
-func TestMutantLess_AllDimensions(t *testing.T) {
-	mk := func(pkg, file string, off int) mutator.Mutant {
-		return mutator.Mutant{Pkg: pkg, File: file, StartOffset: off}
-	}
-	// Each case is chosen so that removing the corresponding guard changes
-	// the result via fall-through (not just re-deriving the same bool).
-	cases := []struct {
-		name string
-		a, b mutator.Mutant
-		want bool
-	}{
-		{"pkg<", mk("a", "z", 9), mk("b", "a", 0), true},   // drop pkg< → false
-		{"pkg>", mk("b", "a", 0), mk("a", "z", 9), false},  // drop pkg> → file a<z → true
-		{"file<", mk("a", "a", 9), mk("a", "b", 0), true},  // drop file< → 9<0 → false
-		{"file>", mk("a", "b", 0), mk("a", "a", 9), false}, // drop file> → 0<9 → true
-		{"offset<", mk("a", "f", 1), mk("a", "f", 2), true},
-		{"offset==", mk("a", "f", 2), mk("a", "f", 2), false}, // kills the final < → <= boundary
-	}
-	for _, tc := range cases {
-		if got := mutantLess(tc.a, tc.b); got != tc.want {
-			t.Errorf("%s: mutantLess = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
-
 // TestReferenceHash_MemoizedOncePerPackage kills the memo-store mutant:
 // two Checks on the same package must compile the reference exactly once.
 func TestReferenceHash_MemoizedOncePerPackage(t *testing.T) {
@@ -411,36 +389,14 @@ type errorString string
 
 func (e errorString) Error() string { return string(e) }
 
-// failWriteSuffix injects errInjected for paths ending in suffix and writes
-// normally otherwise, so a test can fail just the tmp-source (.go) or just
-// the overlay (.json) write.
-func failWriteSuffix(suffix string) func(string, []byte, os.FileMode) error {
-	return func(p string, b []byte, m os.FileMode) error {
-		if strings.HasSuffix(p, suffix) {
-			return errInjected
-		}
-		return os.WriteFile(p, b, m)
-	}
-}
-
-func failingExec(ctx context.Context, _ string, _ ...string) *exec.Cmd {
-	return exec.CommandContext(ctx, "false") // exits non-zero → cmd.Run errors
-}
-
 func succeedExec(ctx context.Context, _ string, _ ...string) *exec.Cmd {
 	return exec.CommandContext(ctx, "true") // exits zero, empty stderr
 }
 
-func swapWriteFile(f func(string, []byte, os.FileMode) error) func() {
-	orig := writeFileFunc
-	writeFileFunc = f
-	return func() { writeFileFunc = orig }
-}
-
-func swapMarshal(f func(any) ([]byte, error)) func() {
-	orig := marshalFunc
-	marshalFunc = f
-	return func() { marshalFunc = orig }
+func swapWriteOverlay(f func(string, string, string, []byte) error) func() {
+	orig := writeOverlayFunc
+	writeOverlayFunc = f
+	return func() { writeOverlayFunc = orig }
 }
 
 func swapExec(f func(context.Context, string, ...string) *exec.Cmd) func() {

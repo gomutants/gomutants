@@ -14,24 +14,19 @@ import (
 	"time"
 
 	"github.com/gomutants/gomutants/internal/coverage"
+	"github.com/gomutants/gomutants/internal/gotest"
 	"github.com/gomutants/gomutants/internal/mutator"
 )
 
-// TestPackageVarDefaults pins the default values of the worker's
-// package-level vars and the maxCapturedOutput const. These literals
-// live above any function body and aren't reachable by tests that
-// override them — without an explicit pin, ARITHMETIC_BASE and
-// INVERT_BITWISE mutants on the literals (e.g. `1 * time.Second`,
-// `1 << 20`) are unkillable.
 func TestPackageVarDefaults(t *testing.T) {
-	if suiteOverCeiling != -1 {
-		t.Errorf("suiteOverCeiling = %d, want -1", suiteOverCeiling)
-	}
 	if got, want := monitorPollInterval, 1*time.Second; got != want {
 		t.Errorf("monitorPollInterval = %v, want %v", got, want)
 	}
 	if got, want := maxCapturedOutput, 1<<20; got != want {
 		t.Errorf("maxCapturedOutput = %d, want %d (1 MiB)", got, want)
+	}
+	if got, want := buildTimeout, 10*time.Minute; got != want {
+		t.Errorf("buildTimeout = %v, want %v", got, want)
 	}
 }
 
@@ -39,7 +34,7 @@ func TestNewWorker(t *testing.T) {
 	dir := t.TempDir()
 	cache := map[string][]byte{"/src/file.go": []byte("package p\n")}
 
-	w, err := NewWorker(0, dir, TimeoutPolicy{Global: 30 * time.Second}, cache, "/src", nil)
+	w, err := NewWorker(0, ExecOpts{}, dir, TimeoutPolicy{Global: 30 * time.Second}, cache, "/src", nil)
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
 	}
@@ -61,7 +56,7 @@ func TestWorkerTestMissingSource(t *testing.T) {
 	dir := t.TempDir()
 	cache := map[string][]byte{} // Empty cache.
 
-	w, err := NewWorker(0, dir, TimeoutPolicy{Global: 30 * time.Second}, cache, dir, nil)
+	w, err := NewWorker(0, ExecOpts{}, dir, TimeoutPolicy{Global: 30 * time.Second}, cache, dir, nil)
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
 	}
@@ -87,7 +82,7 @@ func TestWorkerTestInvalidPatch(t *testing.T) {
 	src := []byte("package p\n")
 	cache := map[string][]byte{"/src/file.go": src}
 
-	w, err := NewWorker(0, dir, TimeoutPolicy{Global: 30 * time.Second}, cache, dir, nil)
+	w, err := NewWorker(0, ExecOpts{}, dir, TimeoutPolicy{Global: 30 * time.Second}, cache, dir, nil)
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
 	}
@@ -145,7 +140,7 @@ func TestAdd(t *testing.T) {
 
 	cache := map[string][]byte{filepath.Join(dir, "add.go"): []byte(src)}
 
-	w, err := NewWorker(0, t.TempDir(), TimeoutPolicy{Global: 30 * time.Second}, cache, dir, nil)
+	w, err := NewWorker(0, ExecOpts{}, t.TempDir(), TimeoutPolicy{Global: 30 * time.Second}, cache, dir, nil)
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
 	}
@@ -201,7 +196,7 @@ func TestAdd(t *testing.T) {
 
 	cache := map[string][]byte{filepath.Join(dir, "add.go"): []byte(src)}
 
-	w, err := NewWorker(0, t.TempDir(), TimeoutPolicy{Global: 30 * time.Second}, cache, dir, nil)
+	w, err := NewWorker(0, ExecOpts{}, t.TempDir(), TimeoutPolicy{Global: 30 * time.Second}, cache, dir, nil)
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
 	}
@@ -268,7 +263,7 @@ func TestAdd(t *testing.T) {
 
 	cache := map[string][]byte{filepath.Join(dir, "add.go"): []byte(src)}
 
-	w, err := NewWorker(0, t.TempDir(), TimeoutPolicy{Global: 30 * time.Second}, cache, dir, nil)
+	w, err := NewWorker(0, ExecOpts{}, t.TempDir(), TimeoutPolicy{Global: 30 * time.Second}, cache, dir, nil)
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
 	}
@@ -342,7 +337,7 @@ func TestAdd(t *testing.T) {
 	cache := map[string][]byte{filepath.Join(dir, "add.go"): []byte(src)}
 
 	// Very short timeout.
-	w, err := NewWorker(0, t.TempDir(), TimeoutPolicy{Global: 3 * time.Second}, cache, dir, nil)
+	w, err := NewWorker(0, ExecOpts{}, t.TempDir(), TimeoutPolicy{Global: 3 * time.Second}, cache, dir, nil)
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
 	}
@@ -371,34 +366,6 @@ func TestAdd(t *testing.T) {
 	}
 }
 
-// TestClampPositive directly exercises the d <= 0 boundary that drives
-// nonZeroSince. Driving nonZeroSince itself is racy because time.Since on
-// a just-captured time.Now() returns a small positive duration on real
-// clocks, hiding `<` ↔ `<=` mutations.
-func TestClampPositive(t *testing.T) {
-	cases := []struct {
-		name string
-		in   time.Duration
-		want time.Duration
-	}{
-		{"zero", 0, time.Nanosecond},
-		{"negative", -1 * time.Second, time.Nanosecond},
-		{"tiny positive", time.Nanosecond, time.Nanosecond},
-		{"normal", 5 * time.Millisecond, 5 * time.Millisecond},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if got := clampPositive(c.in); got != c.want {
-				t.Errorf("clampPositive(%v) = %v, want %v", c.in, got, c.want)
-			}
-		})
-	}
-}
-
-// TestNewWorkerWriteFailures kills BRANCH_IF on both write-error returns
-// in NewWorker (lines 119 / 122). Stub writeFileFunc to fail at the
-// requested call index; the original returns the error, the elided body
-// falls through to a successful-looking *Worker.
 func TestNewWorkerWriteFailures(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
@@ -417,18 +384,14 @@ func TestNewWorkerWriteFailures(t *testing.T) {
 				}
 				return os.WriteFile(name, data, perm)
 			}
-			w, err := NewWorker(0, t.TempDir(), TimeoutPolicy{Global: time.Second}, nil, "/", nil)
+			w, err := NewWorker(0, ExecOpts{}, t.TempDir(), TimeoutPolicy{Global: time.Second}, nil, "/", nil)
 			if err == nil {
-				t.Errorf("got nil error, want injected failure on call %d (BRANCH_IF on err-return elides early exit, returning %+v)", tt.failCall, w)
+				t.Errorf("got nil error, want injected failure on call %d (returning %+v)", tt.failCall, w)
 			}
 		})
 	}
 }
 
-// TestWorkerTestWriteFailures kills BRANCH_IF on the two write paths
-// inside Worker.Test (tmpSrc patched / overlay JSON). Stub writeFileFunc
-// so the patched-source write fails on the second sequence of calls
-// (NewWorker writes once for each of tmpSrc and overlay first).
 func TestWorkerTestWriteFailures(t *testing.T) {
 	dir := t.TempDir()
 	srcPath := filepath.Join(dir, "f.go")
@@ -436,128 +399,48 @@ func TestWorkerTestWriteFailures(t *testing.T) {
 	if err := os.WriteFile(srcPath, src, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	cache := map[string][]byte{srcPath: src}
 
-	for _, tt := range []struct {
-		name        string
-		failOnIndex int32 // call index at which to inject failure (post-NewWorker)
-	}{
-		{"patched-source write fails", 1},
-		{"overlay-JSON write fails", 2},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			cache := map[string][]byte{srcPath: src}
-			origWrite := writeFileFunc
-			defer func() { writeFileFunc = origWrite }()
-			// Phase 1: NewWorker sets up the worker with two writes
-			// (tmpSrc placeholder, overlay placeholder). Let those through.
-			// Phase 2: count Test's writes and fail on the requested index.
-			var phase atomic.Int32
-			var testCalls atomic.Int32
-			writeFileFunc = func(name string, data []byte, perm os.FileMode) error {
-				if phase.Load() < 2 {
-					phase.Add(1)
-					return os.WriteFile(name, data, perm)
-				}
-				if testCalls.Add(1) == tt.failOnIndex {
-					return errors.New("inject")
-				}
-				return os.WriteFile(name, data, perm)
-			}
+	origOverlay := writeOverlayFunc
+	defer func() { writeOverlayFunc = origOverlay }()
+	writeOverlayFunc = func(string, string, string, []byte) error {
+		return errors.New("inject")
+	}
 
-			w, err := NewWorker(0, t.TempDir(), TimeoutPolicy{Global: 5 * time.Second}, cache, dir, nil)
-			if err != nil {
-				t.Fatalf("NewWorker: %v", err)
-			}
+	w, err := NewWorker(0, ExecOpts{}, t.TempDir(), TimeoutPolicy{Global: 5 * time.Second}, cache, dir, nil)
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
 
-			m := mutator.Mutant{
-				ID: 1, File: srcPath, Pkg: "p",
-				StartOffset: len(src) - 1, EndOffset: len(src),
-				Replacement: "X", Status: mutator.StatusPending,
-			}
-			start := time.Now()
-			result := w.Test(context.Background(), m)
-			elapsed := time.Since(start)
+	m := mutator.Mutant{
+		ID: 1, File: srcPath, Pkg: "p",
+		StartOffset: len(src) - 1, EndOffset: len(src),
+		Replacement: "X", Status: mutator.StatusPending,
+	}
+	start := time.Now()
+	result := w.Test(context.Background(), m)
+	elapsed := time.Since(start)
 
-			if result.Status != mutator.StatusNotViable {
-				t.Errorf("Status=%v, want NotViable — BRANCH_IF on the write-error body falls through to go test", result.Status)
-			}
-			// Early-return path must still set Duration — STATEMENT_REMOVE
-			// on `m.Duration = nonZeroSince(start)` would leave it at zero.
-			if result.Duration <= 0 {
-				t.Errorf("Duration=%v on early-return path; want > 0 — STATEMENT_REMOVE drops the assignment", result.Duration)
-			}
-			// Early-return path is essentially instant; falling through
-			// would attempt a real `go test` invocation that easily takes
-			// hundreds of ms even on a tiny package.
-			if elapsed > 200*time.Millisecond {
-				t.Errorf("elapsed=%v on early-return path — BRANCH_IF lets execution continue past the write failure", elapsed)
-			}
-		})
+	if result.Status != mutator.StatusNotViable {
+		t.Errorf("Status=%v, want NotViable", result.Status)
+	}
+	if result.Duration <= 0 {
+		t.Errorf("Duration=%v on early-return path; want > 0", result.Duration)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Errorf("elapsed=%v on early-return path", elapsed)
 	}
 }
 
-// subtestName makes a signature or errno text safe to use as a subtest name.
 var subtestName = strings.NewReplacer(" ", "_", "/", "_")
 
-// infraInjection is one error a stubbed write can return, with the subtest
-// name it should run under.
 type infraInjection struct {
 	name string
 	err  error
 }
 
-// infraWriteCase is one (injected error, failing write) pair for
-// TestWorkerTestInfrastructureWriteFailures. failOnIndex is the 1-based
-// writeFileFunc call to fail: 1 is the patched source, 2 is the overlay.
-type infraWriteCase struct {
-	srcPath     string
-	src         []byte
-	root        string
-	injected    error
-	failOnIndex int32
-}
-
-// runInfraWriteFailure asserts that a write failure carrying an
-// infrastructure signature classifies the mutant as InfraError rather than
-// NotViable. Split out of the test body so the nested loops and closures
-// don't stack into one over-complex function.
-func runInfraWriteFailure(t *testing.T, tc infraWriteCase) {
-	t.Helper()
-
-	w, err := NewWorker(0, t.TempDir(), TimeoutPolicy{Global: 5 * time.Second}, map[string][]byte{tc.srcPath: tc.src}, tc.root, nil)
-	if err != nil {
-		t.Fatalf("NewWorker: %v", err)
-	}
-
-	origWrite := writeFileFunc
-	defer func() { writeFileFunc = origWrite }()
-	var calls atomic.Int32
-	writeFileFunc = func(name string, data []byte, perm os.FileMode) error {
-		if calls.Add(1) == tc.failOnIndex {
-			return tc.injected
-		}
-		return os.WriteFile(name, data, perm)
-	}
-
-	result := w.Test(context.Background(), mutator.Mutant{
-		ID: 1, File: tc.srcPath, Pkg: "p",
-		StartOffset: len(tc.src) - 1, EndOffset: len(tc.src),
-		Replacement: "X", Status: mutator.StatusPending,
-	})
-	if result.Status != mutator.StatusInfraError {
-		t.Errorf("Status=%v, want InfraError", result.Status)
-	}
-	if result.Duration <= 0 {
-		t.Errorf("Duration=%v, want > 0", result.Duration)
-	}
-}
-
-// infraInjections is every error shape setupErrorStatus must recognize: each
-// errno as os.WriteFile really returns it (wrapped in a *fs.PathError, so the
-// test exercises errors.Is unwrapping rather than a bare errno), plus one
-// error that lost its errno on the way up and is recognizable only by text.
 func infraInjections() []infraInjection {
-	out := make([]infraInjection, 0, len(infrastructureErrnos)+1)
+	out := make([]infraInjection, 0, len(infrastructureErrnos)+2)
 	for _, errno := range infrastructureErrnos {
 		out = append(out, infraInjection{
 			name: subtestName.Replace(errno.Error()),
@@ -569,8 +452,6 @@ func infraInjections() []infraInjection {
 			name: "message_only_no_errno",
 			err:  errors.New("INJECTED: NO SPACE LEFT ON DEVICE"),
 		},
-		// Generic wording: safe to match here because an error value from
-		// gomutants' own syscall is never authored by the code under test.
 		infraInjection{
 			name: "message_only_generic_wording",
 			err:  errors.New("INJECTED: OUT OF MEMORY"),
@@ -585,26 +466,28 @@ func TestWorkerTestInfrastructureWriteFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	writes := []struct {
-		name        string
-		failOnIndex int32
-	}{
-		{"patched source", 1},
-		{"overlay", 2},
-	}
-
 	for _, injection := range infraInjections() {
-		for _, write := range writes {
-			t.Run(injection.name+"/"+write.name, func(t *testing.T) {
-				runInfraWriteFailure(t, infraWriteCase{
-					srcPath:     srcPath,
-					src:         src,
-					root:        dir,
-					injected:    injection.err,
-					failOnIndex: write.failOnIndex,
-				})
+		t.Run(injection.name, func(t *testing.T) {
+			w, err := NewWorker(0, ExecOpts{}, t.TempDir(), TimeoutPolicy{Global: 5 * time.Second}, map[string][]byte{srcPath: src}, dir, nil)
+			if err != nil {
+				t.Fatalf("NewWorker: %v", err)
+			}
+			origOverlay := writeOverlayFunc
+			defer func() { writeOverlayFunc = origOverlay }()
+			writeOverlayFunc = func(string, string, string, []byte) error { return injection.err }
+
+			result := w.Test(context.Background(), mutator.Mutant{
+				ID: 1, File: srcPath, Pkg: "p",
+				StartOffset: len(src) - 1, EndOffset: len(src),
+				Replacement: "X", Status: mutator.StatusPending,
 			})
-		}
+			if result.Status != mutator.StatusInfraError {
+				t.Errorf("Status=%v, want InfraError", result.Status)
+			}
+			if result.Duration <= 0 {
+				t.Errorf("Duration=%v, want > 0", result.Duration)
+			}
+		})
 	}
 }
 
@@ -662,7 +545,7 @@ func TestBinEnv(t *testing.T) {
 	t.Setenv("PATH", "inherited")
 	want := "PATH=" + filepath.Join("/goroot", "bin") + string(os.PathListSeparator) + "inherited"
 	for _, procs := range []int{0, 3} {
-		w := &Worker{goroot: "/goroot", childGOMAXPROCS: procs}
+		w := &Worker{exec: ExecOpts{GOROOT: "/goroot"}, childGOMAXPROCS: procs}
 		env := w.binEnv("/pkg")
 		if !envContains(env, want) || !envContains(env, "PWD=/pkg") {
 			t.Errorf("childGOMAXPROCS=%d: env lacks %s or PWD=/pkg: %v", procs, want, env)
@@ -670,7 +553,7 @@ func TestBinEnv(t *testing.T) {
 		if got, wantCap := envContains(env, "GOMAXPROCS=3"), procs > 0; got != wantCap {
 			t.Errorf("childGOMAXPROCS=%d: GOMAXPROCS=3 in env = %v, want %v", procs, got, wantCap)
 		}
-		if extra := len(env) - len(coverage.TestBinaryEnv(w.goroot, "/pkg")); extra != min(procs, 1) {
+		if extra := len(env) - len(gotest.BinaryEnv("/pkg", w.exec.GOROOT)); extra != min(procs, 1) {
 			t.Errorf("childGOMAXPROCS=%d: %d entries beyond go test's, want %d", procs, extra, min(procs, 1))
 		}
 	}
@@ -704,7 +587,7 @@ func TestWorkerTestStartFailureClassifiesNotViable(t *testing.T) {
 	defer func() { startCommandFunc = origStart }()
 	startCommandFunc = func(*exec.Cmd) error { return errors.New("injected start failure") }
 
-	w, err := NewWorker(0, t.TempDir(), TimeoutPolicy{Global: 5 * time.Second}, cache, dir, nil)
+	w, err := NewWorker(0, ExecOpts{}, t.TempDir(), TimeoutPolicy{Global: 5 * time.Second}, cache, dir, nil)
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
 	}
@@ -744,7 +627,7 @@ func TestWorkerTestStartFailureClassifiesInfrastructureErrors(t *testing.T) {
 
 			var got mutator.MutantStatus
 			captured := captureStderr(t, func() {
-				_, got = w.buildBin(context.Background(), mutator.Mutant{}, "p")
+				_, got = w.buildBin(context.Background(), "p")
 			})
 			if got != mutator.StatusInfraError {
 				t.Errorf("Status=%v, want InfraError", got)
@@ -753,30 +636,6 @@ func TestWorkerTestStartFailureClassifiesInfrastructureErrors(t *testing.T) {
 				t.Error("stderr missing INFRA ERROR classification")
 			}
 		})
-	}
-}
-
-// TestNonZeroSinceSleep kills CONDITIONALS_NEGATION on `d <= 0` (line 60):
-// mutated `d > 0` takes the Nanosecond branch on every normal call, so
-// the returned duration would be exactly 1 ns even after a real sleep.
-func TestNonZeroSinceSleep(t *testing.T) {
-	start := time.Now()
-	time.Sleep(5 * time.Millisecond)
-	d := nonZeroSince(start)
-	if d < 5*time.Millisecond {
-		t.Errorf("nonZeroSince after 5ms sleep = %v, want >= 5ms (mutation returns 1ns)", d)
-	}
-}
-
-// TestNonZeroSinceFuture kills the BRANCH_IF on `{ return time.Nanosecond }`:
-// a start time in the future yields d <= 0 from time.Since. The original
-// returns time.Nanosecond (>0) so callers can use 0 as a "never set"
-// sentinel. Under BRANCH_IF the body is elided and 0 or negative leaks out.
-func TestNonZeroSinceFuture(t *testing.T) {
-	future := time.Now().Add(1 * time.Hour)
-	d := nonZeroSince(future)
-	if d <= 0 {
-		t.Errorf("nonZeroSince(future) = %v, want > 0 (sentinel positive duration)", d)
 	}
 }
 
@@ -874,7 +733,7 @@ func TestWorkerTestParentCtxCancel(t *testing.T) {
 	}
 
 	cache := map[string][]byte{filepath.Join(dir, "add.go"): []byte(src)}
-	w, err := NewWorker(0, t.TempDir(), TimeoutPolicy{Global: 30 * time.Second}, cache, dir, nil)
+	w, err := NewWorker(0, ExecOpts{}, t.TempDir(), TimeoutPolicy{Global: 30 * time.Second}, cache, dir, nil)
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
 	}
@@ -926,33 +785,26 @@ func TestWorkerTestParentCtxCancel(t *testing.T) {
 func TestBinFlags(t *testing.T) {
 	cases := []struct {
 		name string
-		w    *Worker
-		shrt bool
+		exec ExecOpts
 		want []string
 	}{
-		{"defaults", &Worker{}, false, []string{"-failfast"}},
-		{"short", &Worker{}, true, []string{"-failfast", "-short"}},
-		{"test cpu", &Worker{testCPU: 2}, false, []string{"-failfast", "-cpu=2"}},
-		{"one test cpu", &Worker{testCPU: 1}, false, []string{"-failfast", "-cpu=1"}},
-		{"everything", &Worker{testCPU: 2, testFlags: []string{"-rapid.checks=20", "-race"}}, true,
+		{"defaults", ExecOpts{}, []string{"-failfast"}},
+		{"short", ExecOpts{Short: true}, []string{"-failfast", "-short"}},
+		{"test cpu", ExecOpts{TestCPU: 2}, []string{"-failfast", "-cpu=2"}},
+		{"one test cpu", ExecOpts{TestCPU: 1}, []string{"-failfast", "-cpu=1"}},
+		{"everything", ExecOpts{TestCPU: 2, Short: true, TestFlags: []string{"-rapid.checks=20", "-race"}},
 			[]string{"-failfast", "-cpu=2", "-short", "-rapid.checks=20", "-race"}},
 	}
 	for _, tc := range cases {
-		if got := tc.w.binFlags(tc.shrt); !slices.Equal(got, tc.want) {
+		w := &Worker{exec: tc.exec}
+		if got := w.binFlags(); !slices.Equal(got, tc.want) {
 			t.Errorf("%s: binFlags = %q, want %q", tc.name, got, tc.want)
 		}
 	}
 }
 
-// TestBuildArgs pins the `go test -c` argv that builds a mutant's test
-// binary. Only the build flags among --test-flags reach it: `go test -c`
-// rejects a flag it doesn't know, such as -rapid.checks=20, which reaches
-// the binary through binFlags instead. They trail the package (issue #75:
-// a flag `go test` doesn't recognize ahead of the package would demote it
-// to a positional argument). -tags appears exactly when tags are set,
-// which kills BRANCH_IF / CONDITIONALS_NEGATION on `if w.tags != ""`.
 func TestBuildArgs(t *testing.T) {
-	w := &Worker{tags: "integration,debug", testFlags: []string{"-rapid.checks=20", "-race", "-short"}}
+	w := &Worker{exec: ExecOpts{Tags: "integration,debug", TestFlags: []string{"-rapid.checks=20", "-race", "-short"}}}
 	want := []string{"test", "-c", "-o", "/tmp/w.test", "-vet=off", "-overlay=/tmp/o.json", "-tags=integration,debug", "example.com/mod/sub", "-race"}
 	if got := w.buildArgs("example.com/mod/sub", "/tmp/w.test", "/tmp/o.json"); !slices.Equal(got, want) {
 		t.Errorf("buildArgs = %q, want %q", got, want)
@@ -962,9 +814,6 @@ func TestBuildArgs(t *testing.T) {
 	if got := w.buildArgs("example.com/mod/sub", "/tmp/w.test", "/tmp/o.json"); !slices.Equal(got, want) {
 		t.Errorf("buildArgs without tags or flags = %q, want %q", got, want)
 	}
-	// The unmutated build that measures a suite (see measureSuite) has no
-	// overlay: with it, the suite would run whatever mutant the worker
-	// last staged.
 	want = []string{"test", "-c", "-o", "/tmp/w.test", "-vet=off", "example.com/mod/sub"}
 	if got := w.buildArgs("example.com/mod/sub", "/tmp/w.test", ""); !slices.Equal(got, want) {
 		t.Errorf("buildArgs without the overlay = %q, want %q", got, want)
@@ -1123,37 +972,33 @@ func TestClassifyBuildFailure(t *testing.T) {
 	tests := []struct {
 		name           string
 		runErr         error
-		memKilled      bool
 		stdout, stderr string
 		want           mutator.MutantStatus
 	}{
-		{"memkilled beats a compile error", anyErr, true, "", "worker-0.go:5:2: undefined: Foo\n", mutator.StatusTimedOut},
-		{"compile error => not viable", anyErr, false, "", "# testmod\nworker-0.go:5:2: undefined: Foo\n", mutator.StatusNotViable},
-		{"compile error beats an infra signature", anyErr, false, "", "worker-0.go:5:2: out of memory\n", mutator.StatusNotViable},
-		{"generic build-phase signature => infra error", anyErr, false, "", "go: fork/exec compile: resource temporarily unavailable\n", mutator.StatusInfraError},
-		{"test-phase signature => infra error", anyErr, false, "no space left on device\n", "", mutator.StatusInfraError},
-		{"unexplained signal killed => infra error", errors.New("signal: killed"), false, "", "", mutator.StatusInfraError},
-		{"killed linker on stderr => infra error", anyErr, false, "", "testmod.test: /usr/local/go/pkg/tool/linux_amd64/link: signal: killed\n", mutator.StatusInfraError},
-		{"killed compiler on stderr => infra error", anyErr, false, "", "testmod: /usr/local/go/pkg/tool/linux_amd64/compile: signal: killed\n", mutator.StatusInfraError},
-		{"anything else => killed", anyErr, false, "", "go: something unexpected\n", mutator.StatusKilled},
+		{"compile error => not viable", anyErr, "", "# testmod\nworker-0.go:5:2: undefined: Foo\n", mutator.StatusNotViable},
+		{"compile error beats an infra signature", anyErr, "", "worker-0.go:5:2: out of memory\n", mutator.StatusNotViable},
+		{"generic build-phase signature => infra error", anyErr, "", "go: fork/exec compile: resource temporarily unavailable\n", mutator.StatusInfraError},
+		{"test-phase signature => infra error", anyErr, "no space left on device\n", "", mutator.StatusInfraError},
+		{"unexplained signal killed => infra error", errors.New("signal: killed"), "", "", mutator.StatusInfraError},
+		{"killed linker on stderr => infra error", anyErr, "", "testmod.test: /usr/local/go/pkg/tool/linux_amd64/link: signal: killed\n", mutator.StatusInfraError},
+		{"killed compiler on stderr => infra error", anyErr, "", "testmod: /usr/local/go/pkg/tool/linux_amd64/compile: signal: killed\n", mutator.StatusInfraError},
+		{"anything else => killed", anyErr, "", "go: something unexpected\n", mutator.StatusKilled},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := classifyBuildFailure(tc.runErr, tc.memKilled, tc.stdout, tc.stderr); got != tc.want {
+			if got := classifyBuildFailure(tc.runErr, tc.stdout, tc.stderr); got != tc.want {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
 		})
 	}
 }
 
-// TestBinArgsCache: the arguments are read once, for the package of the
-// first call, and a failed read isn't kept, so a later call reads again.
 func TestBinArgsCache(t *testing.T) {
 	orig := testBinaryArgsFunc
 	t.Cleanup(func() { testBinaryArgsFunc = orig })
 	var pkgs []string
 	fail := true
-	testBinaryArgsFunc = func(_ context.Context, _, _, pkg string, _ []string) ([]string, error) {
+	testBinaryArgsFunc = func(_ context.Context, _, _, pkg, _ string, _ []string) ([]string, error) {
 		pkgs = append(pkgs, pkg)
 		if fail {
 			return nil, errors.New("boom")
@@ -1161,12 +1006,12 @@ func TestBinArgsCache(t *testing.T) {
 		return []string{"-test.paniconexit0"}, nil
 	}
 	c := &binArgsCache{}
-	if _, err := c.get(context.Background(), ".", "", "m/a", nil); err == nil {
+	if _, err := c.get(context.Background(), ".", "", "m/a", "", nil); err == nil {
 		t.Fatal("first get: want the read's error")
 	}
 	fail = false
 	for _, pkg := range []string{"m/b", "m/c"} {
-		got, err := c.get(context.Background(), ".", "", pkg, nil)
+		got, err := c.get(context.Background(), ".", "", pkg, "", nil)
 		if err != nil || !slices.Equal(got, []string{"-test.paniconexit0"}) {
 			t.Errorf("get(%s) = (%q, %v), want the read arguments", pkg, got, err)
 		}
@@ -1194,7 +1039,7 @@ func TestWorkerTestBinaryStderrIsMerged(t *testing.T) {
 		}
 	}
 	file := filepath.Join(dir, "add.go")
-	w, err := NewWorker(0, t.TempDir(), TimeoutPolicy{Global: 30 * time.Second}, map[string][]byte{file: []byte(src)}, dir, nil)
+	w, err := NewWorker(0, ExecOpts{}, t.TempDir(), TimeoutPolicy{Global: 30 * time.Second}, map[string][]byte{file: []byte(src)}, dir, nil)
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
 	}
@@ -1266,7 +1111,7 @@ func TestClassifyTestOutcomeIgnoresBuildPhaseSignatures(t *testing.T) {
 func TestClassifyBuildFailureSignatures(t *testing.T) {
 	for _, signature := range append(slices.Clone(buildPhaseInfraSignatures), testPhaseInfraSignatures...) {
 		t.Run(subtestName.Replace(signature), func(t *testing.T) {
-			if got := classifyBuildFailure(errors.New("exit status 1"), false, "", "go: "+strings.ToUpper(signature)+"\n"); got != mutator.StatusInfraError {
+			if got := classifyBuildFailure(errors.New("exit status 1"), "", "go: "+strings.ToUpper(signature)+"\n"); got != mutator.StatusInfraError {
 				t.Errorf("got %v, want InfraError", got)
 			}
 		})
@@ -1290,11 +1135,27 @@ func TestCompileErrorRegex(t *testing.T) {
 	}
 }
 
+func TestSuiteCapsGetBoundary(t *testing.T) {
+	caps := &suiteCaps{}
+	caps.measure(context.Background(), "m/zero", func() suiteCapResult {
+		return suiteCapResult{cap: 0}
+	})
+	if got := caps.get("m/zero", 100); got != 100 {
+		t.Errorf("get(cap=0) = %d, want base 100", got)
+	}
+	caps.measure(context.Background(), "m/one", func() suiteCapResult {
+		return suiteCapResult{cap: 1}
+	})
+	if got := caps.get("m/one", 100); got != 1 {
+		t.Errorf("get(cap=1) = %d, want 1", got)
+	}
+}
+
 // onlyRun returns the single per-package run routed for m, failing the
 // test if routing produced any other number.
 func onlyRun(t *testing.T, w *Worker, m mutator.Mutant) pkgRun {
 	t.Helper()
-	runs := w.routedInvocations(m)
+	runs := w.routeRuns(m)
 	if len(runs) != 1 {
 		t.Fatalf("got %d runs, want 1: %v", len(runs), runs)
 	}

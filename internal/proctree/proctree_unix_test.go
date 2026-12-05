@@ -87,6 +87,36 @@ func TestBoundKeepsSysProcAttr(t *testing.T) {
 	}
 }
 
+// TestKillDirectly verifies Kill on an unstarted cmd (nil Process) and on a
+// running process group, checking the negative-pgid kill sign as well.
+func TestKillDirectly(t *testing.T) {
+	if err := Kill(&exec.Cmd{}); err != nil {
+		t.Errorf("Kill(unstarted) = %v, want nil", err)
+	}
+
+	orig := syscallKillFunc
+	var gotPid int
+	syscallKillFunc = func(pid int, sig syscall.Signal) error {
+		gotPid = pid
+		return orig(pid, sig)
+	}
+	t.Cleanup(func() { syscallKillFunc = orig })
+
+	cmd := exec.CommandContext(context.Background(), "sleep", "60")
+	Bound(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if err := Kill(cmd); err != nil {
+		t.Fatalf("Kill(running) = %v", err)
+	}
+	_ = cmd.Wait()
+	if gotPid != -cmd.Process.Pid {
+		t.Errorf("Kill targeted pid %d, want -%d", gotPid, cmd.Process.Pid)
+	}
+}
+
 // nopWriter discards what it's given; as a non-*os.File, it makes exec
 // copy the command's output through a pipe that the wait drains.
 type nopWriter struct{}

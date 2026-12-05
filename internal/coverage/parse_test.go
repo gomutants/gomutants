@@ -1,13 +1,23 @@
 package coverage
 
 import (
-	"fmt"
+	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func profileFromBlocks(blocks ...Block) *Profile {
+	byFile := make(map[string][]Block)
+	for _, b := range blocks {
+		byFile[b.File] = append(byFile[b.File], b)
+	}
+	return &Profile{byFile: byFile}
+}
 
 func TestParseFile(t *testing.T) {
 	content := `mode: set
@@ -26,19 +36,16 @@ github.com/foo/bar/other.go:5.1,8.2 3 5
 		t.Fatalf("ParseFile: %v", err)
 	}
 
-	if len(profile.blocks) != 3 {
-		t.Fatalf("expected 3 blocks, got %d", len(profile.blocks))
+	if got := profile.allBlocks(); len(got) != 3 {
+		t.Fatalf("expected 3 blocks, got %d", len(got))
 	}
 
-	b := profile.blocks[0]
+	b := profile.byFile["github.com/foo/bar/file.go"][0]
 	if b.File != "github.com/foo/bar/file.go" {
 		t.Errorf("File=%q", b.File)
 	}
 	if b.StartLine != 10 || b.StartCol != 2 || b.EndLine != 15 || b.EndCol != 3 {
 		t.Errorf("range=(%d.%d, %d.%d), want (10.2, 15.3)", b.StartLine, b.StartCol, b.EndLine, b.EndCol)
-	}
-	if b.NumStmt != 2 {
-		t.Errorf("NumStmt=%d, want 2", b.NumStmt)
 	}
 	if b.Count != 1 {
 		t.Errorf("Count=%d, want 1", b.Count)
@@ -56,8 +63,8 @@ func TestParseFileNotFound(t *testing.T) {
 	// Error must come from the open-failure branch, not a fall-through to
 	// parseReader on a nil *os.File (which would wrap ErrInvalid with
 	// "reading coverage profile"). Kills BRANCH_IF that elides the return.
-	if !strings.Contains(err.Error(), "opening coverage profile") {
-		t.Errorf("error should wrap open failure, got: %v", err)
+	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "opening coverage profile") {
+		t.Errorf("error should wrap open failure (ErrNotExist), got: %v", err)
 	}
 }
 
@@ -77,8 +84,8 @@ github.com/foo/bar/file.go:10.2,15.3 2 1
 		t.Fatalf("ParseFile: %v (should skip malformed)", err)
 	}
 	// Malformed line skipped, valid line parsed.
-	if len(profile.blocks) != 1 {
-		t.Fatalf("expected 1 block, got %d", len(profile.blocks))
+	if got := profile.allBlocks(); len(got) != 1 {
+		t.Fatalf("expected 1 block, got %d", len(got))
 	}
 }
 
@@ -140,6 +147,9 @@ func TestParseLineCol(t *testing.T) {
 			if err == nil {
 				t.Errorf("parseLineCol(%q): expected error", tc.input)
 			}
+			if line != 0 || col != 0 {
+				t.Errorf("parseLineCol(%q) on error = (%d, %d), want (0, 0)", tc.input, line, col)
+			}
 			continue
 		}
 		if err != nil {
@@ -151,6 +161,8 @@ func TestParseLineCol(t *testing.T) {
 		}
 	}
 }
+
+var errInjectedRead = errors.New("injected read error")
 
 // errorReader returns data then an error on the next read.
 type errorReader struct {
@@ -164,7 +176,7 @@ func (r *errorReader) Read(p []byte) (int, error) {
 		n := copy(p, r.data)
 		return n, nil
 	}
-	return 0, fmt.Errorf("injected read error")
+	return 0, errInjectedRead
 }
 
 func TestParseReaderScannerError(t *testing.T) {
@@ -172,8 +184,8 @@ func TestParseReaderScannerError(t *testing.T) {
 	// The data is valid enough to start scanning but the error triggers scanner.Err().
 	r := &errorReader{data: "mode: set\n"}
 	_, err := parseReader(r)
-	if err == nil {
-		t.Fatal("expected error from scanner")
+	if !errors.Is(err, errInjectedRead) {
+		t.Fatalf("err = %v, want wrapped errInjectedRead", err)
 	}
 }
 
@@ -183,8 +195,8 @@ func TestParseReaderValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseReader: %v", err)
 	}
-	if len(profile.blocks) != 1 {
-		t.Fatalf("expected 1 block, got %d", len(profile.blocks))
+	if got := profile.allBlocks(); len(got) != 1 {
+		t.Fatalf("expected 1 block, got %d", len(got))
 	}
 }
 
@@ -194,8 +206,8 @@ func TestParseReaderEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseReader: %v", err)
 	}
-	if len(profile.blocks) != 0 {
-		t.Fatalf("expected 0 blocks, got %d", len(profile.blocks))
+	if got := profile.allBlocks(); len(got) != 0 {
+		t.Fatalf("expected 0 blocks, got %d", len(got))
 	}
 }
 
@@ -205,8 +217,8 @@ func TestParseBytes_RoundTripWithParseFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseBytes: %v", err)
 	}
-	if len(pFromBytes.blocks) != 2 {
-		t.Fatalf("expected 2 blocks, got %d", len(pFromBytes.blocks))
+	if got := pFromBytes.allBlocks(); len(got) != 2 {
+		t.Fatalf("expected 2 blocks, got %d", len(got))
 	}
 	// Cross-check against ParseFile on the same content so a divergent
 	// implementation (e.g. ParseBytes silently dropping a line) surfaces.
@@ -218,13 +230,8 @@ func TestParseBytes_RoundTripWithParseFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseFile: %v", err)
 	}
-	if len(pFromFile.blocks) != len(pFromBytes.blocks) {
-		t.Fatalf("ParseBytes/ParseFile block-count mismatch: %d vs %d", len(pFromBytes.blocks), len(pFromFile.blocks))
-	}
-	for i := range pFromFile.blocks {
-		if pFromFile.blocks[i] != pFromBytes.blocks[i] {
-			t.Errorf("block %d mismatch: file=%+v bytes=%+v", i, pFromFile.blocks[i], pFromBytes.blocks[i])
-		}
+	if !maps.EqualFunc(pFromFile.byFile, pFromBytes.byFile, slices.Equal) {
+		t.Fatalf("ParseBytes/ParseFile mismatch: file=%+v bytes=%+v", pFromFile.byFile, pFromBytes.byFile)
 	}
 }
 
@@ -233,22 +240,55 @@ func TestParseBytes_EmptyInput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseBytes(nil): %v", err)
 	}
-	if len(p.blocks) != 0 {
-		t.Errorf("expected 0 blocks from nil input, got %d", len(p.blocks))
+	if got := p.allBlocks(); len(got) != 0 {
+		t.Errorf("expected 0 blocks from nil input, got %d", len(got))
 	}
 }
 
 // Ensure io import is used.
 var _ io.Reader = (*errorReader)(nil)
 
-func TestIsCovered(t *testing.T) {
-	profile := &Profile{
-		blocks: []Block{
-			{File: "file.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 10, Count: 1},
-			{File: "file.go", StartLine: 20, StartCol: 1, EndLine: 25, EndCol: 10, Count: 0},
-			{File: "other.go", StartLine: 5, StartCol: 1, EndLine: 8, EndCol: 5, Count: 3},
-		},
+func TestCoversPosition(t *testing.T) {
+	profile := profileFromBlocks(
+		Block{File: "tested.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 10, Count: 1},
+		Block{File: "tested.go", StartLine: 20, StartCol: 1, EndLine: 25, EndCol: 10, Count: 0},
+		// Overlapping Count==0 followed by Count>0: covered takes precedence.
+		Block{File: "overlap.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 10, Count: 0},
+		Block{File: "overlap.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 10, Count: 2},
+		Block{File: "untested.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 10, Count: 0},
+	)
+
+	tests := []struct {
+		name string
+		file string
+		line int
+		col  int
+		want bool
+	}{
+		{"inside covered block", "tested.go", 12, 5, true},
+		{"inside count=0 block of tested file", "tested.go", 22, 5, false},
+		{"outside all blocks in tested file", "tested.go", 1, 1, true},
+		{"overlapping count=0 then count>0", "overlap.go", 12, 5, true},
+		{"inside count=0 block of untested file", "untested.go", 12, 5, false},
+		{"outside all blocks in untested file", "untested.go", 1, 1, false},
+		{"missing file", "missing.go", 12, 5, false},
 	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := profile.CoversPosition(tc.file, tc.line, tc.col); got != tc.want {
+				t.Errorf("CoversPosition(%q, %d, %d) = %v, want %v", tc.file, tc.line, tc.col, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsCovered(t *testing.T) {
+	profile := profileFromBlocks(
+		Block{File: "file.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 10, Count: 1},
+		Block{File: "file.go", StartLine: 20, StartCol: 1, EndLine: 25, EndCol: 10, Count: 0},
+		Block{File: "other.go", StartLine: 5, StartCol: 1, EndLine: 8, EndCol: 5, Count: 3},
+	)
 
 	tests := []struct {
 		file string
@@ -287,13 +327,11 @@ func TestIsCovered(t *testing.T) {
 }
 
 func TestHasCoveredBlock(t *testing.T) {
-	profile := &Profile{
-		blocks: []Block{
-			{File: "tested.go", StartLine: 1, StartCol: 1, EndLine: 5, EndCol: 99, Count: 3},
-			{File: "tested.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 99, Count: 0},
-			{File: "untested.go", StartLine: 1, StartCol: 1, EndLine: 5, EndCol: 99, Count: 0},
-		},
-	}
+	profile := profileFromBlocks(
+		Block{File: "tested.go", StartLine: 1, StartCol: 1, EndLine: 5, EndCol: 99, Count: 3},
+		Block{File: "tested.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 99, Count: 0},
+		Block{File: "untested.go", StartLine: 1, StartCol: 1, EndLine: 5, EndCol: 99, Count: 0},
+	)
 
 	tests := []struct {
 		file string
@@ -317,26 +355,20 @@ func TestHasCoveredBlock(t *testing.T) {
 // `break`, the loop exits as soon as it sees a different file — even
 // when a later block of the target file would prove coverage exists.
 func TestHasCoveredBlockContinuesPastOtherFile(t *testing.T) {
-	profile := &Profile{
-		blocks: []Block{
-			// Different file first; only `continue` (not `break`) lets the
-			// loop reach the target file's covered block below.
-			{File: "other.go", StartLine: 1, StartCol: 1, EndLine: 5, EndCol: 99, Count: 1},
-			{File: "target.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 99, Count: 1},
-		},
-	}
+	profile := profileFromBlocks(
+		Block{File: "other.go", StartLine: 1, StartCol: 1, EndLine: 5, EndCol: 99, Count: 1},
+		Block{File: "target.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 99, Count: 1},
+	)
 	if !profile.HasCoveredBlock("target.go") {
 		t.Error("HasCoveredBlock must continue past other-file blocks to find target.go's covered block")
 	}
 }
 
 func TestIsInAnyBlock(t *testing.T) {
-	profile := &Profile{
-		blocks: []Block{
-			{File: "file.go", StartLine: 1, StartCol: 1, EndLine: 5, EndCol: 99, Count: 3},
-			{File: "file.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 99, Count: 0},
-		},
-	}
+	profile := profileFromBlocks(
+		Block{File: "file.go", StartLine: 1, StartCol: 1, EndLine: 5, EndCol: 99, Count: 3},
+		Block{File: "file.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 99, Count: 0},
+	)
 
 	tests := []struct {
 		name string
@@ -368,14 +400,10 @@ func TestIsInAnyBlock(t *testing.T) {
 // `break`, the loop exits on the first non-matching file even when a
 // later block of the target file contains the position.
 func TestIsInAnyBlockContinuesPastOtherFile(t *testing.T) {
-	profile := &Profile{
-		blocks: []Block{
-			// Different file first; only `continue` lets us reach the
-			// target file's containing block.
-			{File: "other.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 99, Count: 1},
-			{File: "target.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 99, Count: 1},
-		},
-	}
+	profile := profileFromBlocks(
+		Block{File: "other.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 99, Count: 1},
+		Block{File: "target.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 99, Count: 1},
+	)
 	if !profile.IsInAnyBlock("target.go", 12, 5) {
 		t.Error("IsInAnyBlock must continue past other-file blocks to find target.go's containing block")
 	}
@@ -421,14 +449,10 @@ func TestInBlock(t *testing.T) {
 // Mutated to `break`, the loop exits as soon as it sees a Count==0 block —
 // even if a later block would actually cover the position.
 func TestIsCoveredContinuesPastCount0Block(t *testing.T) {
-	profile := &Profile{
-		blocks: []Block{
-			// Same file, Count==0 block first; it skips the position so
-			// only `continue` (not `break`) lets us reach the next block.
-			{File: "file.go", StartLine: 1, StartCol: 1, EndLine: 5, EndCol: 99, Count: 0},
-			{File: "file.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 99, Count: 1},
-		},
-	}
+	profile := profileFromBlocks(
+		Block{File: "file.go", StartLine: 1, StartCol: 1, EndLine: 5, EndCol: 99, Count: 0},
+		Block{File: "file.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 99, Count: 1},
+	)
 	if !profile.IsCovered("file.go", 12, 5) {
 		t.Error("IsCovered must continue past Count==0 block to reach a covering block")
 	}
@@ -439,14 +463,10 @@ func TestIsCoveredContinuesPastCount0Block(t *testing.T) {
 // a non-covering block of the same file aborts the lookup and a later
 // covering block is missed.
 func TestIsCoveredContinuesPastNonMatchingPosition(t *testing.T) {
-	profile := &Profile{
-		blocks: []Block{
-			// Same file, Count > 0, but the queried position is outside.
-			{File: "file.go", StartLine: 1, StartCol: 1, EndLine: 5, EndCol: 99, Count: 1},
-			// Same file, Count > 0, queried position is inside.
-			{File: "file.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 99, Count: 1},
-		},
-	}
+	profile := profileFromBlocks(
+		Block{File: "file.go", StartLine: 1, StartCol: 1, EndLine: 5, EndCol: 99, Count: 1},
+		Block{File: "file.go", StartLine: 10, StartCol: 1, EndLine: 15, EndCol: 99, Count: 1},
+	)
 	if !profile.IsCovered("file.go", 12, 5) {
 		t.Error("IsCovered must continue past a non-covering block to reach the covering one")
 	}
@@ -465,11 +485,12 @@ func TestParseReaderSkipsModePrefixedLineThatWouldParse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseReader: %v", err)
 	}
-	if len(profile.blocks) != 1 {
-		t.Fatalf("want 1 block (mode-prefixed line skipped), got %d: %+v", len(profile.blocks), profile.blocks)
+	blocks := profile.allBlocks()
+	if len(blocks) != 1 {
+		t.Fatalf("want 1 block (mode-prefixed line skipped), got %d: %+v", len(blocks), blocks)
 	}
-	if strings.HasPrefix(profile.blocks[0].File, "mode:") {
-		t.Errorf("mode-prefixed line was parsed as a block: %+v", profile.blocks[0])
+	if strings.HasPrefix(blocks[0].File, "mode:") {
+		t.Errorf("mode-prefixed line was parsed as a block: %+v", blocks[0])
 	}
 }
 

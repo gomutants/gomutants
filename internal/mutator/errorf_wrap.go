@@ -37,15 +37,7 @@ func (e *errorfWrap) Discover(fset *token.FileSet, file *ast.File, src []byte) [
 		// Deriving each candidate's position with token.Pos arithmetic
 		// keeps line/column right even inside a multi-line raw string.
 		for _, rel := range wrapVerbOffsets(lit.Value) {
-			pos := fset.Position(lit.Pos() + token.Pos(rel))
-			candidates = append(candidates, MutantCandidate{
-				Type:        ErrorfWrap,
-				Pos:         Position{Filename: pos.Filename, Line: pos.Line, Column: pos.Column, Offset: pos.Offset},
-				Original:    "%w",
-				Replacement: "%v",
-				StartOffset: pos.Offset,
-				EndOffset:   pos.Offset + len("%w"),
-			})
+			candidates = append(candidates, tokenCandidate(fset, ErrorfWrap, lit.Pos()+token.Pos(rel), "%w", "%v"))
 		}
 		return true
 	})

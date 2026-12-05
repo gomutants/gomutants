@@ -16,13 +16,13 @@ import (
 // dropGroups: a group seen on two lines in different orders, a single
 // test, a line with tests in two packages, and a line that shares a test
 // with a group without being that group.
-func groupIndex() map[string]map[testKey]bool {
-	return map[string]map[testKey]bool{
-		"f.go:1": {{pkg: "p", name: "TestA"}: true, {pkg: "p", name: "TestB"}: true},
-		"f.go:2": {{pkg: "p", name: "TestB"}: true, {pkg: "p", name: "TestA"}: true},
-		"f.go:3": {{pkg: "p", name: "TestC"}: true},
-		"f.go:4": {{pkg: "p", name: "TestA"}: true, {pkg: "q", name: "TestY"}: true, {pkg: "q", name: "TestX"}: true},
-		"f.go:5": {{pkg: "p", name: "TestA"}: true, {pkg: "p", name: "TestC"}: true},
+func groupIndex() map[LinePos]map[TestRef]bool {
+	return map[LinePos]map[TestRef]bool{
+		{File: "f.go", Line: 1}: {{Pkg: "p", Name: "TestA"}: true, {Pkg: "p", Name: "TestB"}: true},
+		{File: "f.go", Line: 2}: {{Pkg: "p", Name: "TestB"}: true, {Pkg: "p", Name: "TestA"}: true},
+		{File: "f.go", Line: 3}: {{Pkg: "p", Name: "TestC"}: true},
+		{File: "f.go", Line: 4}: {{Pkg: "p", Name: "TestA"}: true, {Pkg: "q", Name: "TestY"}: true, {Pkg: "q", Name: "TestX"}: true},
+		{File: "f.go", Line: 5}: {{Pkg: "p", Name: "TestA"}: true, {Pkg: "p", Name: "TestC"}: true},
 	}
 }
 
@@ -37,7 +37,7 @@ func TestTestGroups(t *testing.T) {
 	tm := &TestMap{index: groupIndex()}
 	for _, tc := range []struct {
 		name  string
-		lines map[string]bool
+		lines map[LinePos]bool
 		want  []testGroup
 	}{
 		{"every line", nil, []testGroup{
@@ -45,10 +45,10 @@ func TestTestGroups(t *testing.T) {
 			{pkg: "p", tests: []string{"TestA", "TestC"}},
 			{pkg: "q", tests: []string{"TestX", "TestY"}},
 		}},
-		{"listed lines", map[string]bool{"f.go:3": true, "f.go:4": true, "f.go:9": true}, []testGroup{
+		{"listed lines", map[LinePos]bool{{File: "f.go", Line: 3}: true, {File: "f.go", Line: 4}: true, {File: "f.go", Line: 9}: true}, []testGroup{
 			{pkg: "q", tests: []string{"TestX", "TestY"}},
 		}},
-		{"no lines", map[string]bool{}, nil},
+		{"no lines", map[LinePos]bool{}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tm.testGroups(tc.lines); !equalGroups(got, tc.want) {
@@ -98,10 +98,10 @@ func TestDropGroups(t *testing.T) {
 		{pkg: "p", tests: []string{"TestA", "TestB"}},
 		{pkg: "q", tests: []string{"TestX", "TestY"}},
 	})
-	want := map[string]map[testKey]bool{
-		"f.go:3": {{pkg: "p", name: "TestC"}: true},
-		"f.go:4": {{pkg: "p", name: "TestA"}: true},
-		"f.go:5": {{pkg: "p", name: "TestA"}: true, {pkg: "p", name: "TestC"}: true},
+	want := map[LinePos]map[TestRef]bool{
+		{File: "f.go", Line: 3}: {{Pkg: "p", Name: "TestC"}: true},
+		{File: "f.go", Line: 4}: {{Pkg: "p", Name: "TestA"}: true},
+		{File: "f.go", Line: 5}: {{Pkg: "p", Name: "TestA"}: true, {Pkg: "p", Name: "TestC"}: true},
 	}
 	if !maps.EqualFunc(tm.index, want, maps.Equal) {
 		t.Errorf("index = %v, want %v", tm.index, want)
@@ -131,13 +131,13 @@ func TestCheckGroups(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		inFlight--
-		ran = append(ran, testGroup{pkg: cp.importPath, tests: tests}.String())
+		ran = append(ran, testGroup{pkg: cp.ImportPath, tests: tests}.String())
 		if slices.Contains(tests, "TestBad") {
 			return groupFailed
 		}
 		return groupPassed
 	}
-	bins := map[string]*compiledPkg{"p": {importPath: "p"}, "q": {importPath: "q"}}
+	bins := map[string]*compiledPkg{"p": {Package: Package{ImportPath: "p"}}, "q": {Package: Package{ImportPath: "q"}}}
 	groups := []testGroup{
 		{pkg: "q", tests: []string{"TestBad", "TestX"}},
 		{pkg: "p", tests: []string{"TestA", "TestB"}},
@@ -183,7 +183,7 @@ func TestCheckGroupsRetriesOutOfPorts(t *testing.T) {
 	never := testGroup{pkg: "p", tests: []string{"TestC", "TestD"}}
 	breaks := testGroup{pkg: "p", tests: []string{"TestE", "TestF"}}
 	runGroupFunc = func(_ context.Context, cp *compiledPkg, tests []string, _ time.Duration) groupResult {
-		g := testGroup{pkg: cp.importPath, tests: tests}.String()
+		g := testGroup{pkg: cp.ImportPath, tests: tests}.String()
 		mu.Lock()
 		runs[g]++
 		attempt := runs[g]
@@ -202,7 +202,7 @@ func TestCheckGroupsRetriesOutOfPorts(t *testing.T) {
 		}
 		return groupOutOfPorts
 	}
-	bins := map[string]*compiledPkg{"p": {importPath: "p"}}
+	bins := map[string]*compiledPkg{"p": {Package: Package{ImportPath: "p"}}}
 	failed := checkGroups(context.Background(), []testGroup{recovers, never, breaks}, bins, 0, 4)
 
 	if want := []testGroup{never, breaks}; !equalGroups(failed, want) {
@@ -218,25 +218,42 @@ func TestCheckGroupsRetriesOutOfPorts(t *testing.T) {
 }
 
 // TestCheckGroupsCancelledWhileWaiting: a cancel during the wait before a
-// re-run ends the check at once.
+// re-run ends the check at once and returns both failed and out-of-ports groups sorted.
 func TestCheckGroupsCancelledWhileWaiting(t *testing.T) {
 	orig := runGroupFunc
 	t.Cleanup(func() { runGroupFunc = orig })
 	setGroupRetryWaits(t, time.Hour)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	runs := 0
-	runGroupFunc = func(context.Context, *compiledPkg, []string, time.Duration) groupResult {
+	var (
+		mu   sync.Mutex
+		runs int
+	)
+	gOut := testGroup{pkg: "p", tests: []string{"TestA", "TestB"}}
+	gFail := testGroup{pkg: "q", tests: []string{"TestC", "TestD"}}
+	runGroupFunc = func(_ context.Context, cp *compiledPkg, _ []string, _ time.Duration) groupResult {
+		mu.Lock()
 		runs++
+		mu.Unlock()
+		if cp.ImportPath == gFail.pkg {
+			return groupFailed
+		}
 		time.AfterFunc(10*time.Millisecond, cancel)
 		return groupOutOfPorts
 	}
-	g := testGroup{pkg: "p", tests: []string{"TestA", "TestB"}}
+	bins := map[string]*compiledPkg{
+		"p": {Package: Package{ImportPath: "p"}},
+		"q": {Package: Package{ImportPath: "q"}},
+	}
+	var failed []testGroup
 	runWithDeadline(t, 10*time.Second, func() {
-		checkGroups(ctx, []testGroup{g}, map[string]*compiledPkg{"p": {importPath: "p"}}, 0, 1)
+		failed = checkGroups(ctx, []testGroup{gFail, gOut}, bins, 0, 1)
 	})
-	if runs != 1 {
-		t.Errorf("group ran %d times, want once: no re-run after the cancel", runs)
+	if runs != 2 {
+		t.Errorf("groups ran %d times, want 2: no re-run after the cancel", runs)
+	}
+	if want := []testGroup{gOut, gFail}; !equalGroups(failed, want) {
+		t.Errorf("failed = %v, want %v", failed, want)
 	}
 }
 
@@ -258,16 +275,24 @@ func TestOutOfPortsWriter(t *testing.T) {
 		{"then more output", []string{"bind: " + addr, "\nFAIL\n"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := &outOfPortsWriter{}
-			for _, s := range tc.writes {
-				if n, err := w.Write([]byte(s)); n != len(s) || err != nil {
-					t.Fatalf("Write(%q) = (%d, %v), want (%d, nil)", s, n, err, len(s))
-				}
-			}
-			if w.seen != tc.want {
-				t.Errorf("seen = %v, want %v", w.seen, tc.want)
-			}
+			checkOutOfPortsWriter(t, tc.writes, tc.want)
 		})
+	}
+}
+
+func checkOutOfPortsWriter(t *testing.T, writes []string, want bool) {
+	t.Helper()
+	w := &outOfPortsWriter{}
+	for _, s := range writes {
+		if n, err := w.Write([]byte(s)); n != len(s) || err != nil {
+			t.Fatalf("Write(%q) = (%d, %v), want (%d, nil)", s, n, err, len(s))
+		}
+	}
+	if w.seen != want {
+		t.Errorf("seen = %v, want %v", w.seen, want)
+	}
+	if want && w.tail != nil {
+		t.Errorf("tail = %q after seen, want nil (short-circuit)", w.tail)
 	}
 }
 
@@ -302,8 +327,8 @@ func TestGroupRetryWaits(t *testing.T) {
 func stubGroupBuild(t *testing.T, passes bool) *[]string {
 	t.Helper()
 	stubBuildTestMapDeps(t,
-		[]testEntry{{name: "TestA", pkg: "p"}, {name: "TestB", pkg: "p"}},
-		[]resolvedPkg{{importPath: "p", dir: t.TempDir()}})
+		[]TestRef{{Name: "TestA", Pkg: "p"}, {Name: "TestB", Pkg: "p"}},
+		[]Package{{ImportPath: "p", Dir: t.TempDir()}})
 	runCompiledTestFunc = func(context.Context, *compiledPkg, string, string, time.Duration) ([]Block, time.Duration, error) {
 		return []Block{{File: "p/f.go", StartLine: 3, EndLine: 3, Count: 1}}, time.Millisecond, nil
 	}
@@ -312,7 +337,7 @@ func stubGroupBuild(t *testing.T, passes bool) *[]string {
 	runGroupFunc = func(_ context.Context, cp *compiledPkg, tests []string, _ time.Duration) groupResult {
 		mu.Lock()
 		defer mu.Unlock()
-		*ran = append(*ran, testGroup{pkg: cp.importPath, tests: tests}.String())
+		*ran = append(*ran, testGroup{pkg: cp.ImportPath, tests: tests}.String())
 		if passes {
 			return groupPassed
 		}
@@ -332,8 +357,8 @@ func TestBuildTestMapDropsFailingGroup(t *testing.T) {
 	if want := []string{"p: TestA, TestB"}; !slices.Equal(*ran, want) {
 		t.Errorf("groups run = %q, want %q", *ran, want)
 	}
-	if tests := tm.TestsFor("p/f.go", 3); tests != nil {
-		t.Errorf("TestsFor(p/f.go, 3) = %v, want none", tests)
+	if tests := testNames(tm, "p/f.go", 3); tests != nil {
+		t.Errorf("testNames(p/f.go, 3) = %v, want none", tests)
 	}
 	want := "test groups that fail when run together without any mutant: 1, so mutants on their lines run whole suites instead; first: p: TestA, TestB"
 	if !slices.Equal(tm.Warnings(), []string{want}) {
@@ -352,10 +377,9 @@ func TestBuildTestMapKeepsPassingGroup(t *testing.T) {
 	if len(*ran) != 1 {
 		t.Errorf("groups run = %q, want the one group", *ran)
 	}
-	tests := tm.TestsFor("p/f.go", 3)
-	slices.Sort(tests)
+	tests := testNames(tm, "p/f.go", 3)
 	if !slices.Equal(tests, []string{"TestA", "TestB"}) {
-		t.Errorf("TestsFor(p/f.go, 3) = %v, want [TestA TestB]", tests)
+		t.Errorf("testNames(p/f.go, 3) = %v, want [TestA TestB]", tests)
 	}
 	if w := tm.Warnings(); len(w) != 0 {
 		t.Errorf("Warnings() = %q, want none", w)
@@ -367,7 +391,7 @@ func TestBuildTestMapKeepsPassingGroup(t *testing.T) {
 func TestBuildTestMapChecksOnlyListedLines(t *testing.T) {
 	ran := stubGroupBuild(t, false)
 	tm, err := BuildTestMap(context.Background(), t.TempDir(), []string{"./..."}, BuildOptions{
-		TmpDir: t.TempDir(), Workers: 2, Lines: map[string]bool{LineKey("p/f.go", 4): true},
+		TmpDir: t.TempDir(), Workers: 2, Lines: map[LinePos]bool{{File: "p/f.go", Line: 4}: true},
 	})
 	if err != nil {
 		t.Fatalf("BuildTestMap: %v", err)
@@ -375,8 +399,8 @@ func TestBuildTestMapChecksOnlyListedLines(t *testing.T) {
 	if len(*ran) != 0 {
 		t.Errorf("groups run = %q, want none", *ran)
 	}
-	if tests := tm.TestsFor("p/f.go", 3); len(tests) != 2 {
-		t.Errorf("TestsFor(p/f.go, 3) = %v, want both tests", tests)
+	if tests := testNames(tm, "p/f.go", 3); len(tests) != 2 {
+		t.Errorf("testNames(p/f.go, 3) = %v, want both tests", tests)
 	}
 }
 
@@ -393,11 +417,5 @@ func TestBuildTestMapCancelledDuringGroupCheck(t *testing.T) {
 	tm, err := BuildTestMap(ctx, t.TempDir(), []string{"./..."}, BuildOptions{TmpDir: t.TempDir(), Workers: 1})
 	if !errors.Is(err, context.Canceled) || tm != nil {
 		t.Errorf("BuildTestMap = (%v, %v), want (nil, context.Canceled)", tm, err)
-	}
-}
-
-func TestLineKey(t *testing.T) {
-	if got := LineKey("m/p/f.go", 12); got != "m/p/f.go:12" {
-		t.Errorf("LineKey = %q, want m/p/f.go:12", got)
 	}
 }

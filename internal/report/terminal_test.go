@@ -152,16 +152,14 @@ func TestOnResultTTYBarEmptyWhenStarting(t *testing.T) {
 	}
 }
 
-// TestOnResultTTYTotalZeroSkipsPct covers the `t.total > 0` guard in OnResult.
-// With total=0, the pct branch is skipped and progress bar is NOT rendered
-// (because `barWidth * t.done / t.total` would divide by zero).
-// Actually the code unconditionally computes `filled := barWidth * t.done / t.total`
-// even when total=0. Let's verify the guarded behavior: only pctDone is guarded.
+// TestOnResultTTYTotalZero covers the `total > 0` guard in renderProgressLine,
+// ensuring total=0 renders an empty bar and 0% without dividing by zero.
 func TestOnResultTTYTotalZero(t *testing.T) {
-	// If total == 0, we expect a panic on division... actually total=0 with isTTY
-	// means pctDone stays 0, but `filled := barWidth * t.done / t.total` divides by 0.
-	// So this is an untested edge case. Skip — not realistic (total always > 0 in practice).
-	t.Skip("total=0 in TTY path would divide by zero; not a real code path")
+	got := renderProgressLine(0, 0, 0, "")
+	want := fmt.Sprintf("\rTesting mutants [%s] 0/0  0%%  0s", strings.Repeat(" ", barWidth))
+	if got != want {
+		t.Errorf("renderProgressLine(0, 0, 0, \"\") = %q, want %q", got, want)
+	}
 }
 
 // TestSummaryExact pins the full Summary output for a known Report.
@@ -902,5 +900,44 @@ func TestSummarySuppressedLineCallsOnly(t *testing.T) {
 	term.Summary(r)
 	if !strings.Contains(buf.String(), "Suppressed:   1  (exclude-calls)\n") {
 		t.Errorf("expected exclude-calls-only Suppressed line, got %q", buf.String())
+	}
+}
+
+// TestBeginProgressResetsState pins every field BeginProgress updates so one
+// Terminal can be reused from earlier phase output into the progress bar and
+// summary without carrying stale total/done/start/progressEnded values.
+func TestBeginProgressResetsState(t *testing.T) {
+	var buf bytes.Buffer
+	term := &Terminal{
+		w:             &buf,
+		isTTY:         true,
+		total:         1,
+		done:          1,
+		start:         time.Now().Add(-30 * time.Second),
+		progressEnded: true,
+	}
+	term.BeginProgress(4)
+
+	if term.total != 4 {
+		t.Errorf("total = %d, want 4", term.total)
+	}
+	if term.done != 0 {
+		t.Errorf("done = %d, want 0", term.done)
+	}
+	if time.Since(term.start) > time.Second {
+		t.Errorf("start was not refreshed: elapsed = %v", time.Since(term.start))
+	}
+	if term.progressEnded {
+		t.Error("progressEnded = true, want false")
+	}
+
+	term.OnResult(mutator.Mutant{ID: 1, Status: mutator.StatusKilled})
+	if got := buf.String(); !strings.Contains(got, " 1/4  25%  0s") {
+		t.Errorf("OnResult after BeginProgress = %q, want ' 1/4  25%%  0s'", got)
+	}
+	buf.Reset()
+	term.FinishProgress()
+	if got := buf.String(); got != "\n" {
+		t.Errorf("FinishProgress after BeginProgress = %q, want newline", got)
 	}
 }

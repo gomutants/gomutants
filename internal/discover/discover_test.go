@@ -56,7 +56,7 @@ func Add(a, b int) int {
 
 	reg := mutator.NewRegistry()
 	fset := token.NewFileSet()
-	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, "example.com/test").Mutants
+	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, nil).Mutants
 
 	// "a + b" should produce at least 1 ARITHMETIC_BASE mutant.
 	if len(mutants) == 0 {
@@ -97,7 +97,7 @@ func TestDiscoverUnparseableFile(t *testing.T) {
 	reg := mutator.NewRegistry()
 	fset := token.NewFileSet()
 	// Should not panic — unparseable files are skipped.
-	mutants := Discover(fset, pkgs, reg.Mutators(), dir, "example.com").Mutants
+	mutants := Discover(fset, pkgs, reg.Mutators(), dir, nil).Mutants
 	if len(mutants) != 0 {
 		t.Errorf("expected 0 mutants from unparseable file, got %d", len(mutants))
 	}
@@ -125,7 +125,7 @@ func TestDiscoverPartiallyInvalidFileSkips(t *testing.T) {
 	}
 	fset := token.NewFileSet()
 	reg := mutator.NewRegistry()
-	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, "example.com").Mutants
+	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, nil).Mutants
 	if len(mutants) != 0 {
 		t.Errorf("parseFile error must short-circuit discovery; got %d mutants from partial AST", len(mutants))
 	}
@@ -176,24 +176,15 @@ func TestLongestCommonPrefix(t *testing.T) {
 
 func TestFilterByCoverage(t *testing.T) {
 	profile := &coverage.Profile{}
-	// Use the exported IsCovered via the profile — it has no blocks, so nothing is covered.
-
-	pkgs := []Package{
-		{
-			Dir:        "/abs/path/pkg",
-			ImportPath: "example.com/mod/pkg",
-			GoFiles:    []string{"file.go"},
-		},
-	}
 
 	mutants := []mutator.Mutant{
-		{ID: 1, File: "/abs/path/pkg/file.go", Line: 10, Col: 5, Status: mutator.StatusPending},
-		{ID: 2, File: "/abs/path/pkg/file.go", Line: 20, Col: 3, Status: mutator.StatusPending},
-		{ID: 3, File: "/unknown/file.go", Line: 5, Col: 1, Status: mutator.StatusPending},
-		{ID: 4, File: "/abs/path/pkg/file.go", Line: 10, Col: 5, Status: mutator.StatusKilled}, // Not pending — skip.
+		{ID: 1, CoverageFile: "example.com/mod/pkg/file.go", Line: 10, Col: 5, Status: mutator.StatusPending},
+		{ID: 2, CoverageFile: "example.com/mod/pkg/file.go", Line: 20, Col: 3, Status: mutator.StatusPending},
+		{ID: 3, CoverageFile: "", Line: 5, Col: 1, Status: mutator.StatusPending},
+		{ID: 4, CoverageFile: "example.com/mod/pkg/file.go", Line: 10, Col: 5, Status: mutator.StatusKilled}, // Not pending — skip.
 	}
 
-	FilterByCoverage(mutants, profile, pkgs, "example.com/mod")
+	FilterByCoverage(mutants, profile)
 
 	// mutants 1 and 2 should be NOT_COVERED (profile has no covered blocks).
 	if mutants[0].Status != mutator.StatusNotCovered {
@@ -325,9 +316,9 @@ func TestDecodeGoListJSONValid(t *testing.T) {
 	input := `{"Dir":"/a","ImportPath":"mod/a","GoFiles":["a.go"],"TestGoFiles":["a_test.go"],"EmbedFiles":["data/schema.json"]}
 {"Dir":"/b","ImportPath":"mod/b","GoFiles":["b.go"]}
 `
-	pkgs, err := decodeGoListJSON(strings.NewReader(input))
+	pkgs, err := decodeGoList(strings.NewReader(input))
 	if err != nil {
-		t.Fatalf("decodeGoListJSON: %v", err)
+		t.Fatalf("decodeGoList: %v", err)
 	}
 	if len(pkgs) != 2 {
 		t.Fatalf("expected 2 packages, got %d", len(pkgs))
@@ -356,7 +347,7 @@ func TestDecodeGoListJSONDecodeError(t *testing.T) {
 	// mutant killer trips at ~3-4s; we need the timer to win that race.
 	// Healthy run takes <1ms, so 300ms has plenty of headroom.
 	runWithDeadline(t, 300*time.Millisecond, func() {
-		_, err = decodeGoListJSON(strings.NewReader(input))
+		_, err = decodeGoList(strings.NewReader(input))
 	})
 	if err == nil {
 		t.Fatal("expected error for invalid JSON")
@@ -365,7 +356,7 @@ func TestDecodeGoListJSONDecodeError(t *testing.T) {
 
 func TestDecodeGoListJSONPkgError(t *testing.T) {
 	input := `{"ImportPath":"bad/pkg","Error":{"Err":"some error message"}}`
-	_, err := decodeGoListJSON(strings.NewReader(input))
+	_, err := decodeGoList(strings.NewReader(input))
 	if err == nil {
 		t.Fatal("expected error for package with Error field")
 	}
@@ -402,7 +393,7 @@ func TestDiscoverMultiPackage(t *testing.T) {
 
 	reg := mutator.NewRegistry()
 	fset := token.NewFileSet()
-	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, "example.com/mod").Mutants
+	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, nil).Mutants
 
 	if len(mutants) < 2 {
 		t.Fatalf("expected at least 2 mutants across packages, got %d", len(mutants))
@@ -434,7 +425,7 @@ func TestDiscoverRelFileNoCommonPrefix(t *testing.T) {
 
 	fset := token.NewFileSet()
 	reg := mutator.NewRegistry()
-	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, "unrelated/module").Mutants
+	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, nil).Mutants
 
 	if len(mutants) < 2 {
 		t.Fatalf("expected at least 2 mutants, got %d", len(mutants))
@@ -476,7 +467,7 @@ func f() int {
 
 	fset := token.NewFileSet()
 	reg := mutator.NewRegistry()
-	mutants := Discover(fset, pkgs, reg.Mutators(), dir, "example.com").Mutants
+	mutants := Discover(fset, pkgs, reg.Mutators(), dir, nil).Mutants
 
 	// Should have multiple mutants on the same line, testing sort comparisons.
 	if len(mutants) < 2 {
@@ -513,7 +504,7 @@ func f(a, b int) int { return a - b }
 
 	fset := token.NewFileSet()
 	reg := mutator.NewRegistry()
-	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE", "INVERT_NEGATIVES"}, nil), dir, "example.com").Mutants
+	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE", "INVERT_NEGATIVES"}, nil), dir, nil).Mutants
 
 	if len(mutants) != 2 {
 		t.Fatalf("expected 2 mutants, got %d", len(mutants))
@@ -544,7 +535,7 @@ func f() int { return 1 + 2 * 3 }
 	pkgs := []Package{{Dir: dir, ImportPath: "example.com/line", GoFiles: []string{"line.go"}}}
 	fset := token.NewFileSet()
 	reg := mutator.NewRegistry()
-	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, "example.com").Mutants
+	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, nil).Mutants
 
 	// Expect 2 mutants: one for '+' and one for '*'.
 	if len(mutants) != 2 {
@@ -573,7 +564,7 @@ func TestDiscoverSortMultiFile(t *testing.T) {
 	pkgs := []Package{{Dir: dir, ImportPath: "example.com/multi", GoFiles: []string{"b.go", "a.go"}}}
 	fset := token.NewFileSet()
 	reg := mutator.NewRegistry()
-	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, "example.com").Mutants
+	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, nil).Mutants
 
 	if len(mutants) != 2 {
 		t.Fatalf("expected 2 mutants, got %d", len(mutants))
@@ -602,7 +593,7 @@ func f(a, b int) int { return a - b }
 
 	fset := token.NewFileSet()
 	reg := mutator.NewRegistry()
-	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE", "INVERT_NEGATIVES"}, nil), dir, "example.com").Mutants
+	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE", "INVERT_NEGATIVES"}, nil), dir, nil).Mutants
 
 	// Should have 2 mutants at the same position but different types.
 	if len(mutants) != 2 {
@@ -651,7 +642,7 @@ func TestParseFileReadError(t *testing.T) {
 		{Dir: dir, ImportPath: "example.com/err", GoFiles: []string{"ok.go"}},
 	}
 	reg := mutator.NewRegistry()
-	mutants := Discover(fset, pkgs, reg.Mutators(), dir, "example.com").Mutants
+	mutants := Discover(fset, pkgs, reg.Mutators(), dir, nil).Mutants
 	if len(mutants) != 0 {
 		t.Errorf("expected 0 mutants when readFileBytes fails, got %d", len(mutants))
 	}
@@ -673,7 +664,7 @@ func TestDiscoverRelPathEmpty(t *testing.T) {
 		{Dir: dir, ImportPath: "beta", GoFiles: []string{"x.go"}},
 	}
 
-	mutants := Discover(fset, pkgsTwo, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, dir).Mutants
+	mutants := Discover(fset, pkgsTwo, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, nil).Mutants
 	for _, m := range mutants {
 		if m.RelFile == "" {
 			t.Error("RelFile should not be empty")
@@ -701,7 +692,7 @@ func TestDiscoverSortOrder(t *testing.T) {
 
 	fset := token.NewFileSet()
 	reg := mutator.NewRegistry()
-	mutants := Discover(fset, pkgs, reg.Mutators(), dir, "example.com/mod").Mutants
+	mutants := Discover(fset, pkgs, reg.Mutators(), dir, nil).Mutants
 
 	// Verify file ordering: a.go mutants come before b.go mutants.
 	var aIdx, bIdx []int
@@ -754,7 +745,7 @@ func TestDiscoverRelFileSubEmpty(t *testing.T) {
 
 	fset := token.NewFileSet()
 	reg := mutator.NewRegistry()
-	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, "example.com/mod").Mutants
+	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, nil).Mutants
 	if len(mutants) == 0 {
 		t.Fatal("expected mutants")
 	}
@@ -781,7 +772,7 @@ func TestDiscoverRelFileSubNonEmpty(t *testing.T) {
 
 	fset := token.NewFileSet()
 	reg := mutator.NewRegistry()
-	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, "example.com").Mutants
+	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, nil).Mutants
 
 	// a.go has common prefix "example.com/mod/a", sub == "" → RelFile = "a.go"
 	// b.go has common prefix "example.com/mod/a", sub = "/b" → "b" → RelFile = "b/b.go"
@@ -874,21 +865,16 @@ func TestPreReadFilesReusesParsedSource(t *testing.T) {
 func TestFilterByCoveragePreservesNonPendingStatus(t *testing.T) {
 	profile := &coverage.Profile{} // No covered blocks.
 
-	pkgs := []Package{
-		{Dir: "/abs/path/pkg", ImportPath: "example.com/mod/pkg", GoFiles: []string{"file.go"}},
-	}
-
 	// All statuses: Killed, Lived, NotCovered, NotViable, TimedOut, Pending.
-	// File is in the mapping so direct lookup succeeds; profile is empty so IsCovered is false.
 	mutants := []mutator.Mutant{
-		{ID: 1, File: "/abs/path/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusKilled},
-		{ID: 2, File: "/abs/path/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusLived},
-		{ID: 3, File: "/abs/path/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusNotViable},
-		{ID: 4, File: "/abs/path/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusTimedOut},
-		{ID: 5, File: "/abs/path/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusPending},
+		{ID: 1, CoverageFile: "example.com/mod/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusKilled},
+		{ID: 2, CoverageFile: "example.com/mod/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusLived},
+		{ID: 3, CoverageFile: "example.com/mod/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusNotViable},
+		{ID: 4, CoverageFile: "example.com/mod/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusTimedOut},
+		{ID: 5, CoverageFile: "example.com/mod/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusPending},
 	}
 
-	FilterByCoverage(mutants, profile, pkgs, "example.com/mod")
+	FilterByCoverage(mutants, profile)
 
 	// Non-pending statuses unchanged.
 	if mutants[0].Status != mutator.StatusKilled {
@@ -927,7 +913,7 @@ func TestDiscoverSortLinePrimary(t *testing.T) {
 	reg := mutator.NewRegistry()
 	mutants := Discover(fset, pkgs,
 		reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil),
-		dir, "example.com").Mutants
+		dir, nil).Mutants
 	if len(mutants) < 2 {
 		t.Fatalf("expected >=2 arithmetic mutants, got %d", len(mutants))
 	}
@@ -956,131 +942,6 @@ func TestPreReadFilesDeduplicate(t *testing.T) {
 	}
 	if len(files) != 1 {
 		t.Errorf("expected 1 unique file, got %d", len(files))
-	}
-}
-
-// TestCandidateLessFallThrough directly exercises candidateLess with two
-// candidates that share every field except Line. The extracted comparator
-// makes this reachable: under BRANCH_IF on the line-inequality return,
-// the body is elided and the function falls through to the equal column
-// and equal type checks, finally returning `false` on the type tiebreaker.
-// The original returns `true` because a.Line < b.Line.
-func TestCandidateLessFallThrough(t *testing.T) {
-	a := mutator.MutantCandidate{
-		Type: mutator.ArithmeticBase,
-		Pos:  mutator.Position{Filename: "/abs/f.go", Line: 4, Column: 11},
-	}
-	b := mutator.MutantCandidate{
-		Type: mutator.ArithmeticBase,
-		Pos:  mutator.Position{Filename: "/abs/f.go", Line: 8, Column: 11},
-	}
-	if got := candidateLess(a, b); !got {
-		t.Errorf("candidateLess(line=4, line=8) = %v, want true — BRANCH_IF on the line-return body lets execution fall through to equal column/type comparisons and returns false", got)
-	}
-}
-
-// TestCandidateLessTieBreakers exercises every comparison in candidateLess
-// past the filename. The post-refactor structure pairs `<` and `>` checks
-// without an `!=` guard, so each `<`/`>` mutation flips behavior on the
-// equality path that the older guarded form rendered untestable.
-func TestCandidateLessTieBreakers(t *testing.T) {
-	mk := func(file string, line, col int, typ mutator.MutationType) mutator.MutantCandidate {
-		return mutator.MutantCandidate{
-			Type: typ,
-			Pos:  mutator.Position{Filename: file, Line: line, Column: col},
-		}
-	}
-	withEnd := func(c mutator.MutantCandidate, end int, repl string) mutator.MutantCandidate {
-		c.EndOffset = end
-		c.Replacement = repl
-		return c
-	}
-	tests := []struct {
-		name string
-		a, b mutator.MutantCandidate
-		want bool
-	}{
-		// Equal filename, line decides.
-		{"eqFile aLineLt", mk("/f", 1, 5, mutator.ArithmeticBase), mk("/f", 9, 5, mutator.ArithmeticBase), true},
-		{"eqFile aLineGt", mk("/f", 9, 5, mutator.ArithmeticBase), mk("/f", 1, 5, mutator.ArithmeticBase), false},
-		// Equal filename + line, column decides.
-		{"eqLine aColLt", mk("/f", 4, 1, mutator.ArithmeticBase), mk("/f", 4, 9, mutator.ArithmeticBase), true},
-		{"eqLine aColGt", mk("/f", 4, 9, mutator.ArithmeticBase), mk("/f", 4, 1, mutator.ArithmeticBase), false},
-		// Equal everything except type.
-		{"eqAll typeLt", mk("/f", 4, 5, mutator.ArithmeticBase), mk("/f", 4, 5, mutator.InvertNegatives), true},
-		{"eqAll typeGt", mk("/f", 4, 5, mutator.InvertNegatives), mk("/f", 4, 5, mutator.ArithmeticBase), false},
-		// Filename `>` is decisive: BRANCH_IF on its `{ return false }` body
-		// would let later checks return true here.
-		{"aFileGtBLineLt", mk("/zzz", 1, 1, mutator.ArithmeticBase), mk("/aaa", 9, 9, mutator.InvertNegatives), false},
-		// Line `>` is decisive (equal file, a.line > b.line); BRANCH_IF on
-		// its body would fall through to col-`<` and return true.
-		{"eqFile aLineGtBColLt", mk("/f", 9, 1, mutator.ArithmeticBase), mk("/f", 1, 9, mutator.InvertNegatives), false},
-		// Column `>` is decisive (equal file/line, a.col > b.col);
-		// BRANCH_IF on its body would fall through to type-`<` and return true.
-		{"eqLine aColGtTypeLt", mk("/f", 4, 9, mutator.ArithmeticBase), mk("/f", 4, 1, mutator.InvertNegatives), false},
-		// Type `>` is decisive (equal position, a.type > b.type); BRANCH_IF
-		// on its body would fall through to end-offset-`<` and return true.
-		{"eqPos aTypeGtEndLt", withEnd(mk("/f", 4, 5, mutator.InvertNegatives), 10, ""),
-			withEnd(mk("/f", 4, 5, mutator.ArithmeticBase), 20, ""), false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := candidateLess(tt.a, tt.b); got != tt.want {
-				t.Errorf("candidateLess = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-// TestCandidateLessEqualCandidates exercises the final `return a.Type < b.Type`
-// with two candidates that are identical in every field. The original
-// returns false (equal types aren't "less than"); CONDITIONALS_BOUNDARY
-// on `<` → `<=` returns true. This boundary is unreachable through sort
-// because sort never compares an element to itself — hence the unit test.
-func TestCandidateLessEqualCandidates(t *testing.T) {
-	a := mutator.MutantCandidate{
-		Type: mutator.ArithmeticBase,
-		Pos:  mutator.Position{Filename: "/abs/f.go", Line: 4, Column: 11},
-	}
-	if got := candidateLess(a, a); got {
-		t.Errorf("candidateLess(x, x) = true, want false — CONDITIONALS_BOUNDARY on the final `a.Replacement < b.Replacement` flips equal to true")
-	}
-}
-
-// TestCandidateLessSpanTieBreakers covers the two comparisons that make the
-// order total. They are what stops two candidates at the same position and
-// type from tying, which an unstable sort would then be free to order either
-// way — swapping the ordinal suffixes of their stable IDs.
-func TestCandidateLessSpanTieBreakers(t *testing.T) {
-	mk := func(end int, repl string) mutator.MutantCandidate {
-		return mutator.MutantCandidate{
-			Type:        mutator.ExpressionRemove,
-			Pos:         mutator.Position{Filename: "/f.go", Line: 4, Column: 9},
-			EndOffset:   end,
-			Replacement: repl,
-		}
-	}
-	tests := []struct {
-		name string
-		a, b mutator.MutantCandidate
-		want bool
-	}{
-		// Equal position and type: the narrower span sorts first.
-		{"aEndLt", mk(48, "true"), mk(53, "true"), true},
-		{"aEndGt", mk(53, "true"), mk(48, "true"), false},
-		// End offset `>` is decisive; BRANCH_IF on its body would fall
-		// through to the replacement compare and return true here.
-		{"aEndGtReplLt", mk(53, "aaa"), mk(48, "zzz"), false},
-		// Identical span: replacement is the last resort.
-		{"eqSpanReplLt", mk(48, "false"), mk(48, "true"), true},
-		{"eqSpanReplGt", mk(48, "true"), mk(48, "false"), false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := candidateLess(tt.a, tt.b); got != tt.want {
-				t.Errorf("candidateLess = %v, want %v", got, tt.want)
-			}
-		})
 	}
 }
 
@@ -1120,7 +981,7 @@ func TestDiscoverContinuesPastUnparseable(t *testing.T) {
 
 	fset := token.NewFileSet()
 	reg := mutator.NewRegistry()
-	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, "example.com").Mutants
+	mutants := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, nil).Mutants
 	if len(mutants) == 0 {
 		t.Fatal("expected mutants from good.go even after bad.go was skipped — INVERT_LOOP_CTRL on the unparseable-continue mutates the loop into an early exit")
 	}
@@ -1137,7 +998,7 @@ func TestDiscoverToWritesWarningsToWriter(t *testing.T) {
 	pkgs := []Package{{Dir: dir, ImportPath: "example.com/bad", GoFiles: []string{"bad.go"}}}
 
 	var warn strings.Builder
-	DiscoverTo(token.NewFileSet(), pkgs, nil, dir, "example.com", &warn)
+	Discover(token.NewFileSet(), pkgs, nil, dir, &warn)
 	want := "gomutants: skipping unparseable " + filepath.Join(dir, "bad.go") + ": "
 	if !strings.HasPrefix(warn.String(), want) {
 		t.Errorf("warnings = %q, want prefix %q", warn.String(), want)
@@ -1178,32 +1039,21 @@ func TestPreReadFilesContinuesPastDuplicate(t *testing.T) {
 // unmapped mutant terminates the loop and later mutants stay Pending.
 func TestFilterByCoverageContinuesPastUnmapped(t *testing.T) {
 	profile := &coverage.Profile{}
-	pkgs := []Package{
-		{Dir: "/abs/path/pkg", ImportPath: "example.com/mod/pkg", GoFiles: []string{"file.go"}},
-	}
 	mutants := []mutator.Mutant{
-		{ID: 1, File: "/unknown/file.go", Line: 1, Col: 1, Status: mutator.StatusPending},
-		{ID: 2, File: "/abs/path/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusPending},
+		{ID: 1, CoverageFile: "", Line: 1, Col: 1, Status: mutator.StatusPending},
+		{ID: 2, CoverageFile: "example.com/mod/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusPending},
 	}
 
-	FilterByCoverage(mutants, profile, pkgs, "example.com/mod")
+	FilterByCoverage(mutants, profile)
 
 	if mutants[0].Status != mutator.StatusNotCovered {
 		t.Errorf("mutants[0] should be NotCovered, got %v", mutants[0].Status)
 	}
 	if mutants[1].Status == mutator.StatusPending {
-		t.Errorf("mutants[1] still Pending — INVERT_LOOP_CTRL on the unmapped `continue` exits the loop and skips later mutants")
+		t.Errorf("mutants[1] still Pending")
 	}
 }
 
-// TestFilterByCoverageStatusOnMissingEntry kills BRANCH_IF on filter.go's
-// `if !ok { Status = NotCovered; continue }`. The mutation elides the
-// body — execution falls through to `profile.IsCovered(profilePath, ...)`
-// where profilePath is "" (the zero value from a missing map entry).
-// Normally IsCovered("") always returns false so the next statement
-// *also* sets Status=NotCovered and the mutation stays invisible. We
-// construct a profile whose File="" block *does* cover the point; under
-// mutation IsCovered("") returns true, leaving Status=Pending.
 func TestFilterByCoverageStatusOnMissingEntry(t *testing.T) {
 	// Coverage line with empty file: ":L.C,L.C N count".
 	dir := t.TempDir()
@@ -1216,42 +1066,29 @@ func TestFilterByCoverageStatusOnMissingEntry(t *testing.T) {
 		t.Fatalf("ParseFile: %v", err)
 	}
 
-	// Mutant whose File isn't in any pkg → map miss on absToProfile.
+	// Mutant with empty CoverageFile must be NotCovered even if profile has "" block.
 	mutants := []mutator.Mutant{
-		{ID: 1, File: "/not/in/any/pkg/file.go", Line: 10, Col: 5, Status: mutator.StatusPending},
-	}
-	pkgs := []Package{
-		{Dir: "/abs/pkg", ImportPath: "mod/pkg", GoFiles: []string{"other.go"}},
+		{ID: 1, CoverageFile: "", Line: 10, Col: 5, Status: mutator.StatusPending},
 	}
 
-	FilterByCoverage(mutants, profile, pkgs, "mod")
+	FilterByCoverage(mutants, profile)
 
 	if mutants[0].Status != mutator.StatusNotCovered {
-		t.Errorf("Status=%v, want NotCovered — BRANCH_IF on `if !ok` elides the early assignment; IsCovered(\"\") on a profile with an empty-file block returns true, leaving Status=Pending",
-			mutants[0].Status)
+		t.Errorf("Status=%v, want NotCovered", mutants[0].Status)
 	}
 }
 
-// TestFilterByCoverageKeepsUninstrumentedPositionInTestedFile pins down
-// the relaxation that lets us test mutants on positions Go's coverage
-// tool doesn't instrument (top-level const/var initializers,
-// select-case receive expressions, gaps between adjacent blocks). When
-// the file has at least one Count > 0 block and the position falls
-// outside every block, the mutant stays Pending.
 func TestFilterByCoverageKeepsUninstrumentedPositionInTestedFile(t *testing.T) {
 	profile := loadProfile(t, "mode: set\nmod/pkg/file.go:10.1,20.99 1 1\n")
 
-	pkgs := []Package{
-		{Dir: "/abs/pkg", ImportPath: "mod/pkg", GoFiles: []string{"file.go"}},
-	}
 	mutants := []mutator.Mutant{
 		// Outside any block, file has Count>0 block → stay Pending.
-		{ID: 1, File: "/abs/pkg/file.go", Line: 1, Col: 5, Status: mutator.StatusPending},
+		{ID: 1, CoverageFile: "mod/pkg/file.go", Line: 1, Col: 5, Status: mutator.StatusPending},
 		// Inside the Count>0 block → stay Pending.
-		{ID: 2, File: "/abs/pkg/file.go", Line: 12, Col: 5, Status: mutator.StatusPending},
+		{ID: 2, CoverageFile: "mod/pkg/file.go", Line: 12, Col: 5, Status: mutator.StatusPending},
 	}
 
-	FilterByCoverage(mutants, profile, pkgs, "mod")
+	FilterByCoverage(mutants, profile)
 
 	if mutants[0].Status != mutator.StatusPending {
 		t.Errorf("uninstrumented position in tested file: Status=%v, want Pending", mutants[0].Status)
@@ -1261,126 +1098,75 @@ func TestFilterByCoverageKeepsUninstrumentedPositionInTestedFile(t *testing.T) {
 	}
 }
 
-// TestFilterByCoverageMarksUninstrumentedPositionInUntestedFile pins down
-// the other half of the relaxation: when the file has *no* Count > 0
-// block (no test reaches it), an uninstrumented position is still
-// NotCovered. Without this, a file no test touches would silently get
-// its mutants run.
 func TestFilterByCoverageMarksUninstrumentedPositionInUntestedFile(t *testing.T) {
 	profile := loadProfile(t, "mode: set\nmod/pkg/file.go:10.1,20.99 1 0\n")
 
-	pkgs := []Package{
-		{Dir: "/abs/pkg", ImportPath: "mod/pkg", GoFiles: []string{"file.go"}},
-	}
 	mutants := []mutator.Mutant{
-		{ID: 1, File: "/abs/pkg/file.go", Line: 1, Col: 5, Status: mutator.StatusPending},
+		{ID: 1, CoverageFile: "mod/pkg/file.go", Line: 1, Col: 5, Status: mutator.StatusPending},
 	}
 
-	FilterByCoverage(mutants, profile, pkgs, "mod")
+	FilterByCoverage(mutants, profile)
 
 	if mutants[0].Status != mutator.StatusNotCovered {
 		t.Errorf("uninstrumented position in untested file: Status=%v, want NotCovered", mutants[0].Status)
 	}
 }
 
-// TestFilterByCoverageMarksUninstrumentedFileInTestedPackage pins down
-// the symmetric case: when a different file in the package has covered
-// blocks but the mutant's own file has none in the profile at all,
-// HasCoveredBlock(mutant.file) is false and the mutant is NotCovered.
 func TestFilterByCoverageMarksUninstrumentedFileInTestedPackage(t *testing.T) {
 	profile := loadProfile(t, "mode: set\nmod/pkg/other.go:10.1,20.99 1 1\n")
 
-	pkgs := []Package{
-		{Dir: "/abs/pkg", ImportPath: "mod/pkg", GoFiles: []string{"file.go", "other.go"}},
-	}
 	mutants := []mutator.Mutant{
-		{ID: 1, File: "/abs/pkg/file.go", Line: 1, Col: 5, Status: mutator.StatusPending},
+		{ID: 1, CoverageFile: "mod/pkg/file.go", Line: 1, Col: 5, Status: mutator.StatusPending},
 	}
 
-	FilterByCoverage(mutants, profile, pkgs, "mod")
+	FilterByCoverage(mutants, profile)
 
 	if mutants[0].Status != mutator.StatusNotCovered {
 		t.Errorf("file with no profile entry: Status=%v, want NotCovered", mutants[0].Status)
 	}
 }
 
-// TestFilterByCoverageContinuesAfterCovered kills INVERT_LOOP_CTRL on
-// the `continue` after the IsCovered check in FilterByCoverage. Mutated
-// to `break`, processing stops at the first covered mutant — every
-// later mutant in the slice keeps its Pending status instead of being
-// classified.
 func TestFilterByCoverageContinuesAfterCovered(t *testing.T) {
 	profile := loadProfile(t, "mode: set\nmod/pkg/file.go:10.1,20.99 1 1\n")
 
-	pkgs := []Package{
-		{Dir: "/abs/pkg", ImportPath: "mod/pkg", GoFiles: []string{"file.go"}},
-	}
 	mutants := []mutator.Mutant{
-		// Covered — `continue` skips past this one.
-		{ID: 1, File: "/abs/pkg/file.go", Line: 12, Col: 5, Status: mutator.StatusPending},
-		// Outside any block in an untested file — must be NotCovered.
-		// `break` instead of `continue` would leave it Pending.
-		{ID: 2, File: "/missing/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusPending},
+		{ID: 1, CoverageFile: "mod/pkg/file.go", Line: 12, Col: 5, Status: mutator.StatusPending},
+		{ID: 2, CoverageFile: "missing/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusPending},
 	}
 
-	FilterByCoverage(mutants, profile, pkgs, "mod")
+	FilterByCoverage(mutants, profile)
 
 	if mutants[1].Status != mutator.StatusNotCovered {
-		t.Errorf("mutant 2: status=%v, want NotCovered — INVERT_LOOP_CTRL on `continue` would `break` after the covered mutant and leave this Pending", mutants[1].Status)
+		t.Errorf("mutant 2: status=%v, want NotCovered", mutants[1].Status)
 	}
 }
 
-// TestFilterByCoverageContinuesAfterRelaxedMatch kills INVERT_LOOP_CTRL
-// on the second `continue` (the relaxed branch). Mutated to `break`,
-// processing stops at the first uninstrumented-but-tested mutant; later
-// mutants stay Pending.
 func TestFilterByCoverageContinuesAfterRelaxedMatch(t *testing.T) {
 	profile := loadProfile(t, "mode: set\nmod/pkg/file.go:10.1,20.99 1 1\n")
 
-	pkgs := []Package{
-		{Dir: "/abs/pkg", ImportPath: "mod/pkg", GoFiles: []string{"file.go"}},
-	}
 	mutants := []mutator.Mutant{
-		// Uninstrumented (line 1 is outside the 10–20 block) but in a
-		// tested file — relaxed branch fires `continue`.
-		{ID: 1, File: "/abs/pkg/file.go", Line: 1, Col: 5, Status: mutator.StatusPending},
-		// In an untested file — must be NotCovered. `break` instead of
-		// `continue` after mutant 1 would leave this Pending.
-		{ID: 2, File: "/missing/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusPending},
+		{ID: 1, CoverageFile: "mod/pkg/file.go", Line: 1, Col: 5, Status: mutator.StatusPending},
+		{ID: 2, CoverageFile: "missing/pkg/file.go", Line: 1, Col: 1, Status: mutator.StatusPending},
 	}
 
-	FilterByCoverage(mutants, profile, pkgs, "mod")
+	FilterByCoverage(mutants, profile)
 
 	if mutants[1].Status != mutator.StatusNotCovered {
-		t.Errorf("mutant 2: status=%v, want NotCovered — INVERT_LOOP_CTRL on relaxed-branch `continue` would `break` and leave this Pending", mutants[1].Status)
+		t.Errorf("mutant 2: status=%v, want NotCovered", mutants[1].Status)
 	}
 }
 
-// TestFilterByCoverageMarksPositionInCount0Block pins the distinction
-// between uninstrumented positions (no block at all) and explicitly
-// uncovered positions (Count==0 block). The relaxation must NOT treat
-// the latter as covered — those are real test gaps. Kills
-// EXPRESSION_REMOVE on the `!profile.IsInAnyBlock(...)` operand: if
-// it's elided to `true`, a position inside a Count==0 block would slip
-// through and stay Pending instead of being marked NotCovered.
 func TestFilterByCoverageMarksPositionInCount0Block(t *testing.T) {
-	// File with both a Count>0 block (lines 10–20) AND a Count==0 block
-	// (lines 30–40). HasCoveredBlock is true; the Count==0 block is a
-	// real coverage gap.
 	profile := loadProfile(t, "mode: set\nmod/pkg/file.go:10.1,20.99 1 1\nmod/pkg/file.go:30.1,40.99 1 0\n")
 
-	pkgs := []Package{
-		{Dir: "/abs/pkg", ImportPath: "mod/pkg", GoFiles: []string{"file.go"}},
-	}
 	mutants := []mutator.Mutant{
-		// Position inside the Count==0 block — must be NotCovered.
-		{ID: 1, File: "/abs/pkg/file.go", Line: 35, Col: 5, Status: mutator.StatusPending},
+		{ID: 1, CoverageFile: "mod/pkg/file.go", Line: 35, Col: 5, Status: mutator.StatusPending},
 	}
 
-	FilterByCoverage(mutants, profile, pkgs, "mod")
+	FilterByCoverage(mutants, profile)
 
 	if mutants[0].Status != mutator.StatusNotCovered {
-		t.Errorf("position in Count==0 block: Status=%v, want NotCovered (relaxation must not swallow real coverage gaps)", mutants[0].Status)
+		t.Errorf("position in Count==0 block: Status=%v, want NotCovered", mutants[0].Status)
 	}
 }
 
