@@ -112,13 +112,17 @@ func buildFileIndex(fset *token.FileSet, pf *ParsedFile, relPath string, warn io
 	}
 
 	funcRangeByDocPos := indexFuncDocRanges(fset, pf.File)
-	idx := &fileIndex{byLine: make(map[int][]directive)}
-	var pending []pendingNextLine
+	b := fileIndexBuilder{
+		idx:     &fileIndex{byLine: make(map[int][]directive)},
+		fset:    fset,
+		relPath: relPath,
+		warn:    warn,
+	}
 
 	for _, cg := range pf.File.Comments {
 		funcRange, isFuncDoc := funcRangeByDocPos[cg.Pos()]
 		for _, c := range cg.List {
-			addCommentDirective(idx, &pending, fset, c, funcRange, isFuncDoc, relPath, warn)
+			b.addComment(c, funcRange, isFuncDoc)
 		}
 	}
 
@@ -126,18 +130,26 @@ func buildFileIndex(fset *token.FileSet, pf *ParsedFile, relPath string, warn io
 	// text — for files with only same-line and disable-func directives,
 	// this skips the allocation entirely.
 	// gomutants:disable-next-line CONDITIONALS_BOUNDARY reason="optimisation gate; widening to `>=` (always true) just allocates lines unnecessarily, no observable change"
-	if len(pending) > 0 || len(idx.regexps) > 0 {
-		idx.lines = strings.Split(string(pf.Src), "\n")
+	if len(b.pending) > 0 || len(b.idx.regexps) > 0 {
+		b.idx.lines = strings.Split(string(pf.Src), "\n")
 	}
-	for _, p := range pending {
-		target := nextNonCommentLine(idx.lines, p.sourceLine)
+	for _, p := range b.pending {
+		target := nextNonCommentLine(b.idx.lines, p.sourceLine)
 		if target == 0 {
 			warnf(warn, relPath, p.sourceLine, "disable-next-line has no following code (skipped)")
 			continue
 		}
-		idx.byLine[target] = append(idx.byLine[target], p.d)
+		b.idx.byLine[target] = append(b.idx.byLine[target], p.d)
 	}
-	return idx
+	return b.idx
+}
+
+type fileIndexBuilder struct {
+	idx     *fileIndex
+	pending []pendingNextLine
+	fset    *token.FileSet
+	relPath string
+	warn    io.Writer
 }
 
 func indexFuncDocRanges(fset *token.FileSet, file *ast.File) map[token.Pos][2]int {
@@ -154,7 +166,7 @@ func indexFuncDocRanges(fset *token.FileSet, file *ast.File) map[token.Pos][2]in
 	return ranges
 }
 
-func addCommentDirective(idx *fileIndex, pending *[]pendingNextLine, fset *token.FileSet, c *ast.Comment, funcRange [2]int, isFuncDoc bool, relPath string, warn io.Writer) {
+func (b *fileIndexBuilder) addComment(c *ast.Comment, funcRange [2]int, isFuncDoc bool) {
 	// Block comments (`/* ... */`) reach this point with their
 	// delimiters intact, so the directive-prefix check below
 	// rejects them — no separate `//` guard needed.
@@ -162,26 +174,26 @@ func addCommentDirective(idx *fileIndex, pending *[]pendingNextLine, fset *token
 	if !strings.HasPrefix(text, directivePrefix) {
 		return
 	}
-	line := fset.Position(c.Pos()).Line
-	d, parsedOK := parseDirective(text, line, relPath, warn)
+	line := b.fset.Position(c.Pos()).Line
+	d, parsedOK := parseDirective(text, line, b.relPath, b.warn)
 	if !parsedOK {
 		return
 	}
 	switch d.Kind {
 	case directiveSameLine:
-		idx.byLine[line] = append(idx.byLine[line], d)
+		b.idx.byLine[line] = append(b.idx.byLine[line], d)
 	case directiveNextLine:
-		*pending = append(*pending, pendingNextLine{d, line})
+		b.pending = append(b.pending, pendingNextLine{d, line})
 	case directiveFunc:
 		if !isFuncDoc {
-			warnf(warn, relPath, line, "disable-func not on a function declaration (skipped)")
+			warnf(b.warn, b.relPath, line, "disable-func not on a function declaration (skipped)")
 			return
 		}
 		d.FuncStart = funcRange[0]
 		d.FuncEnd = funcRange[1]
-		idx.funcs = append(idx.funcs, d)
+		b.idx.funcs = append(b.idx.funcs, d)
 	case directiveRegexp:
-		idx.regexps = append(idx.regexps, d)
+		b.idx.regexps = append(b.idx.regexps, d)
 	}
 }
 

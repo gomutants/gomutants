@@ -71,9 +71,6 @@ func (m *rssMonitor) watch(cmd *exec.Cmd, rssCap int64) *rssHandle {
 		cap:  rssCap,
 	}
 	m.mu.Lock()
-	if m.watches == nil {
-		m.watches = make(map[*rssHandle]struct{})
-	}
 	m.watches[h] = struct{}{}
 	if m.stopCh == nil {
 		m.stopCh = make(chan struct{})
