@@ -527,6 +527,27 @@ func TestSave_RewriteIsAtomic(t *testing.T) {
 	}
 }
 
+func TestCommitTempFile_WriteErrorCleansUp(t *testing.T) {
+	dir := t.TempDir()
+	tmp, err := os.CreateTemp(dir, ".gomutants-cache-*.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpName := tmp.Name()
+	_ = tmp.Close()
+
+	dst := filepath.Join(dir, "cache.json")
+	if commitTempFile(tmp, []byte("{}"), dst) == nil {
+		t.Fatal("expected error writing to closed temp file")
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Errorf("destination should not exist after write error, stat err = %v", err)
+	}
+	if _, err := os.Stat(tmpName); !os.IsNotExist(err) {
+		t.Errorf("temp file should be removed after write error, stat err = %v", err)
+	}
+}
+
 type lookupCase struct {
 	name           string
 	priorStatus    mutator.MutantStatus
@@ -1257,12 +1278,12 @@ func TestHashPkgFiles_IncludesProdDeps(t *testing.T) {
 	base := hashWith()
 
 	mustWrite(t, filepath.Join(other, "other.go"), "package other // edited\n")
-	if got := hashWith(); got != base {
+	if hashWith() != base {
 		t.Errorf("unrelated package edit changed pkg_hash")
 	}
 
 	mustWrite(t, filepath.Join(dep, "dep_test.go"), "package dep // edited\n")
-	if got := hashWith(); got != base {
+	if hashWith() != base {
 		t.Errorf("dep _test.go edit changed pkg_hash")
 	}
 
@@ -1332,7 +1353,7 @@ func TestHashPkgTests_OwnDepsForeignAndExclusions(t *testing.T) {
 	mustWrite(t, filepath.Join(pkg, "own.txt"), "own2\n")
 	mustWrite(t, filepath.Join(ownDep, "dep_test.go"), "package owndep // edited\n")
 	mustWrite(t, filepath.Join(midDep, "mid_test.go"), "package middep // edited\n")
-	if got := mustTestsHash(t, pkg, deps); got != base {
+	if mustTestsHash(t, pkg, deps) != base {
 		t.Errorf("own prod/embed or dep _test.go edit changed tests_hash")
 	}
 

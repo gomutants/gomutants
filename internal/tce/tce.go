@@ -212,20 +212,7 @@ func (d *Detector) Run(ctx context.Context, mutants []mutator.Mutant, workers in
 		tmpSrc := filepath.Join(tmpDir, fmt.Sprintf("tce-%d.go", w))
 		overlayPath := filepath.Join(tmpDir, fmt.Sprintf("tce-overlay-%d.json", w))
 		wg.Go(func() {
-			for idx := range work {
-				if ctx.Err() != nil {
-					return
-				}
-				eq, _ := d.Check(ctx, mutants[idx], tmpSrc, overlayPath)
-				outMu.Lock()
-				if eq {
-					mutants[idx].Status = mutator.StatusEquivalent
-				}
-				if onResult != nil {
-					onResult(mutants[idx])
-				}
-				outMu.Unlock()
-			}
+			d.runWorker(ctx, mutants, work, tmpSrc, overlayPath, &outMu, onResult)
 		})
 	}
 	wg.Wait()
@@ -237,4 +224,21 @@ func (d *Detector) Run(ctx context.Context, mutants []mutator.Mutant, workers in
 		}
 	}
 	return equivalent
+}
+
+func (d *Detector) runWorker(ctx context.Context, mutants []mutator.Mutant, work <-chan int, tmpSrc, overlayPath string, outMu *sync.Mutex, onResult func(mutator.Mutant)) {
+	for idx := range work {
+		if ctx.Err() != nil {
+			return
+		}
+		eq, _ := d.Check(ctx, mutants[idx], tmpSrc, overlayPath)
+		outMu.Lock()
+		if eq {
+			mutants[idx].Status = mutator.StatusEquivalent
+		}
+		if onResult != nil {
+			onResult(mutants[idx])
+		}
+		outMu.Unlock()
+	}
 }

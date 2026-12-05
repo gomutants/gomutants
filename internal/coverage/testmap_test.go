@@ -754,7 +754,7 @@ func TestBuildTestMapKeepsSuitesWhenNothingRoutes(t *testing.T) {
 			}
 		}, "no test binary compiled (2 packages failed); first failure: go test -c example.com/x: boom"},
 		{"test-binary arguments unread", BuildOptions{TestFlags: []string{"-short"}}, func() {
-			testBinaryArgsFunc = func(context.Context, string, string, string, []string) ([]string, error) { return nil, boom }
+			testBinaryArgsFunc = func(context.Context, string, string, string, string, []string) ([]string, error) { return nil, boom }
 		}, "reading the test-binary arguments for --test-flags: boom"},
 		{"nothing lists", BuildOptions{}, func() {
 			listTestsFunc = func(context.Context, map[string]*compiledPkg, time.Duration, int) ([]TestRef, []error) {
@@ -956,41 +956,67 @@ func TestParseTestList(t *testing.T) {
 	}
 }
 
-func TestSetTestArgs(t *testing.T) {
+func stubTestArgsBins() map[string]*compiledPkg {
+	return map[string]*compiledPkg{
+		"m/b": {Package: Package{ImportPath: "m/b"}},
+		"m/a": {Package: Package{ImportPath: "m/a"}},
+		"m/c": {Package: Package{ImportPath: "m/c"}},
+	}
+}
+
+func stubTestBinaryArgs(t *testing.T, fn func(context.Context, string, string, string, string, []string) ([]string, error)) {
+	t.Helper()
 	orig := testBinaryArgsFunc
 	t.Cleanup(func() { testBinaryArgsFunc = orig })
+	testBinaryArgsFunc = fn
+}
+
+func TestSetTestArgs(t *testing.T) {
+	t.Run("no flags", testSetTestArgsNoFlags)
+	t.Run("no binaries", testSetTestArgsNoBinaries)
+	t.Run("resolves once and attaches to all", testSetTestArgsResolves)
+	t.Run("build error stops tests", testSetTestArgsBuildError)
+}
+
+func testSetTestArgsNoFlags(t *testing.T) {
 	var calls []string
-	testBinaryArgsFunc = func(_ context.Context, _, pkg, tags string, flags []string) ([]string, error) {
+	stubTestBinaryArgs(t, func(_ context.Context, _, _, pkg, tags string, flags []string) ([]string, error) {
 		calls = append(calls, pkg+" "+tags+" "+strings.Join(flags, " "))
 		return []string{"-test.short=true"}, nil
-	}
-	bins := func() map[string]*compiledPkg {
-		return map[string]*compiledPkg{
-			"m/b": {Package: Package{ImportPath: "m/b"}},
-			"m/a": {Package: Package{ImportPath: "m/a"}},
-			"m/c": {Package: Package{ImportPath: "m/c"}},
-		}
-	}
-
+	})
 	tm := newTestMap(false)
-	b := bins()
+	b := stubTestArgsBins()
 	if err := tm.setTestArgs(context.Background(), "", BuildOptions{}, b); err != nil || len(calls) != 0 || b["m/a"].testArgs != nil {
 		t.Errorf("no flags: err %v, calls %v, args %v", err, calls, b["m/a"].testArgs)
 	}
 	if args, ok := tm.TestArgs(); !ok || args != nil {
 		t.Errorf("no flags: TestArgs = (%v, %v), want (nil, true)", args, ok)
 	}
+}
 
-	tmEmpty := newTestMap(false)
-	if err := tmEmpty.setTestArgs(context.Background(), "", BuildOptions{TestFlags: []string{"-short"}}, nil); err != nil || len(calls) != 0 {
+func testSetTestArgsNoBinaries(t *testing.T) {
+	var calls []string
+	stubTestBinaryArgs(t, func(_ context.Context, _, _, pkg, tags string, flags []string) ([]string, error) {
+		calls = append(calls, pkg+" "+tags+" "+strings.Join(flags, " "))
+		return []string{"-test.short=true"}, nil
+	})
+	tm := newTestMap(false)
+	if err := tm.setTestArgs(context.Background(), "", BuildOptions{TestFlags: []string{"-short"}}, nil); err != nil || len(calls) != 0 {
 		t.Errorf("no binaries: err %v, calls %v", err, calls)
 	}
-	if _, ok := tmEmpty.TestArgs(); ok {
+	if _, ok := tm.TestArgs(); ok {
 		t.Error("no binaries: TestArgs should report false")
 	}
+}
 
-	tm = newTestMap(false)
-	b = bins()
+func testSetTestArgsResolves(t *testing.T) {
+	var calls []string
+	stubTestBinaryArgs(t, func(_ context.Context, _, _, pkg, tags string, flags []string) ([]string, error) {
+		calls = append(calls, pkg+" "+tags+" "+strings.Join(flags, " "))
+		return []string{"-test.short=true"}, nil
+	})
+	tm := newTestMap(false)
+	b := stubTestArgsBins()
 	if err := tm.setTestArgs(context.Background(), "", BuildOptions{Tags: "t", TestFlags: []string{"-short"}}, b); err != nil {
 		t.Fatalf("setTestArgs: %v", err)
 	}
@@ -1005,9 +1031,11 @@ func TestSetTestArgs(t *testing.T) {
 	if got, ok := tm.TestArgs(); !ok || !slices.Equal(got, []string{"-test.short=true"}) {
 		t.Errorf("TestArgs = (%q, %v), want ([-test.short=true], true)", got, ok)
 	}
+}
 
+func testSetTestArgsBuildError(t *testing.T) {
 	boom := errors.New("boom")
-	testBinaryArgsFunc = func(context.Context, string, string, string, []string) ([]string, error) { return nil, boom }
+	stubTestBinaryArgs(t, func(context.Context, string, string, string, string, []string) ([]string, error) { return nil, boom })
 	ran := stubBuildTestMapDeps(t, nil, []Package{{ImportPath: "m/a", Dir: t.TempDir()}})
 	if _, err := BuildTestMap(context.Background(), "", []string{"./..."}, BuildOptions{TmpDir: t.TempDir(), Workers: 1, TestFlags: []string{"-short"}}); !errors.Is(err, boom) || !strings.Contains(err.Error(), "--test-flags") {
 		t.Errorf("BuildTestMap error = %v, want wrapped failure", err)

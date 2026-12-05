@@ -126,16 +126,10 @@ func (m *rssMonitor) loop(stopCh <-chan struct{}, doneCh chan<- struct{}) {
 // tick scans the process table once for all currently watched pgids, updates
 // peaks, kills groups over their cap, and tracks probe health (issue #107).
 func (m *rssMonitor) tick() {
-	m.mu.Lock()
-	if len(m.watches) == 0 {
-		m.mu.Unlock()
+	watched := m.snapshotWatched()
+	if watched == nil {
 		return
 	}
-	watched := make(map[int]bool, len(m.watches))
-	for h := range m.watches {
-		watched[h.pgid] = true
-	}
-	m.mu.Unlock()
 
 	table, err := scanGroupRSSFunc(watched)
 
@@ -146,26 +140,7 @@ func (m *rssMonitor) tick() {
 		return
 	}
 
-	var anySuccess, anyMissingAlive bool
-	for h := range m.watches {
-		if !watched[h.pgid] {
-			continue // registered after this tick's scan started
-		}
-		rss, ok := table[h.pgid]
-		if ok {
-			anySuccess = true
-			h.peak = max(h.peak, rss)
-			if rss > h.cap && !h.killed {
-				h.killed = true
-				_ = killCmdFunc(h.cmd)
-			}
-			continue
-		}
-		if groupAlive(h.pgid) {
-			anyMissingAlive = true
-		}
-	}
-
+	anySuccess, anyMissingAlive := m.applyRSSSample(watched, table)
 	if anySuccess {
 		m.fails = 0
 		if m.down {
@@ -174,6 +149,44 @@ func (m *rssMonitor) tick() {
 		}
 	} else if anyMissingAlive {
 		m.recordProbeFailure(errGroupNotListed)
+	}
+}
+
+func (m *rssMonitor) snapshotWatched() map[int]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.watches) == 0 {
+		return nil
+	}
+	watched := make(map[int]bool, len(m.watches))
+	for h := range m.watches {
+		watched[h.pgid] = true
+	}
+	return watched
+}
+
+func (m *rssMonitor) applyRSSSample(watched map[int]bool, table map[int]int64) (anySuccess, anyMissingAlive bool) {
+	for h := range m.watches {
+		if !watched[h.pgid] {
+			continue // registered after this tick's scan started
+		}
+		if rss, ok := table[h.pgid]; ok {
+			anySuccess = true
+			h.recordRSS(rss)
+			continue
+		}
+		if groupAlive(h.pgid) {
+			anyMissingAlive = true
+		}
+	}
+	return anySuccess, anyMissingAlive
+}
+
+func (h *rssHandle) recordRSS(rss int64) {
+	h.peak = max(h.peak, rss)
+	if rss > h.cap && !h.killed {
+		h.killed = true
+		_ = killCmdFunc(h.cmd)
 	}
 }
 

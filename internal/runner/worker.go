@@ -69,13 +69,13 @@ type binArgsCache struct {
 	read bool
 }
 
-func (c *binArgsCache) get(ctx context.Context, projectDir, pkg, tags string, flags []string) ([]string, error) {
+func (c *binArgsCache) get(ctx context.Context, projectDir, goroot, pkg, tags string, flags []string) ([]string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.read {
 		return c.args, nil
 	}
-	args, err := testBinaryArgsFunc(ctx, projectDir, pkg, tags, flags)
+	args, err := testBinaryArgsFunc(ctx, projectDir, goroot, pkg, tags, flags)
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +348,7 @@ func (w *Worker) runBin(ctx context.Context, m mutator.Mutant, run pkgRun, bin s
 		fmt.Fprintf(os.Stderr, "gomutants: worker %d: no directory known for package %s, treating as %s\n", w.id, run.pkg, mutator.StatusInfraError)
 		return binRun{status: mutator.StatusInfraError}
 	}
-	binArgs, err := w.binArgs.get(ctx, w.projectDir, run.pkg, w.exec.Tags, w.binFlags())
+	binArgs, err := w.binArgs.get(ctx, w.projectDir, w.exec.GOROOT, run.pkg, w.exec.Tags, w.binFlags())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "gomutants: worker %d: %v, treating as %s\n", w.id, err, mutator.StatusInfraError)
 		return binRun{status: mutator.StatusInfraError}

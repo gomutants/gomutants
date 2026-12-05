@@ -88,13 +88,33 @@ func TestBinaryArgs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, err := BinaryArgs(context.Background(), dir, "testmod", "", []string{"-short", "-cpu", "2", "-race", "-args", "-foo"})
+	goroot, err := GOROOT(context.Background(), dir)
 	if err != nil {
-		t.Fatalf("BinaryArgs: %v", err)
+		t.Fatalf("GOROOT: %v", err)
 	}
 	want := []string{"-test.paniconexit0", "-test.short=true", "-test.cpu=2", "-foo"}
-	if !slices.Equal(got, want) {
-		t.Errorf("BinaryArgs = %q, want %q", got, want)
+	for _, tc := range []struct {
+		name   string
+		goroot string
+	}{
+		{"explicit goroot", goroot},
+		{"empty goroot falls back", ""},
+	} {
+		got, err := BinaryArgs(context.Background(), dir, tc.goroot, "testmod", "", []string{"-short", "-cpu", "2", "-race", "-args", "-foo"})
+		if err != nil {
+			t.Fatalf("%s: BinaryArgs: %v", tc.name, err)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: BinaryArgs = %q, want %q", tc.name, got, want)
+		}
+	}
+	if _, err := BinaryArgs(context.Background(), dir, filepath.Join(t.TempDir(), "no-such-goroot"), "testmod", "", nil); err == nil {
+		t.Error("BinaryArgs with bogus goroot succeeded, want error")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := BinaryArgs(ctx, dir, "", "testmod", "", nil); !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "GOROOT") {
+		t.Errorf("BinaryArgs with cancelled ctx and empty goroot: err = %v, want GOROOT context.Canceled", err)
 	}
 }
 
@@ -109,10 +129,10 @@ func TestBinaryArgsForwardsTags(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := BinaryArgs(context.Background(), dir, "gated", "", []string{"-short"}); err == nil {
+	if _, err := BinaryArgs(context.Background(), dir, "", "gated", "", []string{"-short"}); err == nil {
 		t.Fatal("BinaryArgs without tags succeeded on a tag-gated package")
 	}
-	got, err := BinaryArgs(context.Background(), dir, "gated", "mytag", []string{"-short"})
+	got, err := BinaryArgs(context.Background(), dir, "", "gated", "mytag", []string{"-short"})
 	if err != nil || !slices.Contains(got, "-test.short=true") {
 		t.Errorf("BinaryArgs with mytag = (%q, %v), want -test.short=true", got, err)
 	}

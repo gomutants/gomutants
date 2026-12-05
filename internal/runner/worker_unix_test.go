@@ -453,7 +453,7 @@ func fakeBuildsAndRuns(t *testing.T, buildFor, runFor func(pkg string) []string)
 	t.Helper()
 	origArgs := testBinaryArgsFunc
 	t.Cleanup(func() { testBinaryArgsFunc = origArgs })
-	testBinaryArgsFunc = func(context.Context, string, string, string, []string) ([]string, error) { return nil, nil }
+	testBinaryArgsFunc = func(context.Context, string, string, string, string, []string) ([]string, error) { return nil, nil }
 	got := &fakeRuns{}
 	binPkg := map[string]string{}
 	origStart := startCommandFunc
@@ -564,7 +564,7 @@ func TestWorkerTestRunDeadline(t *testing.T) {
 				}
 				return tc.run
 			})
-			testBinaryArgsFunc = func(context.Context, string, string, string, []string) ([]string, error) {
+			testBinaryArgsFunc = func(context.Context, string, string, string, string, []string) ([]string, error) {
 				time.Sleep(tc.args)
 				return nil, nil
 			}
@@ -610,7 +610,7 @@ func TestWorkerTestRunFailures(t *testing.T) {
 			w, m := fakeWorker(t, tc.tm, time.Second)
 			fakeBuildsAndRuns(t, func(string) []string { return []string{"true"} }, func(string) []string { return []string{"true"} })
 			if tc.args != nil {
-				testBinaryArgsFunc = func(context.Context, string, string, string, []string) ([]string, error) { return nil, tc.args }
+				testBinaryArgsFunc = func(context.Context, string, string, string, string, []string) ([]string, error) { return nil, tc.args }
 			}
 			if tc.start != nil {
 				failRunStarts(tc.start)

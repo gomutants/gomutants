@@ -684,7 +684,9 @@ func runCompiledTest(ctx context.Context, cp *compiledPkg, testName, profilePath
 
 func withTestTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if timeout <= 0 {
-		return ctx, func() {}
+		return ctx, func() {
+			// No timer was allocated, so cancellation is a no-op.
+		}
 	}
 	return context.WithTimeout(ctx, timeout)
 }
@@ -766,7 +768,7 @@ func (tm *TestMap) setTestArgs(ctx context.Context, projectDir string, opts Buil
 		return nil
 	}
 	pkg := slices.Min(slices.Collect(maps.Keys(pkgBins)))
-	args, err := testBinaryArgsFunc(ctx, projectDir, pkg, opts.Tags, opts.TestFlags)
+	args, err := testBinaryArgsFunc(ctx, projectDir, opts.GOROOT, pkg, opts.Tags, opts.TestFlags)
 	if err != nil {
 		return fmt.Errorf("reading the test-binary arguments for --test-flags: %w", err)
 	}

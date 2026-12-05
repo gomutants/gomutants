@@ -45,6 +45,27 @@ func ResolveDeps(ctx context.Context, dir, goroot string, patterns []string, tag
 }
 
 func buildPackageDeps(entries []goListPkg) *PackageDeps {
+	dirByImport, embedFiles := indexLocalPackages(entries)
+
+	prodDeps := make(map[string][]string)
+	testDepSets := make(map[string]map[string]struct{})
+	for _, p := range entries {
+		recordPkgDeps(p, dirByImport, prodDeps, testDepSets)
+	}
+
+	testDeps := make(map[string][]string, len(testDepSets))
+	for ownerDir, set := range testDepSets {
+		testDeps[ownerDir] = slices.Sorted(maps.Keys(set))
+	}
+
+	return &PackageDeps{
+		ProdDeps:   prodDeps,
+		TestDeps:   testDeps,
+		EmbedFiles: embedFiles,
+	}
+}
+
+func indexLocalPackages(entries []goListPkg) (map[string]string, map[string][]string) {
 	dirByImport := make(map[string]string)
 	embedFiles := make(map[string][]string)
 	for _, p := range entries {
@@ -59,38 +80,26 @@ func buildPackageDeps(entries []goListPkg) *PackageDeps {
 			embedFiles[p.Dir] = p.EmbedFiles
 		}
 	}
+	return dirByImport, embedFiles
+}
 
-	prodDeps := make(map[string][]string)
-	testDepSets := make(map[string]map[string]struct{})
-	for _, p := range entries {
-		if p.ForTest != "" {
-			ownerDir, ok := dirByImport[p.ForTest]
-			if !ok {
-				continue
-			}
-			if deps := localDepDirs(ownerDir, p.Deps, dirByImport); len(deps) > 0 {
-				addDirSet(testDepSets, ownerDir, deps)
-			}
-			continue
+func recordPkgDeps(p goListPkg, dirByImport map[string]string, prodDeps map[string][]string, testDepSets map[string]map[string]struct{}) {
+	if p.ForTest != "" {
+		ownerDir, ok := dirByImport[p.ForTest]
+		if !ok {
+			return
 		}
-		if _, ok := dirByImport[p.ImportPath]; !ok {
-			continue
+		if deps := localDepDirs(ownerDir, p.Deps, dirByImport); len(deps) > 0 {
+			addDirSet(testDepSets, ownerDir, deps)
 		}
-		if deps := localDepDirs(p.Dir, p.Deps, dirByImport); len(deps) > 0 {
-			prodDeps[p.Dir] = deps
-			addDirSet(testDepSets, p.Dir, deps)
-		}
+		return
 	}
-
-	testDeps := make(map[string][]string, len(testDepSets))
-	for ownerDir, set := range testDepSets {
-		testDeps[ownerDir] = slices.Sorted(maps.Keys(set))
+	if _, ok := dirByImport[p.ImportPath]; !ok {
+		return
 	}
-
-	return &PackageDeps{
-		ProdDeps:   prodDeps,
-		TestDeps:   testDeps,
-		EmbedFiles: embedFiles,
+	if deps := localDepDirs(p.Dir, p.Deps, dirByImport); len(deps) > 0 {
+		prodDeps[p.Dir] = deps
+		addDirSet(testDepSets, p.Dir, deps)
 	}
 }
 

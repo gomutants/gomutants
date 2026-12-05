@@ -97,6 +97,11 @@ type fileIndex struct {
 	lines   []string
 }
 
+type pendingNextLine struct {
+	d          directive
+	sourceLine int
+}
+
 func buildFileIndex(fset *token.FileSet, pf *ParsedFile, relPath string, warn io.Writer) *fileIndex {
 	if pf == nil {
 		return &fileIndex{}
@@ -106,59 +111,14 @@ func buildFileIndex(fset *token.FileSet, pf *ParsedFile, relPath string, warn io
 		return &fileIndex{}
 	}
 
-	funcRangeByDocPos := make(map[token.Pos][2]int)
-	for _, decl := range pf.File.Decls {
-		fd, ok := decl.(*ast.FuncDecl)
-		if !ok || fd.Doc == nil || fd.Body == nil {
-			continue
-		}
-		startLine := fset.Position(fd.Body.Lbrace).Line
-		endLine := fset.Position(fd.Body.Rbrace).Line
-		funcRangeByDocPos[fd.Doc.Pos()] = [2]int{startLine, endLine}
-	}
-
-	idx := &fileIndex{
-		byLine: make(map[int][]directive),
-	}
-
-	type pendingNextLine struct {
-		d          directive
-		sourceLine int
-	}
+	funcRangeByDocPos := indexFuncDocRanges(fset, pf.File)
+	idx := &fileIndex{byLine: make(map[int][]directive)}
 	var pending []pendingNextLine
 
 	for _, cg := range pf.File.Comments {
 		funcRange, isFuncDoc := funcRangeByDocPos[cg.Pos()]
 		for _, c := range cg.List {
-			// Block comments (`/* ... */`) reach this point with their
-			// delimiters intact, so the directive-prefix check below
-			// rejects them — no separate `//` guard needed.
-			text := strings.TrimSpace(strings.TrimPrefix(c.Text, "//"))
-			if !strings.HasPrefix(text, directivePrefix) {
-				continue
-			}
-			line := fset.Position(c.Pos()).Line
-			d, parsedOK := parseDirective(text, line, relPath, warn)
-			if !parsedOK {
-				continue
-			}
-			switch d.Kind {
-			case directiveSameLine:
-				idx.byLine[line] = append(idx.byLine[line], d)
-			case directiveNextLine:
-				pending = append(pending, pendingNextLine{d, line})
-			case directiveFunc:
-				if !isFuncDoc {
-					warnf(warn, relPath, line, "disable-func not on a function declaration (skipped)")
-					// gomutants:disable-next-line INVERT_LOOP_CTRL reason="this continue lives inside a switch case; Go's `break` exits the switch (not the for), and the switch is the last statement in the for body — so `continue` and `break` are observably identical"
-					continue
-				}
-				d.FuncStart = funcRange[0]
-				d.FuncEnd = funcRange[1]
-				idx.funcs = append(idx.funcs, d)
-			case directiveRegexp:
-				idx.regexps = append(idx.regexps, d)
-			}
+			addCommentDirective(idx, &pending, fset, c, funcRange, isFuncDoc, relPath, warn)
 		}
 	}
 
@@ -178,6 +138,51 @@ func buildFileIndex(fset *token.FileSet, pf *ParsedFile, relPath string, warn io
 		idx.byLine[target] = append(idx.byLine[target], p.d)
 	}
 	return idx
+}
+
+func indexFuncDocRanges(fset *token.FileSet, file *ast.File) map[token.Pos][2]int {
+	ranges := make(map[token.Pos][2]int)
+	for _, decl := range file.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Doc == nil || fd.Body == nil {
+			continue
+		}
+		startLine := fset.Position(fd.Body.Lbrace).Line
+		endLine := fset.Position(fd.Body.Rbrace).Line
+		ranges[fd.Doc.Pos()] = [2]int{startLine, endLine}
+	}
+	return ranges
+}
+
+func addCommentDirective(idx *fileIndex, pending *[]pendingNextLine, fset *token.FileSet, c *ast.Comment, funcRange [2]int, isFuncDoc bool, relPath string, warn io.Writer) {
+	// Block comments (`/* ... */`) reach this point with their
+	// delimiters intact, so the directive-prefix check below
+	// rejects them — no separate `//` guard needed.
+	text := strings.TrimSpace(strings.TrimPrefix(c.Text, "//"))
+	if !strings.HasPrefix(text, directivePrefix) {
+		return
+	}
+	line := fset.Position(c.Pos()).Line
+	d, parsedOK := parseDirective(text, line, relPath, warn)
+	if !parsedOK {
+		return
+	}
+	switch d.Kind {
+	case directiveSameLine:
+		idx.byLine[line] = append(idx.byLine[line], d)
+	case directiveNextLine:
+		*pending = append(*pending, pendingNextLine{d, line})
+	case directiveFunc:
+		if !isFuncDoc {
+			warnf(warn, relPath, line, "disable-func not on a function declaration (skipped)")
+			return
+		}
+		d.FuncStart = funcRange[0]
+		d.FuncEnd = funcRange[1]
+		idx.funcs = append(idx.funcs, d)
+	case directiveRegexp:
+		idx.regexps = append(idx.regexps, d)
+	}
 }
 
 func matchMutant(idx *fileIndex, m mutator.Mutant) (directive, bool) {

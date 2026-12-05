@@ -407,10 +407,6 @@ func Save(c *Cache, path string) error {
 	if path == "" {
 		return nil
 	}
-	data, err := json.Marshal(c)
-	if err != nil {
-		return err
-	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -419,6 +415,11 @@ func Save(c *Cache, path string) error {
 	if err != nil {
 		return err
 	}
+	data, _ := json.Marshal(c)
+	return commitTempFile(tmp, data, path)
+}
+
+func commitTempFile(tmp *os.File, data []byte, dst string) error {
 	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }()
 
@@ -427,8 +428,7 @@ func Save(c *Cache, path string) error {
 	if err := errors.Join(writeErr, closeErr); err != nil {
 		return err
 	}
-	_ = os.Chmod(tmpName, 0o644)
-	return os.Rename(tmpName, path)
+	return os.Rename(tmpName, dst)
 }
 
 var reusableStatus = map[string]mutator.MutantStatus{
@@ -458,33 +458,38 @@ func (c *Cache) Lookup(mutants []mutator.Mutant, h *Hasher) int {
 	}
 	hits := 0
 	for i := range mutants {
-		m := &mutants[i]
-		if m.Status != mutator.StatusPending {
-			continue
+		if lookupMutant(&mutants[i], idx, h) {
+			hits++
 		}
-		entry := idx[mutantKey(*m)]
-		status, ok := reusableStatus[entry.Status]
-		if !ok {
-			continue
-		}
-		dir := filepath.Dir(m.File)
-		pkgHash, err := h.hashPkgFiles(dir)
-		if err != nil || pkgHash != entry.PkgHash {
-			continue
-		}
-		if needsTestsHash(status) {
-			testsHash, err := h.hashPkgTests(dir)
-			if err != nil || testsHash != entry.TestsHash {
-				continue
-			}
-		}
-		m.Status = status
-		m.Duration = time.Duration(entry.DurationMs) * time.Millisecond
-		m.Rechecked = entry.Rechecked
-		m.FromCache = true
-		hits++
 	}
 	return hits
+}
+
+func lookupMutant(m *mutator.Mutant, idx map[entryKey]Entry, h *Hasher) bool {
+	if m.Status != mutator.StatusPending {
+		return false
+	}
+	entry := idx[mutantKey(*m)]
+	status, ok := reusableStatus[entry.Status]
+	if !ok {
+		return false
+	}
+	dir := filepath.Dir(m.File)
+	pkgHash, err := h.hashPkgFiles(dir)
+	if err != nil || pkgHash != entry.PkgHash {
+		return false
+	}
+	if needsTestsHash(status) {
+		testsHash, err := h.hashPkgTests(dir)
+		if err != nil || testsHash != entry.TestsHash {
+			return false
+		}
+	}
+	m.Status = status
+	m.Duration = time.Duration(entry.DurationMs) * time.Millisecond
+	m.Rechecked = entry.Rechecked
+	m.FromCache = true
+	return true
 }
 
 // Update merges this run's terminal outcomes into c and garbage-collects prior

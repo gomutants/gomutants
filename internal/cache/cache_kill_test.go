@@ -460,7 +460,7 @@ func TestHashPkgFiles_SiblingContentChangesHash(t *testing.T) {
 	before := mustPkgHash(t, dir)
 
 	mustWrite(t, filepath.Join(dir, "b.go"), "package x\n\nconst Offset = 0\n")
-	if after := mustPkgHash(t, dir); before == after {
+	if before == mustPkgHash(t, dir) {
 		t.Error("editing a sibling file left the package hash unchanged")
 	}
 }
@@ -669,7 +669,7 @@ func TestHashCoverageInputs_EmbedBehavior(t *testing.T) {
 }
 
 func TestUpdate_CarryOverGoneVsUnreadable(t *testing.T) {
-	carryOver := func(t *testing.T, relFile, pkgHash string, root string) bool {
+	carryOver := func(t *testing.T, relFile, pkgHash, root string) bool {
 		t.Helper()
 		c := &Cache{Entries: []Entry{{
 			entryKey: entryKey{RelFile: relFile, Line: 1, Col: 1, Type: "ARITHMETIC_BASE", Original: "+", Replacement: "-"},

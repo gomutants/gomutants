@@ -32,7 +32,7 @@ var goBuildFlags = map[string]bool{
 // Asking from dir ensures a go.mod toolchain directive or GOTOOLCHAIN switch
 // resolves to the active toolchain.
 func GOROOT(ctx context.Context, dir string) (string, error) {
-	cmd := exec.CommandContext(ctx, "go", "env", "GOROOT")
+	cmd := exec.CommandContext(ctx, "go", "env", "GOROOT") // NOSONAR: locating GOROOT intentionally resolves the active go binary from PATH
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
@@ -70,16 +70,24 @@ func BuildFlags(userFlags []string) []string {
 }
 
 // BinaryArgs returns the arguments `go test` passes a compiled test binary for
-// flags. It reads them from `go test -n`, which prints the binary's command
+// flags. It reads them from `go test -n` using the toolchain at goroot (or
+// GOROOT(ctx, dir) when goroot is empty), which prints the binary's command
 // line without building or running anything, splitting build flags, rewritten
 // `-test.*` flags, and `-args` identically to `go test`.
-func BinaryArgs(ctx context.Context, dir, pkg, tags string, flags []string) ([]string, error) {
+func BinaryArgs(ctx context.Context, dir, goroot, pkg, tags string, flags []string) ([]string, error) {
+	if goroot == "" {
+		var err error
+		goroot, err = GOROOT(ctx, dir)
+		if err != nil {
+			return nil, err
+		}
+	}
 	args := []string{"test", "-n"}
 	if tags != "" {
 		args = append(args, "-tags="+tags)
 	}
 	args = append(append(args, pkg), flags...)
-	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd := exec.CommandContext(ctx, filepath.Join(goroot, "bin", "go"), args...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {

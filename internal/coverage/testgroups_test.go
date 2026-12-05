@@ -258,19 +258,24 @@ func TestOutOfPortsWriter(t *testing.T) {
 		{"then more output", []string{"bind: " + addr, "\nFAIL\n"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := &outOfPortsWriter{}
-			for _, s := range tc.writes {
-				if n, err := w.Write([]byte(s)); n != len(s) || err != nil {
-					t.Fatalf("Write(%q) = (%d, %v), want (%d, nil)", s, n, err, len(s))
-				}
-			}
-			if w.seen != tc.want {
-				t.Errorf("seen = %v, want %v", w.seen, tc.want)
-			}
-			if tc.want && w.tail != nil {
-				t.Errorf("tail = %q after seen, want nil (short-circuit)", w.tail)
-			}
+			checkOutOfPortsWriter(t, tc.writes, tc.want)
 		})
+	}
+}
+
+func checkOutOfPortsWriter(t *testing.T, writes []string, want bool) {
+	t.Helper()
+	w := &outOfPortsWriter{}
+	for _, s := range writes {
+		if n, err := w.Write([]byte(s)); n != len(s) || err != nil {
+			t.Fatalf("Write(%q) = (%d, %v), want (%d, nil)", s, n, err, len(s))
+		}
+	}
+	if w.seen != want {
+		t.Errorf("seen = %v, want %v", w.seen, want)
+	}
+	if want && w.tail != nil {
+		t.Errorf("tail = %q after seen, want nil (short-circuit)", w.tail)
 	}
 }
 

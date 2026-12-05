@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -91,59 +92,28 @@ only:
 		t.Fatalf("Load: %v", err)
 	}
 
-	if cfg.Workers != 4 {
-		t.Errorf("Workers=%d, want 4", cfg.Workers)
-	}
-	if cfg.TestCPU != 2 {
-		t.Errorf("TestCPU=%d, want 2", cfg.TestCPU)
-	}
-	if cfg.TimeoutCoefficient != 20 {
-		t.Errorf("TimeoutCoefficient=%d, want 20", cfg.TimeoutCoefficient)
-	}
-	if cfg.TimeoutMargin != 4.5 {
-		t.Errorf("TimeoutMargin=%v, want 4.5", cfg.TimeoutMargin)
-	}
-	if cfg.TimeoutMin != 5*time.Second {
-		t.Errorf("TimeoutMin=%v, want 5s", cfg.TimeoutMin)
-	}
-	if cfg.AdaptiveTimeout {
-		t.Error("AdaptiveTimeout should be false")
-	}
-	if !cfg.DetectEquivalent {
-		t.Error("DetectEquivalent should be true")
-	}
-	if !cfg.Integration {
-		t.Error("Integration should be true")
-	}
-	if cfg.MemoryCap != "4GiB" {
-		t.Errorf("MemoryCap=%q, want 4GiB", cfg.MemoryCap)
-	}
-	if cfg.CoverPkg != "./pkg/..." {
-		t.Errorf("CoverPkg=%q, want %q", cfg.CoverPkg, "./pkg/...")
-	}
-	if cfg.Tags != "integration,debug" {
-		t.Errorf("Tags=%q, want integration,debug", cfg.Tags)
-	}
-	if cfg.TestFlags != "-rapid.checks=20 -short" {
-		t.Errorf("TestFlags=%q, want %q", cfg.TestFlags, "-rapid.checks=20 -short")
-	}
-	if cfg.Output != "report.json" {
-		t.Errorf("Output=%q, want %q", cfg.Output, "report.json")
-	}
-	if !cfg.DryRun {
-		t.Error("DryRun should be true")
-	}
-	if !cfg.Verbose {
-		t.Error("Verbose should be true")
-	}
-	if !cfg.Quiet {
-		t.Error("Quiet should be true")
-	}
-	if !slices.Equal(cfg.Disable, []string{"BRANCH_IF"}) {
-		t.Errorf("Disable=%v, want [BRANCH_IF]", cfg.Disable)
-	}
-	if !slices.Equal(cfg.Only, []string{"ARITHMETIC_BASE"}) {
-		t.Errorf("Only=%v, want [ARITHMETIC_BASE]", cfg.Only)
+	want := Default()
+	want.Workers = 4
+	want.TestCPU = 2
+	want.TimeoutCoefficient = 20
+	want.TimeoutMargin = 4.5
+	want.TimeoutMin = 5 * time.Second
+	want.AdaptiveTimeout = false
+	want.DetectEquivalent = true
+	want.Integration = true
+	want.MemoryCap = "4GiB"
+	want.CoverPkg = "./pkg/..."
+	want.Tags = "integration,debug"
+	want.TestFlags = "-rapid.checks=20 -short"
+	want.Output = "report.json"
+	want.DryRun = true
+	want.Verbose = true
+	want.Quiet = true
+	want.Disable = []string{"BRANCH_IF"}
+	want.Only = []string{"ARITHMETIC_BASE"}
+
+	if !reflect.DeepEqual(cfg, want) {
+		t.Errorf("Load() =\n%+v\nwant:\n%+v", cfg, want)
 	}
 }
 

@@ -998,7 +998,7 @@ func TestBinArgsCache(t *testing.T) {
 	t.Cleanup(func() { testBinaryArgsFunc = orig })
 	var pkgs []string
 	fail := true
-	testBinaryArgsFunc = func(_ context.Context, _, pkg, _ string, _ []string) ([]string, error) {
+	testBinaryArgsFunc = func(_ context.Context, _, _, pkg, _ string, _ []string) ([]string, error) {
 		pkgs = append(pkgs, pkg)
 		if fail {
 			return nil, errors.New("boom")
@@ -1006,12 +1006,12 @@ func TestBinArgsCache(t *testing.T) {
 		return []string{"-test.paniconexit0"}, nil
 	}
 	c := &binArgsCache{}
-	if _, err := c.get(context.Background(), ".", "m/a", "", nil); err == nil {
+	if _, err := c.get(context.Background(), ".", "", "m/a", "", nil); err == nil {
 		t.Fatal("first get: want the read's error")
 	}
 	fail = false
 	for _, pkg := range []string{"m/b", "m/c"} {
-		got, err := c.get(context.Background(), ".", pkg, "", nil)
+		got, err := c.get(context.Background(), ".", "", pkg, "", nil)
 		if err != nil || !slices.Equal(got, []string{"-test.paniconexit0"}) {
 			t.Errorf("get(%s) = (%q, %v), want the read arguments", pkg, got, err)
 		}

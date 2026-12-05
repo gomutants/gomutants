@@ -73,30 +73,32 @@ func readBuildMeta() buildMeta {
 	if !ok {
 		return m
 	}
-	if m.version == devVersion {
-		if v := info.Main.Version; v != "" && v != "(devel)" {
-			// Module versions carry a leading "v" (v0.4.0) while
-			// ldflags-injected versions don't (goreleaser's {{.Version}}
-			// strips it); trim so formatVersion's "v%s" doesn't print "vv".
-			m.version = strings.TrimPrefix(v, "v")
-		}
+	if v := info.Main.Version; m.version == devVersion && v != "" && v != "(devel)" {
+		// Module versions carry a leading "v" (v0.4.0) while
+		// ldflags-injected versions don't (goreleaser's {{.Version}}
+		// strips it); trim so formatVersion's "v%s" doesn't print "vv".
+		m.version = strings.TrimPrefix(v, "v")
 	}
 	for _, s := range info.Settings {
-		switch s.Key {
-		case "vcs.revision":
-			m.vcsRev = s.Value
-			if m.commit == devCommit && s.Value != "" {
-				m.commit = s.Value
-			}
-		case "vcs.time":
-			if m.buildDate == devBuildDate && s.Value != "" {
-				m.buildDate = s.Value
-			}
-		case "vcs.modified":
-			m.vcsDirty = s.Value == "true"
-		}
+		applyVCSSetting(&m, s)
 	}
 	return m
+}
+
+func applyVCSSetting(m *buildMeta, s debug.BuildSetting) {
+	switch s.Key {
+	case "vcs.revision":
+		m.vcsRev = s.Value
+		if m.commit == devCommit && s.Value != "" {
+			m.commit = s.Value
+		}
+	case "vcs.time":
+		if m.buildDate == devBuildDate && s.Value != "" {
+			m.buildDate = s.Value
+		}
+	case "vcs.modified":
+		m.vcsDirty = s.Value == "true"
+	}
 }
 
 func effectiveVersion() string { return readBuildMeta().version }
