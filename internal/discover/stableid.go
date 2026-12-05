@@ -54,17 +54,7 @@ func funcSpans(fset *token.FileSet, f *ast.File) []funcSpan {
 const anchorRepeatSep = "~"
 
 // anchorName renders the anchor for the occurrence'th declaration sharing
-// name in a file. The first occurrence keeps the bare name: only files that
-// actually repeat a name pay the suffix, which keeps IDs unchanged for the
-// overwhelmingly common case of every declaration being uniquely named.
-//
-// Occurrences are counted in source order, so inserting a new `func init()`
-// above the existing ones shifts their suffixes and gives the newcomer the
-// bare anchor — the old IDs then resolve to a different declaration. Any
-// disambiguator derived from source order has that property; the
-// alternatives (hashing the body, say) instead churn an unedited
-// declaration's own IDs, which is the worse trade. Documented in README.md
-// under the list of edits that change an ID.
+// name in a file. The first occurrence keeps the bare name.
 func anchorName(name string, occurrence int) string {
 	if occurrence == 1 {
 		return name
@@ -73,8 +63,7 @@ func anchorName(name string, occurrence int) string {
 }
 
 // funcName renders a declaration's anchor name: "Run" for a plain
-// function, "(*Runner).Run" or "(Runner).Run" for a method. Including the
-// receiver keeps same-named methods on different types in one file apart.
+// function, "(*Runner).Run" or "(Runner).Run" for a method.
 func funcName(fn *ast.FuncDecl) string {
 	if fn.Recv == nil || len(fn.Recv.List) == 0 {
 		return fn.Name.Name
@@ -84,15 +73,11 @@ func funcName(fn *ast.FuncDecl) string {
 
 // receiverType renders a receiver's type as it appears in source, minus
 // any type parameters and any parentheses: `*Runner` → "*Runner",
-// `Stack[T]` → "Stack", `(T)` → "T". An unrecognized shape yields "", so
-// the anchor degrades to "().M": the receiver is lost, but the method name
-// still separates the declaration from its neighbours.
+// `Stack[T]` → "Stack", `(T)` → "T". An unrecognized shape yields "".
 func receiverType(expr ast.Expr) string {
-	switch t := expr.(type) {
+	switch t := ast.Unparen(expr).(type) {
 	case *ast.StarExpr:
 		return "*" + receiverType(t.X)
-	case *ast.ParenExpr: // Legal but rare: func (x (T)) M().
-		return receiverType(t.X)
 	case *ast.IndexExpr: // Generic receiver: Stack[T].
 		return receiverType(t.X)
 	case *ast.IndexListExpr: // Generic receiver: Pair[K, V].
@@ -105,12 +90,8 @@ func receiverType(expr ast.Expr) string {
 }
 
 // anchorFor returns the name of the function containing offset, or "" when
-// the offset falls outside every span — package-level var and const
-// initializers are the usual case. spans must be in source order, which is
-// what funcSpans returns.
+// the offset falls outside every span (package-level var/const initializers).
 func anchorFor(spans []funcSpan, offset int) string {
-	// Index of the first span starting after offset; the candidate span is
-	// therefore the one before it.
 	i := sort.Search(len(spans), func(i int) bool {
 		return spans[i].start > offset
 	})
@@ -138,50 +119,22 @@ func stableID(k ordinalKey, ordinal int) string {
 	return fmt.Sprintf("%s:%s:%s#%d", k.file, k.anchor, k.typ, ordinal)
 }
 
-// stableIDFile renders the file segment of a stable ID: absPath relative to
-// the module root, always slash-separated so an ID minted on Windows matches
-// one minted on Linux.
-//
-// This is deliberately not mutator.Mutant.RelFile. RelFile strips the
-// longest common import-path prefix of the packages in the run, so it is a
-// function of the package arguments rather than of the source: the same
-// mutant would be "a.go:F:T#1" under `gomutants ./internal/a/` and
-// "internal/a/a.go:F:T#1" under `gomutants ./...`, and adding a new
-// top-level package would renumber every ID in a whole-repo report. Anchoring
-// to the module root keeps one mutant's ID the same under every scope.
-//
-// A path outside moduleRoot still has a relative form — "../other/a.go" —
-// and keeps it. Only a pair filepath.Rel cannot relate at all, such as an
-// empty moduleRoot against an absolute path, falls back to absPath, which
-// keeps the ID unique within the report; that uniqueness is what the
-// ordinal counter depends on.
-func stableIDFile(absPath, moduleRoot string) string {
-	rel, err := filepath.Rel(moduleRoot, absPath)
-	if err != nil {
-		return filepath.ToSlash(absPath)
-	}
-	return filepath.ToSlash(rel)
-}
-
 // ScopeToStableID narrows pkgs to the source files that could hold a
 // mutant FilterByStableID would match against id, so a caller resolving one
-// id need not parse the whole run. A file qualifies when its ID segment F
-// and id agree up to the shorter of the two: id is a prefix of "F:" (it
-// stops inside the file segment), or "F:" is a prefix of id (it goes on to
-// name something inside F). Every StableID in F starts with "F:", so no
-// other file can match.
+// id need not parse the whole run.
 //
 // Every package is kept, emptied when none of its files qualify, and only
 // GoFiles is narrowed: Discover derives RelFile from the set of import
-// paths, and stable-ID ordinals are counted per file, so a mutant found
-// over the narrowed packages is identical to the one the full set yields.
+// paths (longestCommonPrefix), and stable-ID ordinals are counted per file,
+// so a mutant found over the narrowed packages is identical to the one the
+// full set yields.
 func ScopeToStableID(pkgs []Package, id, moduleRoot string) []Package {
 	scoped := make([]Package, len(pkgs))
 	for i, pkg := range pkgs {
 		scoped[i] = pkg
 		scoped[i].GoFiles = nil
 		for _, name := range pkg.GoFiles {
-			seg := stableIDFile(filepath.Join(pkg.Dir, name), moduleRoot) + ":"
+			seg := relSlashPath(moduleRoot, filepath.Join(pkg.Dir, name)) + ":"
 			if strings.HasPrefix(seg, id) || strings.HasPrefix(id, seg) {
 				scoped[i].GoFiles = append(scoped[i].GoFiles, name)
 			}
@@ -191,35 +144,20 @@ func ScopeToStableID(pkgs []Package, id, moduleRoot string) []Package {
 }
 
 // maxAmbiguousListed caps how many candidate IDs an ambiguity error
-// spells out. Enough to pick from, short enough to stay readable when a
-// one-character prefix matches a whole package.
+// spells out.
 const maxAmbiguousListed = 5
 
 // FilterByStableID narrows mutants to the single one identified by id,
 // which is the `id` field of a JSON report entry.
 //
 // An exact StableID match wins outright; only when there is none is id
-// treated as a prefix, and then it must match exactly one mutant. The
-// precedence is load-bearing rather than a convenience: "#1" is a literal
-// prefix of "#10", so prefix-only matching would report the most ordinary
-// case — a function's first mutant of some type — as ambiguous.
-//
-// Both failure modes are errors because both mean the run cannot do what
-// was asked, but they carry different messages: an unknown id is usually
-// a scoping mistake, while an ambiguous one just needs more characters.
-//
-// mutants is expected to be what Discover found over ScopeToStableID(pkgs,
-// id), and the no-match message counts it as that: the mutants in the
-// files the id's path could name, not every mutant of the run.
+// treated as a prefix, and then it must match exactly one mutant.
 func FilterByStableID(mutants []mutator.Mutant, id string) ([]mutator.Mutant, error) {
+	var matches []mutator.Mutant
 	for _, m := range mutants {
 		if m.StableID == id {
 			return []mutator.Mutant{m}, nil
 		}
-	}
-
-	var matches []mutator.Mutant
-	for _, m := range mutants {
 		if strings.HasPrefix(m.StableID, id) {
 			matches = append(matches, m)
 		}
@@ -243,15 +181,15 @@ func FilterByStableID(mutants []mutator.Mutant, id string) ([]mutator.Mutant, er
 // indented id per line, truncated to maxAmbiguousListed.
 func formatCandidates(matches []mutator.Mutant) string {
 	var b strings.Builder
-	for i, m := range matches {
+	shown := matches[:min(len(matches), maxAmbiguousListed)]
+	for i, m := range shown {
 		if i > 0 {
-			b.WriteString("\n")
-		}
-		if i == maxAmbiguousListed {
-			fmt.Fprintf(&b, "  ... and %d more", len(matches)-maxAmbiguousListed)
-			break
+			b.WriteByte('\n')
 		}
 		fmt.Fprintf(&b, "  %s", m.StableID)
+	}
+	if extra := len(matches) - len(shown); extra > 0 {
+		fmt.Fprintf(&b, "\n  ... and %d more", extra)
 	}
 	return b.String()
 }

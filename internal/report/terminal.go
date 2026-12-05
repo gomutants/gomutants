@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -99,6 +98,17 @@ func (t *Terminal) Info(format string, args ...any) {
 	fmt.Fprintf(t.w, format+"\n", args...)
 }
 
+// BeginProgress resets progress tracking for a new run of total mutants so one
+// Terminal can handle earlier phase lines, the live progress bar, and the summary.
+func (t *Terminal) BeginProgress(total int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.total = total
+	t.done = 0
+	t.start = time.Now()
+	t.progressEnded = false
+}
+
 // StartHeartbeat begins painting an idle progress line every
 // heartbeatInterval so the user sees forward motion while workers
 // compile the first per-package test binary (no OnResult fires until
@@ -162,7 +172,7 @@ func (t *Terminal) paintIdleLine() {
 		return
 	}
 	elapsed := time.Since(t.start).Round(time.Second)
-	fmt.Fprintf(t.w, "\rTesting mutants [%s] 0/%d  0%%  %s  (compiling)", strings.Repeat(" ", barWidth), t.total, elapsed)
+	fmt.Fprint(t.w, renderProgressLine(0, t.total, elapsed, "  (compiling)"))
 }
 
 // StopHeartbeat halts the heartbeat goroutine (if any) and clears its
@@ -217,22 +227,27 @@ func (t *Terminal) OnResult(m mutator.Mutant) {
 
 	if t.isTTY {
 		elapsed := time.Since(t.start).Round(time.Second)
-		pctDone := 0
-		filled := 0
-		if t.total > 0 {
-			pctDone = t.done * 100 / t.total
-			filled = barWidth * t.done / t.total
-		}
-		var bar [barWidth]byte
-		for i := range barWidth {
-			if i < filled {
-				bar[i] = '='
-			} else {
-				bar[i] = ' '
-			}
-		}
-		fmt.Fprintf(t.w, "\rTesting mutants [%s] %d/%d  %d%%  %s", bar[:], t.done, t.total, pctDone, elapsed)
+		fmt.Fprint(t.w, renderProgressLine(t.done, t.total, elapsed, ""))
 	}
+}
+
+// renderProgressLine formats one TTY progress-bar frame, shared by the live
+// OnResult bar and the idle heartbeat placeholder so they stay aligned.
+func renderProgressLine(done, total int, elapsed time.Duration, suffix string) string {
+	var pctDone, filled int
+	if total > 0 {
+		pctDone = done * 100 / total
+		filled = barWidth * done / total
+	}
+	var bar [barWidth]byte
+	for i := range barWidth {
+		if i < filled {
+			bar[i] = '='
+		} else {
+			bar[i] = ' '
+		}
+	}
+	return fmt.Sprintf("\rTesting mutants [%s] %d/%d  %d%%  %s%s", bar[:], done, total, pctDone, elapsed, suffix)
 }
 
 // FinishProgress ends the TTY progress-bar line with a newline, once.

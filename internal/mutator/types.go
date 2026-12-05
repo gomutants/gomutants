@@ -1,6 +1,9 @@
 package mutator
 
-import "time"
+import (
+	"cmp"
+	"time"
+)
 
 type MutantStatus int
 
@@ -123,4 +126,14 @@ type Mutant struct {
 	// FromCache; report.Generate counts it. The cache keeps it, so a hit
 	// counts as the run that tested the mutant did.
 	Rechecked bool
+}
+
+// CompareMutant orders mutants by (Pkg, File, StartOffset) so consecutive
+// work items target the same package and file, maximizing Go build-cache reuse.
+func CompareMutant(a, b Mutant) int {
+	return cmp.Or(
+		cmp.Compare(a.Pkg, b.Pkg),
+		cmp.Compare(a.File, b.File),
+		cmp.Compare(a.StartOffset, b.StartOffset),
+	)
 }

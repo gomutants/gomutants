@@ -60,23 +60,39 @@ type strykerPosition struct {
 	Column int `json:"column"`
 }
 
-// WriteStryker writes a Stryker v2 mutation-testing report to path. mutants
-// must reference real source files on disk (Mutant.File absolute paths) so the
-// emitter can read source and resolve byte offsets to line/column positions.
+// EncodeStryker builds and JSON-encodes a Stryker v2 mutation-testing report.
+// mutants must reference real source files on disk (Mutant.File absolute paths)
+// so the emitter can read source and resolve byte offsets to line/column
+// positions. frameworkVersion is recorded under .framework.version.
 //
-// frameworkVersion is recorded under .framework.version; pass the running
-// gomutants version.
-func WriteStryker(path string, mutants []mutator.Mutant, projectDir, frameworkVersion string) error {
+// Callers writing both Stryker JSON and HTML call EncodeStryker once and pass
+// the bytes to WriteStrykerBytes and WriteHTMLBytes to avoid reading sources
+// and marshaling twice.
+func EncodeStryker(mutants []mutator.Mutant, projectDir, frameworkVersion string) ([]byte, error) {
 	rep, err := buildStrykerReport(mutants, projectDir, frameworkVersion)
+	if err != nil {
+		return nil, err
+	}
+	return marshalJSON(rep)
+}
+
+// WriteStrykerBytes writes pre-encoded Stryker v2 JSON to path, creating
+// parent directories as needed.
+func WriteStrykerBytes(path string, data []byte) error {
+	return writeFile(path, data)
+}
+
+// WriteStryker writes a Stryker v2 mutation-testing report to path.
+func WriteStryker(path string, mutants []mutator.Mutant, projectDir, frameworkVersion string) error {
+	data, err := EncodeStryker(mutants, projectDir, frameworkVersion)
 	if err != nil {
 		return err
 	}
-	return writeJSONFile(path, rep)
+	return WriteStrykerBytes(path, data)
 }
 
 // buildStrykerReport constructs the in-memory Stryker v2 report from the
-// mutant list. Shared by WriteStryker (marshal + write JSON) and WriteHTML
-// (marshal + inject into the HTML viewer template).
+// mutant list.
 func buildStrykerReport(mutants []mutator.Mutant, projectDir, frameworkVersion string) (strykerReport, error) {
 	files := make(map[string]strykerFileResult)
 	// Cache a per-file index so each file is read once and offset->line/col

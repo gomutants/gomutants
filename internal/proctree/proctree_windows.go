@@ -2,12 +2,25 @@
 
 package proctree
 
-import "os/exec"
+import (
+	"os/exec"
+	"syscall"
+)
 
-// killTreeOnCancel leaves cmd as it is: Windows has no process group to
-// kill, so cancellation kills cmd alone, exec's default. The WaitDelay
-// Bound sets still bounds a wait on output held open by a process cmd
-// started.
-func killTreeOnCancel(*exec.Cmd) {
-	// Intentionally empty: see above.
+// killTreeOnCancel isolates cmd into a new Windows process group so parent
+// console-control events don't tear it down prematurely. Cancellation kills
+// cmd alone (exec's default); WaitDelay still bounds pipe drain.
+func killTreeOnCancel(cmd *exec.Cmd) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= syscall.CREATE_NEW_PROCESS_GROUP
+}
+
+// Kill terminates cmd directly on Windows.
+func Kill(cmd *exec.Cmd) error {
+	if cmd.Process == nil {
+		return nil
+	}
+	return cmd.Process.Kill()
 }

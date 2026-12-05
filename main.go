@@ -22,13 +22,14 @@ import (
 	"github.com/gomutants/gomutants/internal/config"
 	"github.com/gomutants/gomutants/internal/coverage"
 	"github.com/gomutants/gomutants/internal/discover"
+	"github.com/gomutants/gomutants/internal/gotest"
 	"github.com/gomutants/gomutants/internal/mutator"
 	"github.com/gomutants/gomutants/internal/report"
 	"github.com/gomutants/gomutants/internal/runner"
 )
 
-// Sentinel defaults; the effective* helpers upgrade these from build
-// info when the corresponding ldflag wasn't injected.
+// Sentinel defaults; readBuildMeta upgrades these from build info when the
+// corresponding ldflag wasn't injected.
 const (
 	devVersion   = "dev"
 	devCommit    = "none"
@@ -50,67 +51,64 @@ var (
 	buildDate = devBuildDate
 )
 
-// effectiveVersion returns the user-visible version. Ldflags-injected
-// builds win; otherwise we try Main.Version from build info (set by
-// `go install module@vX.Y.Z`); otherwise devVersion.
-func effectiveVersion() string {
-	if version != devVersion {
-		return version
-	}
-	if info, ok := debug.ReadBuildInfo(); ok {
-		if v := info.Main.Version; v != "" && v != "(devel)" {
-			// Module versions carry a leading "v" (v0.4.0) while
-			// ldflags-injected versions don't (goreleaser's {{.Version}}
-			// strips it); trim so formatVersion's "v%s" doesn't print "vv".
-			return strings.TrimPrefix(v, "v")
-		}
-	}
-	return version
+type buildMeta struct {
+	version   string
+	commit    string
+	buildDate string
+	vcsRev    string
+	vcsDirty  bool
 }
 
-// effectiveCommit returns the source commit. Ldflags win; otherwise
-// vcs.revision from build info (populated for `go build` from a git
-// tree, but not for `go install module@vX.Y.Z`); otherwise devCommit.
-func effectiveCommit() string {
-	if commit != devCommit {
-		return commit
+// readBuildMeta resolves the binary's version, commit, build date, and VCS
+// metadata in a single debug.ReadBuildInfo() pass. Ldflags-injected values win
+// over build info; Main.Version (set by `go install module@vX.Y.Z`) upgrades
+// devVersion, and vcs.revision/vcs.time upgrade devCommit/devBuildDate.
+func readBuildMeta() buildMeta {
+	m := buildMeta{
+		version:   version,
+		commit:    commit,
+		buildDate: buildDate,
 	}
-	if v := vcsSetting("vcs.revision"); v != "" {
-		return v
-	}
-	return commit
-}
-
-// effectiveBuildDate returns the build date. Ldflags win; otherwise
-// vcs.time from build info; otherwise devBuildDate.
-func effectiveBuildDate() string {
-	if buildDate != devBuildDate {
-		return buildDate
-	}
-	if v := vcsSetting("vcs.time"); v != "" {
-		return v
-	}
-	return buildDate
-}
-
-func vcsSetting(key string) string {
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
-		return ""
+		return m
+	}
+	if v := info.Main.Version; m.version == devVersion && v != "" && v != "(devel)" {
+		// Module versions carry a leading "v" (v0.4.0) while
+		// ldflags-injected versions don't (goreleaser's {{.Version}}
+		// strips it); trim so formatVersion's "v%s" doesn't print "vv".
+		m.version = strings.TrimPrefix(v, "v")
 	}
 	for _, s := range info.Settings {
-		if s.Key == key {
-			return s.Value
-		}
+		applyVCSSetting(&m, s)
 	}
-	return ""
+	return m
 }
+
+func applyVCSSetting(m *buildMeta, s debug.BuildSetting) {
+	switch s.Key {
+	case "vcs.revision":
+		m.vcsRev = s.Value
+		if m.commit == devCommit && s.Value != "" {
+			m.commit = s.Value
+		}
+	case "vcs.time":
+		if m.buildDate == devBuildDate && s.Value != "" {
+			m.buildDate = s.Value
+		}
+	case "vcs.modified":
+		m.vcsDirty = s.Value == "true"
+	}
+}
+
+func effectiveVersion() string { return readBuildMeta().version }
 
 // formatVersion renders the rich `--version` line: name + version,
 // then commit and build date when known.
 func formatVersion() string {
+	m := readBuildMeta()
 	return fmt.Sprintf("gomutants v%s (commit: %s, built: %s)\n",
-		effectiveVersion(), effectiveCommit(), effectiveBuildDate())
+		m.version, m.commit, m.buildDate)
 }
 
 // writeMutatorCatalog renders one greppable line per registered mutator. The
@@ -135,39 +133,22 @@ func writeMutatorCatalog(w io.Writer, entries []mutator.CatalogEntry) error {
 // against the same constant version string would produce silent stale
 // skips for each other (or for themselves across rebuilds).
 //
-// Format: "<version>" for clean release builds; "<version>+<short>"
-// for committed dev builds; "<version>+<short>.dirty" when the working
-// tree has uncommitted changes; "<version>+nobuildinfo" when build
-// info is unavailable (e.g. `go run`). Computed once via sync.Once
-// would be overkill — this runs exactly twice per process at most
-// (startup + cache integration).
+// Format: "<version>+<short>" for committed builds; "<version>+<short>.dirty"
+// when the working tree has uncommitted changes; "<version>+nobuildinfo" when
+// VCS build info is unavailable (e.g. `go run`).
 func cacheToolVersion() string {
-	v := effectiveVersion()
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return v + "+nobuildinfo"
+	m := readBuildMeta()
+	if m.vcsRev == "" {
+		return m.version + "+nobuildinfo"
 	}
-	var rev string
-	var modified bool
-	for _, s := range info.Settings {
-		switch s.Key {
-		case "vcs.revision":
-			rev = s.Value
-		case "vcs.modified":
-			modified = s.Value == "true"
-		}
-	}
-	if rev == "" {
-		return v + "+nobuildinfo"
-	}
-	short := rev
+	short := m.vcsRev
 	if len(short) > 12 {
 		short = short[:12]
 	}
-	if modified {
-		return v + "+" + short + ".dirty"
+	if m.vcsDirty {
+		return m.version + "+" + short + ".dirty"
 	}
-	return v + "+" + short
+	return m.version + "+" + short
 }
 
 func main() {
@@ -215,15 +196,10 @@ var stdout io.Writer = os.Stdout
 // stderr is the writer for warnings. Tests swap this to capture output.
 var stderr io.Writer = os.Stderr
 
-// buildTestMapFunc is the per-test coverage map builder. Swappable so
-// tests can drive the warning/skip path without engineering a real
-// coverage-map failure.
-var buildTestMapFunc = coverage.BuildTestMap
-
-// runCoverageFunc / measureBaselineFunc / parseProfileFunc / preReadFilesFunc
-// indirect through swappable variables so tests can selectively fail
-// individual pipeline steps and lock down each err-return wrap.
+// Pipeline function seams, swappable so tests can selectively fail
+// individual steps and lock down each error-handling path.
 var (
+	buildTestMapFunc    = coverage.BuildTestMap
 	runCoverageFunc     = runner.RunCoverage
 	measureBaselineFunc = runner.MeasureBaseline
 	parseBytesFunc      = coverage.ParseBytes
@@ -235,7 +211,7 @@ var (
 	resolveCoverPkgFunc = discover.ResolvePackages
 	resolveDepsFunc     = discover.ResolveDeps
 	goVersionFunc       = runGoVersion
-	goRootFunc          = coverage.GOROOT
+	goRootFunc          = gotest.GOROOT
 )
 
 // phaseDurationDisplay rounds a duration to 100ms precision for display
@@ -324,11 +300,11 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 
+	mr.applyCache()
+
 	if err := mr.buildTestMap(ctx); err != nil {
 		return err
 	}
-
-	mr.applyCache()
 
 	mr.runMutants(ctx)
 	// An interrupt during the mutant or equivalence phase leaves mutants
@@ -418,15 +394,14 @@ func runGoVersion(ctx context.Context) string {
 // floor), and the mutants that fall back to the ceiling would get less
 // time than the floor promises every mutant.
 func timeoutPolicyFor(cfg *config.Config, global time.Duration) runner.TimeoutPolicy {
-	adaptive := cfg.AdaptiveTimeoutEnabled()
-	if adaptive {
+	if cfg.AdaptiveTimeout {
 		global = max(global, cfg.TimeoutMin)
 	}
 	return runner.TimeoutPolicy{
 		Global:   global,
 		Margin:   cfg.TimeoutMargin,
 		Min:      cfg.TimeoutMin,
-		Adaptive: adaptive,
+		Adaptive: cfg.AdaptiveTimeout,
 	}
 }
 
@@ -451,8 +426,25 @@ var managedTestFlags = map[string]string{
 	"timeout": "the per-mutant deadline is computed by gomutants; see --timeout-coefficient, --timeout-margin, and --timeout-min",
 }
 
+// flagName extracts the flag name from one `go test` argv fragment:
+// leading dashes and any `=value` suffix stripped, plus the `test.`
+// prefix `go test` accepts as an alias for its own flags (`-test.run` and
+// `-run` are the same flag by the time the test binary parses them, and
+// the aliased spelling wins where both appear). hasTestPrefix reports
+// whether that `test.` prefix was present; ok is false for a field that
+// isn't a flag at all — a value sitting in its own field, as in
+// `-gcflags all=-N`.
+func flagName(field string) (name string, hasTestPrefix, ok bool) {
+	if !strings.HasPrefix(field, "-") {
+		return "", false, false
+	}
+	spelled, _, _ := strings.Cut(strings.TrimLeft(field, "-"), "=")
+	name, hasTestPrefix = strings.CutPrefix(spelled, "test.")
+	return name, hasTestPrefix, true
+}
+
 // checkTestFlags rejects --test-flags entries that collide with a flag
-// gomutants manages. Matching is on the flag name via config.FlagName, so
+// gomutants manages. Matching is on the flag name via flagName, so
 // `-overlay=x`, `-overlay x`, `--overlay`, and the `-test.`-prefixed
 // spelling are all caught, while a non-flag field never matches.
 //
@@ -484,17 +476,14 @@ func checkTestFlags(flags []string) error {
 			afterArgs = true
 			continue
 		}
-		if afterArgs {
-			spelled, _, _ := strings.Cut(strings.TrimLeft(f, "-"), "=")
-			if !strings.HasPrefix(spelled, "test.") {
-				continue
-			}
-		}
-		// FlagName yields "" for a field that isn't a flag at all (a
+		// flagName yields "" for a field that isn't a flag at all (a
 		// detached value, as in `-gcflags all=-N`), and "" is never a
 		// managed name — so a value that happens to spell one can't trip
 		// the check, with no separate skip branch to keep in sync.
-		name, _ := config.FlagName(f)
+		name, hasTestPrefix, _ := flagName(f)
+		if afterArgs && !hasTestPrefix {
+			continue
+		}
 		if reason, ok := managedTestFlags[name]; ok {
 			// Echo the spelling the user typed, not the canonical name:
 			// being told "-run is managed" after passing `-test.run` reads
@@ -581,25 +570,28 @@ func dirsOfPackages(pkgs []discover.Package) []string {
 	return dirs
 }
 
-// suiteDirs returns the directory of each package suite in tm's scope (see
-// coverage.TestMap.Suites); a nil map has none.
-func suiteDirs(tm *coverage.TestMap) []string {
-	var dirs []string
-	for _, p := range tm.Suites() {
-		dirs = append(dirs, p.Dir)
+// foreignSuitesByPkg inverts testDeps over rDirs: for each package directory,
+// it returns the other directories in rDirs whose tests depend on it.
+func foreignSuitesByPkg(rDirs []string, testDeps map[string][]string) map[string][]string {
+	suites := make(map[string][]string)
+	seen := make(map[string]bool, len(rDirs))
+	for _, suiteDir := range rDirs {
+		if seen[suiteDir] {
+			continue
+		}
+		seen[suiteDir] = true
+		for _, depDir := range testDeps[suiteDir] {
+			if depDir != suiteDir {
+				suites[depDir] = append(suites[depDir], suiteDir)
+			}
+		}
 	}
-	return dirs
+	return suites
 }
 
 // embedFilesByDir maps each package's directory to the dir-relative paths
-// its production //go:embed directives resolved to, for cache.Hasher's
-// pkg_hash. Packages that embed nothing are left out of the map entirely —
-// an absent directory and one mapped to an empty list hash identically, and
-// the sparse map is the smaller thing to carry.
-//
-// Two packages never share a directory, so a plain assignment is enough;
-// the map is keyed by directory rather than import path because that is
-// what HashPkgFiles is called with.
+// its production //go:embed directives resolved to, for cache.Deps.EmbedFiles.
+// Packages that embed nothing are omitted.
 func embedFilesByDir(pkgs []discover.Package) map[string][]string {
 	embeds := make(map[string][]string)
 	for _, p := range pkgs {
@@ -610,52 +602,14 @@ func embedFilesByDir(pkgs []discover.Package) map[string][]string {
 	return embeds
 }
 
-// testFilesResolver returns the cache's resolver from a mutant to the test
-// files its verdict depends on: every _test.go in the mutant's own package,
-// plus the files declaring the tests the coverage map attributes to this
-// mutant (which -coverpkg can place in another package). The local half is
-// unconditional rather than a fallback because a package-level test helper
-// declares no test entry point, so no coverage-derived name resolves to
-// it — see CoveringFiles. A nil coverage map just means there are no names
-// to add.
-//
-// crossPkg tells CoveringFiles whether a covering test resolving to a
-// foreign directory can be a real cross-package dependency or is just two
-// packages declaring the same test name. It takes an instrumentation scope
-// wider than the package under test — --integration, or an explicit
-// --coverpkg — for a test outside the mutant's package to record coverage
-// on it at all; without one, TestsFor's package-agnostic names are the
-// only way a foreign directory can turn up, and expanding on them would
-// fold unrelated packages' sources into tests_hash.
-func testFilesResolver(testIndex *cache.TestIndex, testMap *coverage.TestMap, crossPkg bool) cache.TestFilesForFn {
-	return func(m mutator.Mutant) []string {
-		var names []string
-		if testMap != nil {
-			names = testMap.TestsFor(m.CoverageFile, m.Line)
-		}
-		dir := filepath.Dir(m.File)
-		files := testIndex.CoveringFiles(dir, names, crossPkg)
-		// A survivor is re-checked against every package suite that can
-		// kill it, so every file of them decides the verdict. The own
-		// package is skipped for the reason CoveringFiles skips it: its
-		// sources are already the production dimension.
-		for _, p := range testMap.SuitePkgs(m.Pkg) {
-			if p.Dir != dir {
-				files = append(files, testIndex.PackageFiles(p.Dir)...)
-			}
-		}
-		return files
-	}
-}
-
 // pendingLines returns the positions of the mutants still to be tested, in
 // the coverage map's key format: the lines whose groups of covering tests
 // the map checks pass together (see coverage.BuildOptions.Lines).
-func pendingLines(mutants []mutator.Mutant) map[string]bool {
-	lines := map[string]bool{}
+func pendingLines(mutants []mutator.Mutant) map[coverage.LinePos]bool {
+	lines := map[coverage.LinePos]bool{}
 	for _, m := range mutants {
 		if m.Status == mutator.StatusPending {
-			lines[coverage.LineKey(m.CoverageFile, m.Line)] = true
+			lines[coverage.LinePos{File: m.CoverageFile, Line: m.Line}] = true
 		}
 	}
 	return lines

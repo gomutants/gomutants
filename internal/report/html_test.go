@@ -239,3 +239,56 @@ func TestWriteHTML_EmbeddedJSONHandlesScriptInSource(t *testing.T) {
 		t.Errorf("source not preserved verbatim through HTML embedding")
 	}
 }
+
+// TestEncodeStryker_SharedAcrossStrykerAndHTML verifies the shared-buffer
+// pipeline path: encoding once and writing both Stryker JSON and HTML reads
+// each source file once and embeds identical report payloads.
+func TestEncodeStryker_SharedAcrossStrykerAndHTML(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "src.go")
+	if err := os.WriteFile(srcPath, []byte("package x\n"), 0o644); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	reads := 0
+	orig := readFile
+	t.Cleanup(func() { readFile = orig })
+	readFile = func(p string) ([]byte, error) {
+		reads++
+		return orig(p)
+	}
+
+	mutants := []mutator.Mutant{
+		{ID: 1, StableID: "src.go:f:ARITHMETIC_BASE#1", Type: mutator.ArithmeticBase, File: srcPath, RelFile: "src.go", Line: 1, Col: 1, Status: mutator.StatusKilled},
+	}
+	data, err := EncodeStryker(mutants, "/p", "0.1.0")
+	if err != nil {
+		t.Fatalf("EncodeStryker: %v", err)
+	}
+	strykerPath := filepath.Join(dir, "stryker.json")
+	htmlPath := filepath.Join(dir, "report.html")
+	if err := WriteStrykerBytes(strykerPath, data); err != nil {
+		t.Fatalf("WriteStrykerBytes: %v", err)
+	}
+	if err := WriteHTMLBytes(htmlPath, data); err != nil {
+		t.Fatalf("WriteHTMLBytes: %v", err)
+	}
+	if reads != 1 {
+		t.Errorf("source file read %d times, want 1", reads)
+	}
+	gotJSON, err := os.ReadFile(strykerPath)
+	if err != nil {
+		t.Fatalf("ReadFile stryker: %v", err)
+	}
+	if string(gotJSON) != string(data) {
+		t.Errorf("WriteStrykerBytes altered payload")
+	}
+	gotHTML, err := os.ReadFile(htmlPath)
+	if err != nil {
+		t.Fatalf("ReadFile html: %v", err)
+	}
+	rep := extractEmbeddedReport(t, string(gotHTML))
+	if len(rep.Files["src.go"].Mutants) != 1 || rep.Files["src.go"].Mutants[0].ID != "src.go:f:ARITHMETIC_BASE#1" {
+		t.Errorf("embedded HTML report mismatch: %+v", rep.Files)
+	}
+}

@@ -14,19 +14,18 @@ import (
 )
 
 // writeFixture writes src to a temp file under a fresh package dir and
-// runs Discover, returning the resulting mutants and the absolute path
-// to the source file. The package always contains exactly one .go file.
-func writeFixture(t *testing.T, src string) (mutants []mutator.Mutant, path string) {
+// runs Discover, returning the FileSet and full Result (mutants + parse cache).
+func writeFixture(t *testing.T, src string) (*token.FileSet, *Result) {
 	t.Helper()
 	dir := t.TempDir()
-	path = filepath.Join(dir, "src.go")
+	path := filepath.Join(dir, "src.go")
 	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	pkgs := []Package{{Dir: dir, ImportPath: "example.com/test", GoFiles: []string{"src.go"}}}
 	reg := mutator.NewRegistry()
 	fset := token.NewFileSet()
-	return Discover(fset, pkgs, reg.Mutators(), dir, "example.com/test").Mutants, path
+	return fset, Discover(fset, pkgs, reg.Mutators(), dir, nil)
 }
 
 // suppressedTypes returns the set of mutator types in suppressions.
@@ -213,26 +212,22 @@ func F(a, b int) int { return a + b }
 
 // gomutants:disable-next-line
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
+	fset, res := writeFixture(t, src)
 	var warn bytes.Buffer
-	kept, suppressed, err := filterByDirectives(fset, mutants, nil, &warn)
-	if err != nil {
-		t.Fatal(err)
-	}
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, &warn)
 	if len(suppressed) != 0 {
 		t.Errorf("expected no suppressions; got %d", len(suppressed))
 	}
-	if len(kept) != len(mutants) {
-		t.Errorf("expected all mutants to survive; got kept=%d in=%d", len(kept), len(mutants))
+	if len(kept) != len(res.Mutants) {
+		t.Errorf("expected all mutants to survive; got kept=%d in=%d", len(kept), len(res.Mutants))
 	}
 	if !strings.Contains(warn.String(), "no following code") {
 		t.Errorf("expected EOF warning; got %q", warn.String())
 	}
 }
 
-// TestFilterByDirectivesTo: same verdicts as the stderr variant, with the
-// warnings written to the given writer and nothing to stderr.
+// TestFilterByDirectivesTo checks both custom warn writer and nil
+// (defaulting to os.Stderr).
 func TestFilterByDirectivesTo(t *testing.T) {
 	src := `package p
 
@@ -240,10 +235,8 @@ func F(a, b int) int { return a + b } // gomutants:disable reason=unterminated"
 
 func G(a, b int) int { return a - b } // gomutants:disable ARITHMETIC_BASE
 `
-	mutants, _ := writeFixture(t, src)
+	fset, res := writeFixture(t, src)
 
-	// Point stderr at a file for the call: the warnings it must not
-	// print there would otherwise go straight to os.Stderr.
 	errFile, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
 	if err != nil {
 		t.Fatal(err)
@@ -252,21 +245,26 @@ func G(a, b int) int { return a - b } // gomutants:disable ARITHMETIC_BASE
 	origStderr := os.Stderr
 	os.Stderr = errFile
 	var warn bytes.Buffer
-	kept, suppressed, err := FilterByDirectivesTo(token.NewFileSet(), mutants, nil, &warn)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, &warn)
 	os.Stderr = origStderr
-	if err != nil {
-		t.Fatal(err)
-	}
 	if out, _ := os.ReadFile(errFile.Name()); len(out) > 0 {
-		t.Errorf("FilterByDirectivesTo wrote to stderr: %q", out)
+		t.Errorf("FilterByDirectives wrote to stderr when warn was provided: %q", out)
 	}
 	if !strings.Contains(warn.String(), "malformed reason=") {
 		t.Errorf("warnings = %q, want the malformed-reason warning", warn.String())
 	}
 
-	wantKept, wantSuppressed, err := filterByDirectives(token.NewFileSet(), mutants, nil, io.Discard)
+	// Nil warn writer must default to os.Stderr without panicking.
+	errFile2, err := os.Create(filepath.Join(t.TempDir(), "stderr2"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	defer errFile2.Close()
+	os.Stderr = errFile2
+	wantKept, wantSuppressed := FilterByDirectives(fset, res.Mutants, res.Files, nil)
+	os.Stderr = origStderr
+	if out, _ := os.ReadFile(errFile2.Name()); !strings.Contains(string(out), "malformed reason=") {
+		t.Errorf("nil warn writer should default to os.Stderr; got %q", out)
 	}
 	if len(kept) != len(wantKept) || len(suppressed) != len(wantSuppressed) || len(suppressed) == 0 {
 		t.Errorf("kept=%d suppressed=%d, want kept=%d suppressed=%d (>0)",
@@ -299,9 +297,9 @@ func F(a, b int) int {
 	return a + b // gomutants:disable ARITHMETIC_BASE reason="commutative"
 }
 `
-	mutants, _ := writeFixture(t, src)
+	fset, res := writeFixture(t, src)
 	hadArithmetic := false
-	for _, m := range mutants {
+	for _, m := range res.Mutants {
 		if m.Type == mutator.ArithmeticBase {
 			hadArithmetic = true
 		}
@@ -310,11 +308,7 @@ func F(a, b int) int {
 		t.Fatal("fixture didn't produce any ARITHMETIC_BASE mutant; check src")
 	}
 
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	if got := suppressedTypes(suppressed)[mutator.ArithmeticBase]; got == 0 {
 		t.Errorf("expected ARITHMETIC_BASE to be suppressed; got %v", suppressedTypes(suppressed))
 	}
@@ -334,12 +328,8 @@ func F(a, b int) int {
 	return a + b
 }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	if len(suppressed) == 0 {
 		t.Fatal("expected at least one suppressed mutant on the line after the directive")
 	}
@@ -358,12 +348,8 @@ func TestFilterNextLineSkipsCommentLines(t *testing.T) {
 // the comment we want to skip
 func F(a, b int) int { return a + b }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	if len(suppressed) == 0 {
 		t.Fatal("expected directive to skip past comment-only lines and suppress code on line 5")
 	}
@@ -389,12 +375,8 @@ func G(a, b int) int {
 	return a * b
 }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 
 	// All mutants in F (lines 4..9) should be suppressed; G's stay.
 	for _, s := range suppressed {
@@ -422,21 +404,17 @@ func TestFilterFuncOnNonFuncWarns(t *testing.T) {
 // gomutants:disable-func
 var x = 1 + 2
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
+	fset, res := writeFixture(t, src)
 	var warn bytes.Buffer
-	kept, suppressed, err := filterByDirectives(fset, mutants, nil, &warn)
-	if err != nil {
-		t.Fatal(err)
-	}
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, &warn)
 	if len(suppressed) != 0 {
 		t.Errorf("disable-func not on a FuncDecl should not suppress anything; got %d", len(suppressed))
 	}
 	if !strings.Contains(warn.String(), "not on a function declaration") {
 		t.Errorf("expected misplaced-disable-func warning; got %q", warn.String())
 	}
-	if len(kept) != len(mutants) {
-		t.Errorf("nothing should have been filtered; got kept=%d in=%d", len(kept), len(mutants))
+	if len(kept) != len(res.Mutants) {
+		t.Errorf("nothing should have been filtered; got kept=%d in=%d", len(kept), len(res.Mutants))
 	}
 }
 
@@ -452,12 +430,8 @@ func F(a, b int) int {
 	return a + b
 }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	// The log.Printf line should be suppressed; the bare `return a + b` should not.
 	logSuppressed := false
 	for _, s := range suppressed {
@@ -487,12 +461,8 @@ func F(a, b int, c bool) int {
 	return a - b
 }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	// On line 4: ARITHMETIC_BASE should be suppressed; BRANCH_IF (and any
 	// other non-arithmetic mutators on the same line) should survive.
 	for _, s := range suppressed {
@@ -519,12 +489,8 @@ func F(a, b int, c bool) int {
 	return a - b
 }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, _, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, _ := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	for _, m := range kept {
 		if m.Line == 4 {
 			t.Errorf("wildcard should suppress every mutant on line 4; got survivor %s", m.Type)
@@ -551,12 +517,9 @@ func B(a, b int) int { return a + b }
 	pkgs := []Package{{Dir: dir, ImportPath: "example.com/test", GoFiles: []string{"a.go", "b.go"}}}
 	reg := mutator.NewRegistry()
 	fset := token.NewFileSet()
-	mutants := Discover(fset, pkgs, reg.Mutators(), dir, "example.com/test").Mutants
+	res := Discover(fset, pkgs, reg.Mutators(), dir, nil)
 
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	for _, s := range suppressed {
 		if filepath.Base(s.Mutant.File) != "a.go" {
 			t.Errorf("directive in a.go leaked into %s", s.Mutant.File)
@@ -575,11 +538,8 @@ func B(a, b int) int { return a + b }
 
 func TestFilterEmpty(t *testing.T) {
 	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if kept != nil || suppressed != nil {
+	kept, suppressed := FilterByDirectives(fset, nil, nil, io.Discard)
+	if len(kept) != 0 || suppressed != nil {
 		t.Errorf("empty input should yield empty output; got kept=%v suppressed=%v", kept, suppressed)
 	}
 }
@@ -589,17 +549,13 @@ func TestFilterNoDirectivesKeepsAll(t *testing.T) {
 
 func F(a, b int) int { return a + b }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	if len(suppressed) != 0 {
 		t.Errorf("expected zero suppressed; got %d", len(suppressed))
 	}
-	if len(kept) != len(mutants) {
-		t.Errorf("expected all mutants to be kept; got kept=%d in=%d", len(kept), len(mutants))
+	if len(kept) != len(res.Mutants) {
+		t.Errorf("expected all mutants to be kept; got kept=%d in=%d", len(kept), len(res.Mutants))
 	}
 }
 
@@ -731,12 +687,8 @@ func B(a, b int) int {
 	return a - b
 }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 
 	// A is above B; A's ARITHMETIC_BASE on its `return a + b` line
 	// must survive — its line number is below B's FuncStart.
@@ -789,12 +741,8 @@ func TestFilterFuncSingleLineBoundaries(t *testing.T) {
 // gomutants:disable-func
 func F(a, b int) int { return a + b }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	if len(suppressed) == 0 {
 		t.Fatalf("expected mutants on the single-line function body to be suppressed")
 	}
@@ -817,12 +765,8 @@ var x = 1
 // gomutants:disable-func
 func F(a, b int) int { return a + b }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	if len(suppressed) == 0 {
 		t.Fatalf("expected F's body mutants to be suppressed despite the var decl above it")
 	}
@@ -844,21 +788,17 @@ func F(a, b int) int {
 	return a + b // gomutants:disable reason="unterminated
 }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
+	fset, res := writeFixture(t, src)
 	var warn bytes.Buffer
-	kept, suppressed, err := filterByDirectives(fset, mutants, nil, &warn)
-	if err != nil {
-		t.Fatal(err)
-	}
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, &warn)
 	if !strings.Contains(warn.String(), "malformed reason=") {
 		t.Errorf("expected malformed-reason warning; got %q", warn.String())
 	}
 	if len(suppressed) != 0 {
 		t.Errorf("malformed directive must not suppress anything; got %d", len(suppressed))
 	}
-	if len(kept) != len(mutants) {
-		t.Errorf("all mutants must be kept; got kept=%d in=%d", len(kept), len(mutants))
+	if len(kept) != len(res.Mutants) {
+		t.Errorf("all mutants must be kept; got kept=%d in=%d", len(kept), len(res.Mutants))
 	}
 }
 
@@ -887,17 +827,13 @@ func F(a, b int) int {
 	return a + b // disable reason="for now"
 }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	if len(suppressed) != 0 {
 		t.Errorf("non-directive comment must not suppress anything; got %d: %+v", len(suppressed), suppressed)
 	}
-	if len(kept) != len(mutants) {
-		t.Errorf("all mutants must be kept; got kept=%d in=%d", len(kept), len(mutants))
+	if len(kept) != len(res.Mutants) {
+		t.Errorf("all mutants must be kept; got kept=%d in=%d", len(kept), len(res.Mutants))
 	}
 }
 
@@ -917,12 +853,8 @@ func G(a, b int) int {
 	return a + b
 }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	if len(suppressed) == 0 {
 		t.Fatalf("expected package-level disable-regexp to suppress matching lines")
 	}
@@ -945,12 +877,8 @@ func F(a, b int) int {
 	return x + a
 }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	// Line 4 ARITHMETIC_BASE suppressed, line 5 ARITHMETIC_BASE kept.
 	supLine4 := false
 	for _, s := range suppressed {
@@ -972,10 +900,10 @@ func F(a, b int) int {
 	}
 }
 
-// TestFilterByDirectivesUnreadableFile drives the os.ReadFile error path:
-// a synthetic mutant pointing to a non-existent file makes buildFileIndex
-// return the read error.
-func TestFilterByDirectivesUnreadableFile(t *testing.T) {
+// TestFilterByDirectivesMissingFromCache verifies that a mutant whose file
+// is absent from the parse cache produces an empty index (no panic, no
+// suppression).
+func TestFilterByDirectivesMissingFromCache(t *testing.T) {
 	m := mutator.Mutant{
 		File:    "/nonexistent/does-not-exist.go",
 		RelFile: "does-not-exist.go",
@@ -983,9 +911,9 @@ func TestFilterByDirectivesUnreadableFile(t *testing.T) {
 		Type:    mutator.ArithmeticBase,
 	}
 	fset := token.NewFileSet()
-	_, _, err := filterByDirectives(fset, []mutator.Mutant{m}, nil, io.Discard)
-	if err == nil {
-		t.Errorf("expected an error for unreadable file path")
+	kept, suppressed := FilterByDirectives(fset, []mutator.Mutant{m}, nil, io.Discard)
+	if len(suppressed) != 0 || len(kept) != 1 {
+		t.Errorf("missing cache entry: kept=%d suppressed=%d, want 1/0", len(kept), len(suppressed))
 	}
 }
 
@@ -1014,12 +942,9 @@ func B2(a, b int) int { return a + b } // gomutants:disable ARITHMETIC_BASE
 	pkgs := []Package{{Dir: dir, ImportPath: "example.com/test", GoFiles: []string{"a.go", "b.go"}}}
 	reg := mutator.NewRegistry()
 	fset := token.NewFileSet()
-	mutants := Discover(fset, pkgs, reg.Mutators(), dir, "example.com/test").Mutants
+	res := Discover(fset, pkgs, reg.Mutators(), dir, nil)
 
-	kept, _, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	kept, _ := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	// Both files' ARITHMETIC_BASE mutants must have been suppressed.
 	for _, m := range kept {
 		if m.Type == mutator.ArithmeticBase {
@@ -1041,12 +966,8 @@ func ext()
 // gomutants:disable-func
 func F(a, b int) int { return a + b }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	if len(suppressed) == 0 {
 		t.Fatalf("expected F's body mutants to be suppressed despite the forward-decl above")
 	}
@@ -1068,12 +989,8 @@ func TestFilterCommentGroupNonDirectiveThenDirective(t *testing.T) {
 // gomutants:disable-func
 func F(a, b int) int { return a + b }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, suppressed, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	if len(suppressed) == 0 {
 		t.Fatalf("expected F's body mutants to be suppressed when the directive sits below a non-directive comment in the same doc group")
 	}
@@ -1095,13 +1012,9 @@ func TestFilterCommentGroupMalformedThenValid(t *testing.T) {
 // gomutants:disable-func
 func F(a, b int) int { return a + b }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
+	fset, res := writeFixture(t, src)
 	var warn bytes.Buffer
-	kept, suppressed, err := filterByDirectives(fset, mutants, nil, &warn)
-	if err != nil {
-		t.Fatal(err)
-	}
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, &warn)
 	if !strings.Contains(warn.String(), "malformed reason=") {
 		t.Errorf("expected malformed-reason warning; got %q", warn.String())
 	}
@@ -1126,13 +1039,9 @@ func TestFilterCommentGroupMisplacedFuncThenNextLine(t *testing.T) {
 // gomutants:disable-next-line
 var x = 1 + 2
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
+	fset, res := writeFixture(t, src)
 	var warn bytes.Buffer
-	kept, suppressed, err := filterByDirectives(fset, mutants, nil, &warn)
-	if err != nil {
-		t.Fatal(err)
-	}
+	kept, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, &warn)
 	if !strings.Contains(warn.String(), "not on a function declaration") {
 		t.Errorf("expected misplaced-disable-func warning; got %q", warn.String())
 	}
@@ -1158,12 +1067,9 @@ func F() int { return 1 + 2 }
 // gomutants:disable-next-line
 // gomutants:disable-next-line
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
+	fset, res := writeFixture(t, src)
 	var warn bytes.Buffer
-	if _, _, err := filterByDirectives(fset, mutants, nil, &warn); err != nil {
-		t.Fatal(err)
-	}
+	FilterByDirectives(fset, res.Mutants, res.Files, &warn)
 	w := warn.String()
 	if !strings.Contains(w, "src.go:5:") {
 		t.Errorf("expected warning for line-5 directive; got %q", w)
@@ -1189,12 +1095,8 @@ func F(a, b int) int {
 	return a + b
 }
 `
-	mutants, _ := writeFixture(t, src)
-	fset := token.NewFileSet()
-	kept, _, err := FilterByDirectives(fset, mutants)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fset, res := writeFixture(t, src)
+	kept, _ := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	condBoundaryKept := false
 	for _, m := range kept {
 		if m.Type == mutator.ConditionalsBoundary && m.Line == 8 {
@@ -1206,10 +1108,8 @@ func F(a, b int) int {
 	}
 }
 
-// TestFilterByDirectivesWithCacheSkipsReread verifies that when the parse
-// cache from Discover is supplied, FilterByDirectivesWithCache does not
-// touch the filesystem: the source file is removed before the call and
-// the directive must still suppress its target.
+// TestFilterByDirectivesWithCacheSkipsReread verifies that FilterByDirectives
+// uses the parse cache from Discover without touching the filesystem.
 func TestFilterByDirectivesWithCacheSkipsReread(t *testing.T) {
 	src := `package p
 
@@ -1226,108 +1126,21 @@ func F(a, b int) int {
 	pkgs := []Package{{Dir: dir, ImportPath: "example.com/test", GoFiles: []string{"src.go"}}}
 	reg := mutator.NewRegistry()
 	fset := token.NewFileSet()
-	res := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, "example.com/test")
+	res := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, nil)
 
-	// Drop the file: any read attempt downstream is now a hard error.
+	// Drop the file: any read attempt downstream would fail.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 
-	_, suppressed, err := FilterByDirectivesWithCache(fset, res.Mutants, res.Files)
-	if err != nil {
-		t.Fatalf("cache path read disk: %v", err)
-	}
+	_, suppressed := FilterByDirectives(fset, res.Mutants, res.Files, io.Discard)
 	if len(suppressed) == 0 {
 		t.Fatalf("expected directive to suppress the arithmetic mutant via the cache")
 	}
 }
 
-// TestFilterByDirectivesWithCachePartialCacheFallsBack verifies that
-// files missing from the supplied cache fall back to the read+parse
-// path: with one file's entry deleted from the cache map (but the file
-// still on disk), its directive must still suppress.
-func TestFilterByDirectivesWithCachePartialCacheFallsBack(t *testing.T) {
-	srcA := `package p
-
-func A(a, b int) int {
-	// gomutants:disable-next-line ARITHMETIC_BASE
-	return a + b
-}
-`
-	srcB := `package p
-
-func B(a, b int) int {
-	// gomutants:disable-next-line ARITHMETIC_BASE
-	return a + b
-}
-`
-	dir := t.TempDir()
-	pathA := filepath.Join(dir, "a.go")
-	pathB := filepath.Join(dir, "b.go")
-	if err := os.WriteFile(pathA, []byte(srcA), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(pathB, []byte(srcB), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	pkgs := []Package{{Dir: dir, ImportPath: "example.com/test", GoFiles: []string{"a.go", "b.go"}}}
-	reg := mutator.NewRegistry()
-	fset := token.NewFileSet()
-	res := Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, "example.com/test")
-
-	// Drop a.go from the cache; it stays on disk so the fallback can read it.
-	delete(res.Files, pathA)
-
-	_, suppressed, err := FilterByDirectivesWithCache(fset, res.Mutants, res.Files)
-	if err != nil {
-		t.Fatalf("FilterByDirectivesWithCache: %v", err)
-	}
-	suppressedFiles := make(map[string]int)
-	for _, s := range suppressed {
-		suppressedFiles[s.Mutant.File]++
-	}
-	if suppressedFiles[pathA] == 0 {
-		t.Errorf("a.go directive must suppress via the read+parse fallback; suppressed=%v", suppressedFiles)
-	}
-	if suppressedFiles[pathB] == 0 {
-		t.Errorf("b.go directive must suppress via the cache; suppressed=%v", suppressedFiles)
-	}
-}
-
-// TestFilterByDirectivesMalformedGoFile drives the parser-error fallback
-// in indexFor: a file with the `gomutants:` prefix passes the byte-level
-// gate but fails parser.ParseFile, which must yield an empty index — no
-// error, no suppression — rather than aborting the run.
-func TestFilterByDirectivesMalformedGoFile(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "broken.go")
-	src := "package p\n// gomutants:disable ARITHMETIC_BASE\nfunc F() { @ }\n"
-	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	m := mutator.Mutant{
-		File:    path,
-		RelFile: "broken.go",
-		Line:    3,
-		Type:    mutator.ArithmeticBase,
-	}
-	fset := token.NewFileSet()
-	kept, suppressed, err := filterByDirectives(fset, []mutator.Mutant{m}, nil, io.Discard)
-	if err != nil {
-		t.Fatalf("filterByDirectives: %v", err)
-	}
-	if len(suppressed) != 0 {
-		t.Errorf("malformed file must yield empty index, got %d suppressions", len(suppressed))
-	}
-	if len(kept) != 1 {
-		t.Errorf("mutant should survive an empty index, got %d kept", len(kept))
-	}
-}
-
 // TestFilterByDirectivesWithCacheNoPrefixFastPath drives the no-prefix
-// fast-path in buildFileIndex: a cached ParsedFile whose source has no
-// `gomutants:` prefix must short-circuit to an empty index, leaving the
-// mutant un-suppressed without scanning comments.
+// fast-path in buildFileIndex.
 func TestFilterByDirectivesWithCacheNoPrefixFastPath(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "clean.go")
@@ -1347,10 +1160,7 @@ func TestFilterByDirectivesWithCacheNoPrefixFastPath(t *testing.T) {
 		Line:    3,
 		Type:    mutator.ArithmeticBase,
 	}
-	kept, suppressed, err := FilterByDirectivesWithCache(fset, []mutator.Mutant{m}, cache)
-	if err != nil {
-		t.Fatalf("FilterByDirectivesWithCache: %v", err)
-	}
+	kept, suppressed := FilterByDirectives(fset, []mutator.Mutant{m}, cache, io.Discard)
 	if len(suppressed) != 0 {
 		t.Errorf("no-prefix source must yield no suppressions, got %d", len(suppressed))
 	}
@@ -1360,11 +1170,8 @@ func TestFilterByDirectivesWithCacheNoPrefixFastPath(t *testing.T) {
 }
 
 // TestFilterByDirectivesIndexDedupedPerFile kills the BRANCH_IF on the
-// `if _, seen := indexes[m.File]; seen { continue }` dedup: dropping the
-// continue rebuilds the file index once per mutant instead of once per
-// file, so any per-file parse warning is re-emitted N times. The fixture
-// carries a malformed directive (one warning) plus several mutants in
-// the same file; the warning must appear exactly once.
+// `if !seen` dedup and STATEMENT_REMOVE on `indexes[m.File] = idx`:
+// a malformed directive warning must be emitted once even with >=2 mutants.
 func TestFilterByDirectivesIndexDedupedPerFile(t *testing.T) {
 	src := `package p
 
@@ -1374,53 +1181,13 @@ func F(a, b int) int {
 	return x * b
 }
 `
-	mutants, _ := writeFixture(t, src)
-	if len(mutants) < 2 {
-		t.Fatalf("fixture must yield >=2 mutants in one file to exercise the dedup, got %d", len(mutants))
+	fset, res := writeFixture(t, src)
+	if len(res.Mutants) < 2 {
+		t.Fatalf("fixture must yield >=2 mutants in one file to exercise the dedup, got %d", len(res.Mutants))
 	}
-	fset := token.NewFileSet()
 	var warn bytes.Buffer
-	if _, _, err := filterByDirectives(fset, mutants, nil, &warn); err != nil {
-		t.Fatalf("filterByDirectives: %v", err)
-	}
+	FilterByDirectives(fset, res.Mutants, res.Files, &warn)
 	if got := strings.Count(warn.String(), "disable-regexp missing pattern"); got != 1 {
 		t.Errorf("per-file warning must be emitted once, got %d:\n%s", got, warn.String())
-	}
-}
-
-// TestFilterByDirectivesMalformedGoFileSameLineDirective kills the
-// BRANCH_IF on the `if err != nil { return &fileIndex{}, nil }` parser-
-// error fallback in indexFor. parser.ParseFile returns a *partial* AST on
-// syntax error; without the early return, buildFileIndex scans that
-// partial AST and a directive that survived parsing would suppress a
-// mutant on its line. The fixture puts a valid same-line directive on
-// line 2 and the syntax error on line 3, so line 2's directive is
-// retained — it must NOT take effect, because the error path should
-// short-circuit to an empty index.
-func TestFilterByDirectivesMalformedGoFileSameLineDirective(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "broken.go")
-	src := "package p\n" +
-		"func F(a, b int) int { return a + b } // gomutants:disable ARITHMETIC_BASE\n" +
-		"func G() { @ }\n"
-	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	m := mutator.Mutant{
-		File:    path,
-		RelFile: "broken.go",
-		Line:    2,
-		Type:    mutator.ArithmeticBase,
-	}
-	fset := token.NewFileSet()
-	kept, suppressed, err := filterByDirectives(fset, []mutator.Mutant{m}, nil, io.Discard)
-	if err != nil {
-		t.Fatalf("filterByDirectives: %v", err)
-	}
-	if len(suppressed) != 0 {
-		t.Errorf("malformed file must short-circuit to an empty index; got %d suppressions", len(suppressed))
-	}
-	if len(kept) != 1 {
-		t.Errorf("mutant should survive an empty index, got %d kept", len(kept))
 	}
 }

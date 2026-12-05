@@ -19,19 +19,19 @@ func TestNewRegistryRejectsInvalidRegistrations(t *testing.T) {
 		{
 			name: "duplicate type",
 			registrations: []registration{
-				register(&arithmeticBase{}, "description", "example"),
-				register(&arithmeticBase{}, "other description", "other example"),
+				register(&funcMutator{typ: ArithmeticBase}, "description", "example"),
+				register(&funcMutator{typ: ArithmeticBase}, "other description", "other example"),
 			},
 			wantPanic: "duplicate type ARITHMETIC_BASE",
 		},
 		{
 			name:          "invalid description",
-			registrations: []registration{register(&arithmeticBase{}, "", "example")},
+			registrations: []registration{register(&funcMutator{typ: ArithmeticBase}, "", "example")},
 			wantPanic:     "invalid catalog description",
 		},
 		{
 			name:          "invalid example",
-			registrations: []registration{register(&arithmeticBase{}, "description", "bad\nexample")},
+			registrations: []registration{register(&funcMutator{typ: ArithmeticBase}, "description", "bad\nexample")},
 			wantPanic:     "invalid catalog example",
 		},
 	}

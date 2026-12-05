@@ -56,29 +56,29 @@ const (
 `
 )
 
-// WriteHTML writes a self-contained interactive HTML mutation report at path.
-// The output bundles the Stryker mutation-testing-elements web component and
-// the Stryker v2 report JSON into a single file with no external assets — it
-// renders in any browser, including offline (air-gapped CI artifacts).
-//
-// frameworkVersion is recorded in the embedded report; pass the running
-// gomutants version.
-func WriteHTML(path string, mutants []mutator.Mutant, projectDir, frameworkVersion string) error {
-	rep, err := buildStrykerReport(mutants, projectDir, frameworkVersion)
-	if err != nil {
-		return err
-	}
-	data, err := marshalJSON(rep)
-	if err != nil {
-		return err
-	}
-
+// WriteHTMLBytes writes a self-contained interactive HTML mutation report at
+// path using pre-encoded Stryker v2 JSON (see EncodeStryker). The output
+// bundles the Stryker mutation-testing-elements web component and the JSON
+// payload into a single file with no external assets — it renders in any
+// browser, including offline (air-gapped CI artifacts).
+func WriteHTMLBytes(path string, strykerJSON []byte) error {
 	var buf bytes.Buffer
 	buf.WriteString(htmlChromePrefix)
 	buf.WriteString(htmlBundleJS)
 	buf.WriteString(htmlChromeMid)
-	buf.Write(data)
+	buf.Write(strykerJSON)
 	buf.WriteString(htmlChromeSuffix)
 
 	return writeFile(path, buf.Bytes())
+}
+
+// WriteHTML builds a Stryker v2 report and writes it as a self-contained
+// interactive HTML report at path. frameworkVersion is recorded in the
+// embedded report; pass the running gomutants version.
+func WriteHTML(path string, mutants []mutator.Mutant, projectDir, frameworkVersion string) error {
+	data, err := EncodeStryker(mutants, projectDir, frameworkVersion)
+	if err != nil {
+		return err
+	}
+	return WriteHTMLBytes(path, data)
 }

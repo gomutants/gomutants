@@ -17,13 +17,12 @@ type Block struct {
 	StartCol  int
 	EndLine   int
 	EndCol    int
-	NumStmt   int
 	Count     int
 }
 
-// Profile holds parsed coverage data indexed for fast lookup.
+// Profile holds parsed coverage data indexed by file path for O(blocks-in-file) lookup.
 type Profile struct {
-	blocks []Block
+	byFile map[string][]Block
 }
 
 // ParseFile parses a Go coverage profile file.
@@ -37,15 +36,13 @@ func ParseFile(path string) (*Profile, error) {
 	return parseReader(f)
 }
 
-// ParseBytes parses a Go coverage profile already in memory. Lets
-// callers reusing a cached profile from disk JSON skip the temp-file
-// round-trip ParseFile requires.
+// ParseBytes parses a Go coverage profile already in memory.
 func ParseBytes(data []byte) (*Profile, error) {
 	return parseReader(bytes.NewReader(data))
 }
 
 func parseReader(r io.Reader) (*Profile, error) {
-	var blocks []Block
+	byFile := make(map[string][]Block)
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -56,42 +53,59 @@ func parseReader(r io.Reader) (*Profile, error) {
 		if err != nil {
 			continue // Skip malformed lines.
 		}
-		blocks = append(blocks, b)
+		byFile[b.File] = append(byFile[b.File], b)
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("reading coverage profile: %w", err)
 	}
 
-	return &Profile{blocks: blocks}, nil
+	return &Profile{byFile: byFile}, nil
+}
+
+// allBlocks returns every parsed block across all files in the profile.
+func (p *Profile) allBlocks() []Block {
+	var blocks []Block
+	for _, fb := range p.byFile {
+		blocks = append(blocks, fb...)
+	}
+	return blocks
+}
+
+// CoversPosition reports whether (file, line, col) is considered covered:
+// true if it falls within any block with Count > 0, or if it falls outside
+// every block in a file that has at least one Count > 0 block (so uninstrumented
+// positions in tested files are still tested while Count == 0 gaps stay uncovered).
+func (p *Profile) CoversPosition(file string, line, col int) bool {
+	hasCovered := false
+	inAny := false
+	for _, b := range p.byFile[file] {
+		if b.Count > 0 {
+			hasCovered = true
+		}
+		if inBlock(b, line, col) {
+			if b.Count > 0 {
+				return true
+			}
+			inAny = true
+		}
+	}
+	return hasCovered && !inAny
 }
 
 // IsCovered returns true if the given position (file, line, col) falls
 // within a coverage block with count > 0.
 func (p *Profile) IsCovered(file string, line, col int) bool {
-	for _, b := range p.blocks {
-		if b.File != file {
-			continue
+	for _, b := range p.byFile[file] {
+		if b.Count > 0 && inBlock(b, line, col) {
+			return true
 		}
-		if b.Count == 0 {
-			continue
-		}
-		if !inBlock(b, line, col) {
-			continue
-		}
-		return true
 	}
 	return false
 }
 
-// HasCoveredBlock reports whether the file has at least one block with
-// count > 0. Used to distinguish files that tests exercise (where gaps
-// in instrumentation should be treated as covered) from files no test
-// touches at all.
+// HasCoveredBlock reports whether the file has at least one block with count > 0.
 func (p *Profile) HasCoveredBlock(file string) bool {
-	for _, b := range p.blocks {
-		if b.File != file {
-			continue
-		}
+	for _, b := range p.byFile[file] {
 		if b.Count > 0 {
 			return true
 		}
@@ -99,17 +113,9 @@ func (p *Profile) HasCoveredBlock(file string) bool {
 	return false
 }
 
-// IsInAnyBlock reports whether the position falls within any block —
-// covered or not. Useful for distinguishing positions the coverage tool
-// instrumented but recorded as Count==0 (real coverage gap) from
-// positions it did not instrument at all (package-level const/var
-// initializers, select-case receive expressions, gaps between adjacent
-// blocks on the same line, etc.).
+// IsInAnyBlock reports whether the position falls within any block (covered or not).
 func (p *Profile) IsInAnyBlock(file string, line, col int) bool {
-	for _, b := range p.blocks {
-		if b.File != file {
-			continue
-		}
+	for _, b := range p.byFile[file] {
 		if inBlock(b, line, col) {
 			return true
 		}
@@ -149,8 +155,7 @@ func parseLine(line string) (Block, error) {
 	}
 
 	rangeStr := parts[0] // "startLine.startCol,endLine.endCol"
-	numStmt, err := strconv.Atoi(parts[1])
-	if err != nil {
+	if _, err := strconv.Atoi(parts[1]); err != nil {
 		return Block{}, err
 	}
 	count, err := strconv.Atoi(parts[2])
@@ -181,7 +186,6 @@ func parseLine(line string) (Block, error) {
 		StartCol:  startCol,
 		EndLine:   endLine,
 		EndCol:    endCol,
-		NumStmt:   numStmt,
 		Count:     count,
 	}, nil
 }

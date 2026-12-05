@@ -609,16 +609,21 @@ func TestRunMemoryCapErrorsExitUsage(t *testing.T) {
 	}
 }
 
-// TestParseFlagsMemoryCap: a valid --memory-cap is parsed into the flags.
+// TestParseFlagsMemoryCap: a valid --memory-cap is parsed into the config.
 // TestRunMemoryCapErrorsExitUsage can't tell: a flag that isn't defined
 // is a usage error naming memory-cap too.
 func TestParseFlagsMemoryCap(t *testing.T) {
+	t.Chdir(t.TempDir())
 	opts, err := parseFlags([]string{"--memory-cap=4GiB", "./..."})
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
-	if opts.flags.MemoryCap != "4GiB" {
-		t.Errorf("MemoryCap = %q, want 4GiB", opts.flags.MemoryCap)
+	cfg, _, err := loadConfig(opts)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.MemoryCap != "4GiB" {
+		t.Errorf("MemoryCap = %q, want 4GiB", cfg.MemoryCap)
 	}
 }
 
@@ -949,15 +954,14 @@ func TestTimeoutPolicyFor(t *testing.T) {
 	want := func(adaptive bool) runner.TimeoutPolicy {
 		return runner.TimeoutPolicy{Global: global, Margin: margin, Min: floor, Adaptive: adaptive}
 	}
-	off := false
 	cases := []struct {
 		name string
 		cfg  config.Config
 		want runner.TimeoutPolicy
 	}{
-		{"no test flags", config.Config{}, want(true)},
-		{"test flags set", config.Config{TestFlags: "-race"}, want(true)},
-		{"adaptive off", config.Config{TestFlags: "-short", AdaptiveTimeout: &off}, want(false)},
+		{"no test flags", config.Config{AdaptiveTimeout: true}, want(true)},
+		{"test flags set", config.Config{TestFlags: "-race", AdaptiveTimeout: true}, want(true)},
+		{"adaptive off", config.Config{TestFlags: "-short", AdaptiveTimeout: false}, want(false)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -977,17 +981,16 @@ func TestTimeoutPolicyFor(t *testing.T) {
 // measured; a ceiling at the floor or above stays as it is either way.
 func TestTimeoutPolicyForFloorsCeiling(t *testing.T) {
 	const floor = 2 * time.Second
-	off := false
 	cases := []struct {
 		name     string
-		adaptive *bool
+		adaptive bool
 		global   time.Duration
 		want     time.Duration
 	}{
-		{"adaptive, ceiling below the floor", nil, 1887 * time.Millisecond, floor},
-		{"adaptive, ceiling at the floor", nil, floor, floor},
-		{"adaptive, ceiling above the floor", nil, 3 * time.Second, 3 * time.Second},
-		{"adaptive off, ceiling below the floor", &off, 1887 * time.Millisecond, 1887 * time.Millisecond},
+		{"adaptive, ceiling below the floor", true, 1887 * time.Millisecond, floor},
+		{"adaptive, ceiling at the floor", true, floor, floor},
+		{"adaptive, ceiling above the floor", true, 3 * time.Second, 3 * time.Second},
+		{"adaptive off, ceiling below the floor", false, 1887 * time.Millisecond, 1887 * time.Millisecond},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1791,7 +1794,7 @@ func TestRunBuildTestMapWarnings(t *testing.T) {
 	origBuild := buildTestMapFunc
 	defer func() { buildTestMapFunc = origBuild }()
 	buildTestMapFunc = func(context.Context, string, []string, coverage.BuildOptions) (*coverage.TestMap, error) {
-		return coverage.NewTestMapForTesting(nil, nil).WithWarningsForTesting("first lost", "second lost"), nil
+		return coverage.NewTestMapForTesting(coverage.TestMapFixture{Warnings: []string{"first lost", "second lost"}}), nil
 	}
 
 	var out, errBuf bytes.Buffer
@@ -1880,7 +1883,7 @@ func TestRunMutantsInterrupted(t *testing.T) {
 	// The interrupt lands as the map is done, so no worker starts a mutant.
 	buildTestMapFunc = func(context.Context, string, []string, coverage.BuildOptions) (*coverage.TestMap, error) {
 		cancel()
-		return coverage.NewTestMapForTesting(nil, nil), nil
+		return coverage.NewTestMapForTesting(coverage.TestMapFixture{}), nil
 	}
 
 	var out, errBuf bytes.Buffer
@@ -2112,7 +2115,7 @@ func TestPendingLines(t *testing.T) {
 		{CoverageFile: "m/a.go", Line: 7, Status: mutator.StatusNotCovered},
 		{CoverageFile: "m/b.go", Line: 9, Status: mutator.StatusPending},
 	})
-	want := map[string]bool{coverage.LineKey("m/a.go", 3): true, coverage.LineKey("m/b.go", 9): true}
+	want := map[coverage.LinePos]bool{{File: "m/a.go", Line: 3}: true, {File: "m/b.go", Line: 9}: true}
 	if !maps.Equal(got, want) {
 		t.Errorf("pendingLines = %v, want %v", got, want)
 	}
@@ -2121,45 +2124,25 @@ func TestPendingLines(t *testing.T) {
 	}
 }
 
-// TestTestFilesResolverAddsSuitePackages: every package suite a survivor
-// is re-checked against decides its verdict through every file, so they
-// all key the cache; the mutant's own package is left to the production
-// dimension.
-func TestTestFilesResolverAddsSuitePackages(t *testing.T) {
-	target := t.TempDir()
-	importer := t.TempDir()
-	for path, src := range map[string]string{
-		filepath.Join(target, "calc.go"):       "package calc\n",
-		filepath.Join(target, "calc_test.go"):  "package calc\n\nimport \"testing\"\n\nfunc TestCalc(t *testing.T) {}\n",
-		filepath.Join(importer, "app.go"):      "package app\n",
-		filepath.Join(importer, "app_test.go"): "package app\n\nimport \"testing\"\n\nfunc TestApp(t *testing.T) {}\n",
-	} {
-		if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
-			t.Fatal(err)
-		}
+// TestForeignSuitesByPkg verifies that testDeps is inverted over rDirs,
+// skipping duplicates and self-dependencies.
+func TestForeignSuitesByPkg(t *testing.T) {
+	got := foreignSuitesByPkg(
+		[]string{"/a", "/b", "/b", "/c"},
+		map[string][]string{
+			"/a": {"/a"},       // self-dep ignored
+			"/b": {"/a", "/c"}, // /b's tests depend on /a and /c
+			"/c": {"/a"},       // /c's tests depend on /a
+		},
+	)
+	if !slices.Equal(got["/a"], []string{"/b", "/c"}) {
+		t.Errorf("got[\"/a\"] = %v, want [/b /c]", got["/a"])
 	}
-	ti := cache.BuildTestIndex([]string{target, importer})
-	m := mutator.Mutant{Pkg: "m/calc", File: filepath.Join(target, "calc.go"), CoverageFile: "m/calc/calc.go", Line: 1}
-	base := func(files []string) []string {
-		var names []string
-		for _, f := range files {
-			names = append(names, filepath.Base(f))
-		}
-		slices.Sort(names)
-		return names
+	if !slices.Equal(got["/c"], []string{"/b"}) {
+		t.Errorf("got[\"/c\"] = %v, want [/b]", got["/c"])
 	}
-
-	suites := []coverage.Package{{ImportPath: "m/calc", Dir: target}, {ImportPath: "m/app", Dir: importer}}
-	cross := coverage.NewTestMapForTesting(nil, nil).WithSuitesForTesting(true, nil, suites...)
-	if got := base(testFilesResolver(ti, cross, true)(m)); !slices.Equal(got, []string{"app.go", "app_test.go", "calc_test.go"}) {
-		t.Errorf("linking importer: files = %v, want the importer's files plus the own test file", got)
-	}
-	own := coverage.NewTestMapForTesting(nil, nil).WithSuitesForTesting(false, nil, suites...)
-	if got := base(testFilesResolver(ti, own, false)(m)); !slices.Equal(got, []string{"calc_test.go"}) {
-		t.Errorf("own-package coverage: files = %v, want only the own test file", got)
-	}
-	if got := base(testFilesResolver(ti, nil, false)(m)); !slices.Equal(got, []string{"calc_test.go"}) {
-		t.Errorf("nil map: files = %v, want only the own test file", got)
+	if len(got["/b"]) != 0 {
+		t.Errorf("got[\"/b\"] = %v, want empty", got["/b"])
 	}
 }
 
@@ -2346,11 +2329,17 @@ func TestRun_CoverageCacheHit_SkipsRunCoverage(t *testing.T) {
 		t.Fatalf("cache missing coverage_key after first run: %s", cacheBytes)
 	}
 
-	// Second run: any call to runCoverageFunc would surface as an error.
+	// Second run: neither runCoverageFunc nor buildTestMapFunc should be called
+	// when the coverage profile and all mutants hit the cache.
 	origRC := runCoverageFunc
 	defer func() { runCoverageFunc = origRC }()
 	runCoverageFunc = func(context.Context, string, []string, string, string, string, []string) (string, error) {
 		return "", errors.New("runCoverageFunc must NOT be called on a cache hit")
+	}
+	origBTM := buildTestMapFunc
+	defer func() { buildTestMapFunc = origBTM }()
+	buildTestMapFunc = func(context.Context, string, []string, coverage.BuildOptions) (*coverage.TestMap, error) {
+		return nil, errors.New("buildTestMapFunc must NOT be called on a 100% warm cache run")
 	}
 
 	out, err := captureOutput(t, func() error { return run(context.Background(), args) })
@@ -2471,10 +2460,12 @@ func TestRunCheckpointInterval(t *testing.T) {
 		t.Chdir(dir)
 
 		var saves int
+		var profilePresent []bool
 		origSave := cacheSaveFunc
 		defer func() { cacheSaveFunc = origSave }()
 		cacheSaveFunc = func(c *cache.Cache, path string) error {
 			saves++
+			profilePresent = append(profilePresent, c.CoverageProfile != "")
 			return origSave(c, path)
 		}
 
@@ -2488,6 +2479,15 @@ func TestRunCheckpointInterval(t *testing.T) {
 		}
 		if _, err := captureOutput(t, func() error { return run(context.Background(), args) }); err != nil {
 			t.Fatalf("run: %v", err)
+		}
+		// Mid-run checkpoints must not serialize CoverageProfile; only the final flush stamps it.
+		for i, hasProf := range profilePresent[:len(profilePresent)-1] {
+			if hasProf {
+				t.Errorf("interval=%s checkpoint %d serialized CoverageProfile mid-run", intervalArg, i)
+			}
+		}
+		if len(profilePresent) > 0 && !profilePresent[len(profilePresent)-1] {
+			t.Errorf("interval=%s final flush missing CoverageProfile", intervalArg)
 		}
 		return saves
 	}
@@ -3246,11 +3246,9 @@ func TestRunMutantDroppedError(t *testing.T) {
 	}
 }
 
-// TestEmbedFilesByDir asserts the shape cache.Hasher.SetEmbedFiles expects:
+// TestEmbedFilesByDir asserts the shape cache.Deps.EmbedFiles expects:
 // keyed by package directory, valued by go list's dir-relative paths, and
-// with embed-less packages left out entirely (an absent directory and one
-// mapped to an empty list hash identically, so the sparse map is the
-// smaller thing to carry).
+// with embed-less packages left out entirely.
 func TestEmbedFilesByDir(t *testing.T) {
 	got := embedFilesByDir([]discover.Package{
 		{Dir: "/m/a", ImportPath: "m/a", EmbedFiles: []string{"data/schema.json", "tmpl/x.tmpl"}},
@@ -3263,19 +3261,6 @@ func TestEmbedFilesByDir(t *testing.T) {
 	}
 	if !slices.Equal(got["/m/a"], []string{"data/schema.json", "tmpl/x.tmpl"}) {
 		t.Errorf("got[\"/m/a\"] = %v, want both embed inputs", got["/m/a"])
-	}
-}
-
-// TestSuiteDirs: the directory of each suite in the map's scope, in order;
-// a nil map, as when it failed to build, has none.
-func TestSuiteDirs(t *testing.T) {
-	if got := suiteDirs(nil); got != nil {
-		t.Errorf("suiteDirs(nil) = %v, want nil", got)
-	}
-	tm := coverage.NewTestMapForTesting(nil, nil).WithSuitesForTesting(true, nil,
-		coverage.Package{ImportPath: "m/b", Dir: "/b"}, coverage.Package{ImportPath: "m/a", Dir: "/a"})
-	if got, want := suiteDirs(tm), []string{"/a", "/b"}; !slices.Equal(got, want) {
-		t.Errorf("suiteDirs = %v, want %v", got, want)
 	}
 }
 
@@ -3297,8 +3282,7 @@ func TestWriteReportsRecheckHint(t *testing.T) {
 				mutants: []mutator.Mutant{{
 					StableID: "add.go:Add:ARITHMETIC_BASE#1", RelFile: "add.go", Status: mutator.StatusLived,
 				}},
-				term:     report.NewTerminal(&buf, 0, false, true),
-				progress: report.NewTerminal(&buf, 0, false, true),
+				term: report.NewTerminal(&buf, 0, false, true),
 			}
 			if _, err := mr.writeReports(); err != nil {
 				t.Fatal(err)
@@ -3432,5 +3416,122 @@ func TestRun_ResolveDepsIncludesCoverPkg(t *testing.T) {
 	}
 	if !slices.Contains(gotPatterns, "./...") {
 		t.Errorf("resolveDepsFunc patterns = %v, want --coverpkg entries included", gotPatterns)
+	}
+}
+
+func TestFlagName(t *testing.T) {
+	cases := []struct {
+		in             string
+		wantName       string
+		wantTestPrefix bool
+		wantOK         bool
+	}{
+		{"-short", "short", false, true},
+		{"--short", "short", false, true},
+		{"-count=2", "count", false, true},
+		{"--count=2", "count", false, true},
+		{"-rapid.checks=20", "rapid.checks", false, true},
+		{"-test.run=TestFoo", "run", true, true},
+		{"--test.run=TestFoo", "run", true, true},
+		{"-test.coverprofile=/tmp/c.out", "coverprofile", true, true},
+		{"-testdata=x", "testdata", false, true},
+		{"all=-N", "", false, false},
+		{"./...", "", false, false},
+		{"", "", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			name, hasTest, ok := flagName(tc.in)
+			if ok != tc.wantOK || hasTest != tc.wantTestPrefix || name != tc.wantName {
+				t.Errorf("flagName(%q) = (%q, %v, %v), want (%q, %v, %v)",
+					tc.in, name, hasTest, ok, tc.wantName, tc.wantTestPrefix, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestSplitAndTrim(t *testing.T) {
+	tests := []struct {
+		input string
+		want  []string
+	}{
+		{"a,b,c", []string{"a", "b", "c"}},
+		{" a , b , c ", []string{"a", "b", "c"}},
+		{"single", []string{"single"}},
+		{"  spaced  ", []string{"spaced"}},
+		{"", nil},
+		{",,,", nil},
+	}
+	for _, tc := range tests {
+		got := splitAndTrim(tc.input)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("splitAndTrim(%q) = %v, want %v", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestLoadConfigOverlaysCLIOnYAML(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, ".gomutants.yml")
+	yamlBody := `workers: 4
+test-cpu: 2
+timeout-coefficient: 15
+timeout-margin: 4.5
+timeout-min: 5s
+adaptive-timeout: true
+detect-equivalent: true
+checkpoint-interval: 30s
+tags: integration
+test-flags: -short
+memory-cap: 4GiB
+exclude-calls:
+  - "fromyaml.*"
+exclude-calls-defaults: false
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unpassed CLI flags preserve YAML values.
+	opts, err := parseFlags([]string{"--config", cfgPath})
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	cfg, _, err := loadConfig(opts)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Workers != 4 || cfg.TestCPU != 2 || cfg.TimeoutCoefficient != 15 ||
+		cfg.TimeoutMargin != 4.5 || cfg.TimeoutMin != 5*time.Second ||
+		!cfg.AdaptiveTimeout || !cfg.DetectEquivalent || cfg.CheckpointInterval != 30*time.Second ||
+		cfg.Tags != "integration" || cfg.TestFlags != "-short" || cfg.MemoryCap != "4GiB" ||
+		!slices.Equal(cfg.ExcludeCalls, []string{"fromyaml.*"}) || cfg.ExcludeCallsDefaults {
+		t.Fatalf("unpassed CLI flags clobbered YAML: %+v", cfg)
+	}
+
+	// Explicit CLI flags (including =false and =0) override YAML.
+	opts2, err := parseFlags([]string{
+		"--config", cfgPath,
+		"--workers=8",
+		"--adaptive-timeout=false",
+		"--detect-equivalent=false",
+		"--checkpoint-interval=0",
+		"--exclude-calls=log.Print*, *.Debug",
+		"--exclude-calls-defaults=true",
+		"--memory-cap=off",
+		"--integration",
+	})
+	if err != nil {
+		t.Fatalf("parseFlags override: %v", err)
+	}
+	cfg2, _, err := loadConfig(opts2)
+	if err != nil {
+		t.Fatalf("loadConfig override: %v", err)
+	}
+	if cfg2.Workers != 8 || cfg2.AdaptiveTimeout || cfg2.DetectEquivalent ||
+		cfg2.CheckpointInterval != 0 || !cfg2.ExcludeCallsDefaults ||
+		!slices.Equal(cfg2.ExcludeCalls, []string{"log.Print*", "*.Debug"}) ||
+		cfg2.MemoryCap != "off" || !cfg2.Integration || cfg2.Tags != "integration" {
+		t.Fatalf("CLI override mismatch: %+v", cfg2)
 	}
 }

@@ -21,7 +21,7 @@ func TestGenerate(t *testing.T) {
 		{ID: 6, Type: mutator.StatementRemove, RelFile: "b.go", Line: 12, Col: 1, Status: mutator.StatusTimedOut},
 	}
 
-	r := Generate(mutants, "example.com/mod", 120*time.Second, 0)
+	r := Generate(mutants, "example.com/mod", 120*time.Second, 0, 0)
 
 	if r.GoModule != "example.com/mod" {
 		t.Errorf("GoModule=%q", r.GoModule)
@@ -91,7 +91,7 @@ func TestGenerate(t *testing.T) {
 }
 
 func TestGenerateEmpty(t *testing.T) {
-	r := Generate(nil, "example.com/mod", 0, 0)
+	r := Generate(nil, "example.com/mod", 0, 0, 0)
 	if r.MutantsTotal != 0 {
 		t.Errorf("Total=%d, want 0", r.MutantsTotal)
 	}
@@ -111,7 +111,7 @@ func TestGenerateCarriesOriginalAndReplacement(t *testing.T) {
 			Status: mutator.StatusLived,
 		},
 	}
-	r := Generate(mutants, "mod", time.Second, 0)
+	r := Generate(mutants, "mod", time.Second, 0, 0)
 	if len(r.Files) != 1 || len(r.Files[0].Mutations) != 1 {
 		t.Fatalf("expected 1 mutation, got files=%v", r.Files)
 	}
@@ -138,7 +138,7 @@ func TestGenerateOmitsEmptyOriginalAndReplacement(t *testing.T) {
 	mutants := []mutator.Mutant{
 		{ID: 1, Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 1, Col: 1, Status: mutator.StatusKilled},
 	}
-	r := Generate(mutants, "mod", time.Second, 0)
+	r := Generate(mutants, "mod", time.Second, 0, 0)
 	data, err := json.Marshal(r)
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -153,7 +153,7 @@ func TestGenerateAllKilled(t *testing.T) {
 		{ID: 1, Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 1, Col: 1, Status: mutator.StatusKilled},
 		{ID: 2, Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 2, Col: 1, Status: mutator.StatusKilled},
 	}
-	r := Generate(mutants, "mod", time.Second, 0)
+	r := Generate(mutants, "mod", time.Second, 0, 0)
 	if r.TestEfficacy != 100 {
 		t.Errorf("Efficacy=%f, want 100", r.TestEfficacy)
 	}
@@ -168,7 +168,7 @@ func TestGenerateCountsMutantsCached(t *testing.T) {
 		{ID: 2, Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 2, Col: 1, Status: mutator.StatusLived, FromCache: true},
 		{ID: 3, Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 3, Col: 1, Status: mutator.StatusKilled},
 	}
-	r := Generate(mutants, "mod", time.Second, 0)
+	r := Generate(mutants, "mod", time.Second, 0, 0)
 	if r.MutantsCached != 2 {
 		t.Errorf("MutantsCached=%d, want 2", r.MutantsCached)
 	}
@@ -187,14 +187,14 @@ func TestGenerateCountsRechecks(t *testing.T) {
 		{ID: 3, Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 3, Col: 1, Status: mutator.StatusTimedOut, Rechecked: true},
 		{ID: 4, Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 4, Col: 1, Status: mutator.StatusKilled},
 	}
-	r := Generate(mutants, "mod", time.Second, 0)
+	r := Generate(mutants, "mod", time.Second, 0, 0)
 	if r.MutantsRechecked != 3 || r.MutantsRecheckKilled != 1 {
 		t.Errorf("MutantsRechecked=%d MutantsRecheckKilled=%d, want 3 and 1", r.MutantsRechecked, r.MutantsRecheckKilled)
 	}
 	if r.MutantsKilled != 2 || r.MutantsLived != 1 {
 		t.Errorf("MutantsKilled=%d MutantsLived=%d, want 2 and 1", r.MutantsKilled, r.MutantsLived)
 	}
-	data, err := json.Marshal(Generate(mutants[3:], "mod", time.Second, 0))
+	data, err := json.Marshal(Generate(mutants[3:], "mod", time.Second, 0, 0))
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}
@@ -207,7 +207,7 @@ func TestGenerateRecordsMutantsSuppressed(t *testing.T) {
 	mutants := []mutator.Mutant{
 		{ID: 1, Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 1, Col: 1, Status: mutator.StatusKilled},
 	}
-	r := Generate(mutants, "mod", time.Second, 4)
+	r := Generate(mutants, "mod", time.Second, 4, 0)
 	if r.MutantsSuppressed != 4 {
 		t.Errorf("MutantsSuppressed=%d, want 4", r.MutantsSuppressed)
 	}
@@ -227,7 +227,7 @@ func TestGenerateOmitsMutantsSuppressedWhenZero(t *testing.T) {
 	mutants := []mutator.Mutant{
 		{ID: 1, Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 1, Col: 1, Status: mutator.StatusKilled},
 	}
-	r := Generate(mutants, "mod", time.Second, 0)
+	r := Generate(mutants, "mod", time.Second, 0, 0)
 	data, err := json.Marshal(r)
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -241,7 +241,7 @@ func TestGenerateOmitsMutantsTimedOutWhenZero(t *testing.T) {
 	mutants := []mutator.Mutant{
 		{ID: 1, Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 1, Col: 1, Status: mutator.StatusKilled},
 	}
-	r := Generate(mutants, "mod", time.Second, 0)
+	r := Generate(mutants, "mod", time.Second, 0, 0)
 	data, err := json.Marshal(r)
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -255,7 +255,7 @@ func TestGenerateEmitsMutantsTimedOutWhenNonZero(t *testing.T) {
 	mutants := []mutator.Mutant{
 		{ID: 1, Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 1, Col: 1, Status: mutator.StatusTimedOut},
 	}
-	r := Generate(mutants, "mod", time.Second, 0)
+	r := Generate(mutants, "mod", time.Second, 0, 0)
 	data, err := json.Marshal(r)
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -271,7 +271,7 @@ func TestGenerateCountsAndSerializesMutantsInfraError(t *testing.T) {
 		{Type: mutator.ArithmeticBase, Status: mutator.StatusLived, RelFile: "x.go"},
 		{Type: mutator.ArithmeticBase, Status: mutator.StatusNotCovered, RelFile: "x.go"},
 		{Type: mutator.ArithmeticBase, Status: mutator.StatusInfraError, RelFile: "x.go"},
-	}, "m", 0, 0)
+	}, "m", 0, 0, 0)
 
 	if r.MutantsInfraError != 1 {
 		t.Errorf("MutantsInfraError=%d, want 1", r.MutantsInfraError)
@@ -301,7 +301,7 @@ func TestGenerateCountsAndSerializesMutantsInfraError(t *testing.T) {
 func TestGenerateOmitsMutantsInfraErrorWhenZero(t *testing.T) {
 	r := Generate([]mutator.Mutant{
 		{Type: mutator.ArithmeticBase, Status: mutator.StatusKilled, RelFile: "x.go"},
-	}, "m", 0, 0)
+	}, "m", 0, 0, 0)
 	data, err := json.Marshal(r)
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -315,7 +315,7 @@ func TestGenerateOmitsMutantsCachedWhenZero(t *testing.T) {
 	mutants := []mutator.Mutant{
 		{ID: 1, Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 1, Col: 1, Status: mutator.StatusKilled},
 	}
-	r := Generate(mutants, "mod", time.Second, 0)
+	r := Generate(mutants, "mod", time.Second, 0, 0)
 	data, err := json.Marshal(r)
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -366,7 +366,7 @@ func TestGenerateCountsMutantsEquivalent(t *testing.T) {
 	r := Generate([]mutator.Mutant{
 		{Type: mutator.ArithmeticBase, Status: mutator.StatusKilled, RelFile: "x.go"},
 		{Type: mutator.ArithmeticBase, Status: mutator.StatusEquivalent, RelFile: "x.go"},
-	}, "m", 0, 0)
+	}, "m", 0, 0, 0)
 	if r.MutantsEquivalent != 1 {
 		t.Errorf("MutantsEquivalent=%d, want 1", r.MutantsEquivalent)
 	}
@@ -390,8 +390,7 @@ func TestReportMutantsSuppressedByCallsSerialization(t *testing.T) {
 		{ID: 1, Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 1, Col: 1, Status: mutator.StatusKilled},
 	}
 
-	r := Generate(mutants, "mod", time.Second, 5)
-	r.MutantsSuppressedByCalls = 2
+	r := Generate(mutants, "mod", time.Second, 5, 2)
 	data, err := json.Marshal(r)
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -403,7 +402,7 @@ func TestReportMutantsSuppressedByCallsSerialization(t *testing.T) {
 		t.Errorf("the breakdown must not replace the shared bucket, got: %s", data)
 	}
 
-	plain := Generate(mutants, "mod", time.Second, 5)
+	plain := Generate(mutants, "mod", time.Second, 5, 0)
 	data, err = json.Marshal(plain)
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
@@ -425,7 +424,7 @@ func TestGenerateCarriesStableID(t *testing.T) {
 		},
 	}
 
-	r := Generate(mutants, "mod", time.Second, 0)
+	r := Generate(mutants, "mod", time.Second, 0, 0)
 	if len(r.Files) != 1 || len(r.Files[0].Mutations) != 2 {
 		t.Fatalf("expected 1 file with 2 mutations, got files=%v", r.Files)
 	}
@@ -460,7 +459,7 @@ func TestGenerateEmitsIDEvenWhenEmpty(t *testing.T) {
 	mutants := []mutator.Mutant{
 		{ID: 1, Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 1, Col: 1, Status: mutator.StatusKilled},
 	}
-	data, err := json.Marshal(Generate(mutants, "mod", time.Second, 0))
+	data, err := json.Marshal(Generate(mutants, "mod", time.Second, 0, 0))
 	if err != nil {
 		t.Fatalf("Marshal: %v", err)
 	}

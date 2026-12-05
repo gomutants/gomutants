@@ -50,30 +50,30 @@ type Registry struct {
 // NewRegistry creates a registry with all built-in mutators.
 func NewRegistry() *Registry {
 	registrations := []registration{
-		register(&arithmeticBase{}, "Swap arithmetic operators", "+ <-> -, * <-> /, % -> *"),
-		register(&conditionalsBoundary{}, "Relax/tighten boundaries", "< <-> <=, > <-> >="),
-		register(&conditionalsNegation{}, "Negate comparisons", "== <-> !=, < <-> >=, > <-> <="),
-		register(&incrementDecrement{}, "Swap increment/decrement", "++ <-> --"),
-		register(&invertNegatives{}, "Invert negation", "-x -> +x, a - b -> a + b"),
-		register(&invertAssignments{}, "Swap arithmetic compound assignments", "+= <-> -=, *= <-> /=, %= -> *="),
-		register(&invertBitwise{}, "Swap bitwise binary operators", "& <-> |, ^ -> &, &^ -> &, << <-> >>"),
-		register(&invertBitwiseAssignments{}, "Swap bitwise compound assignments", "&= <-> |=, ^= -> &=, &^= -> &=, <<= <-> >>="),
-		register(&invertLogical{}, "Swap logical operators", "&& <-> ||"),
-		register(&invertLoopCtrl{}, "Swap loop control", "break <-> continue"),
-		register(&removeSelfAssignments{}, "Drop op from compound assignment", "x += y -> x = y"),
-		register(&removeLogicalNot{}, "Drop ! from a logical negation", "if !ok -> if ok"),
+		register(tokenSwap(ArithmeticBase, binaryOp, arithmeticSwaps), "Swap arithmetic operators", "+ <-> -, * <-> /, % -> *"),
+		register(tokenSwap(ConditionalsBoundary, binaryOp, boundarySwaps), "Relax/tighten boundaries", "< <-> <=, > <-> >="),
+		register(tokenSwap(ConditionalsNegation, binaryOp, negationSwaps), "Negate comparisons", "== <-> !=, < <-> >=, > <-> <="),
+		register(tokenSwap(IncrementDecrement, incDecOp, incDecSwaps), "Swap increment/decrement", "++ <-> --"),
+		register(tokenSwap(InvertNegatives, subOp, invertNegativeSwaps), "Invert negation", "-x -> +x, a - b -> a + b"),
+		register(tokenSwap(InvertAssignments, assignOp, invertAssignmentsSwaps), "Swap arithmetic compound assignments", "+= <-> -=, *= <-> /=, %= -> *="),
+		register(newInvertBitwise(), "Swap bitwise binary operators", "& <-> |, ^ -> &, &^ -> &, << <-> >>"),
+		register(tokenSwap(InvertBitwiseAssignments, assignOp, invertBitwiseAssignSwaps), "Swap bitwise compound assignments", "&= <-> |=, ^= -> &=, &^= -> &=, <<= <-> >>="),
+		register(tokenSwap(InvertLogical, binaryOp, invertLogicalSwaps), "Swap logical operators", "&& <-> ||"),
+		register(tokenSwap(InvertLoopCtrl, unlabelledBranchOp, invertLoopCtrlSwaps), "Swap loop control", "break <-> continue"),
+		register(tokenSwap(RemoveSelfAssignments, assignOp, removeSelfAssignSwaps), "Drop op from compound assignment", "x += y -> x = y"),
+		register(newRemoveLogicalNot(), "Drop ! from a logical negation", "if !ok -> if ok"),
 		register(&errorfWrap{}, "Downgrade the error-wrapping verb", `fmt.Errorf("load: %w", err) -> fmt.Errorf("load: %v", err)`),
-		register(&branchIf{}, "Empty if/else-if body", "if x { f() } -> if x { _ = 0 }"),
-		register(&branchElse{}, "Empty else body", "else { f() } -> else { _ = 0 }"),
-		register(&branchCase{}, "Empty case body", "case 1: f() -> case 1: _ = 0"),
-		register(&expressionRemove{}, "Remove boolean operand", "a && b -> true && b"),
+		register(emptyBlockMutator(BranchIf, ifBody), "Empty if/else-if body", "if x { f() } -> if x { _ = 0 }"),
+		register(emptyBlockMutator(BranchElse, elseBlock), "Empty else body", "else { f() } -> else { _ = 0 }"),
+		register(newBranchCase(), "Empty case body", "case 1: f() -> case 1: _ = 0"),
+		register(newExpressionRemove(), "Remove boolean operand", "a && b -> true && b"),
 		register(&statementRemove{}, "Remove statement effect", "x = expr -> _ = expr, f() -> _ = 0"),
 		register(&literalStep{typ: IntegerIncrement, kind: token.INT, delta: 1}, "Increment integer literal", "42 -> 43, 0xFF -> 256"),
 		register(&literalStep{typ: IntegerDecrement, kind: token.INT, delta: -1}, "Decrement integer literal", "42 -> 41, 0 -> -1"),
 		register(&literalStep{typ: FloatIncrement, kind: token.FLOAT, delta: 1}, "Increment float literal", "1.5 -> 2.5, 0.0 -> 1.0"),
 		register(&literalStep{typ: FloatDecrement, kind: token.FLOAT, delta: -1}, "Decrement float literal", "1.5 -> 0.5, 1e2 -> 99.0"),
-		register(&loopCondition{}, "Force for-loop condition to false", "for i := 0; i < n; i++ {} -> for i := 0; false; i++ {}"),
-		register(&rangeBreak{}, "Insert early break in for-range body", "for _, v := range xs { f(v) } -> for _, v := range xs { break; f(v) }"),
+		register(newLoopCondition(), "Force for-loop condition to false", "for i := 0; i < n; i++ {} -> for i := 0; false; i++ {}"),
+		register(newRangeBreak(), "Insert early break in for-range body", "for _, v := range xs { f(v) } -> for _, v := range xs { break; f(v) }"),
 		register(&returnValue{typ: ReturnErrorNil, owns: ownsError, replacement: fixed("nil")}, "Swallow a propagated error", "return nil, err -> return nil, nil"),
 		register(&returnValue{typ: ReturnZero, owns: ownsOther, replacement: zeroValueExpr}, "Return the zero value instead", "return count -> return 0"),
 		register(&returnValue{typ: ReturnTrue, owns: ownsBool, replacement: fixed("true")}, "Force a boolean return true", "return x > 0 -> return true"),
@@ -157,27 +157,18 @@ func (r *Registry) UnknownNames(names []string) []string {
 // If only is non-empty, only those types are included.
 // Otherwise, disabled types are excluded.
 func (r *Registry) EnabledMutators(only, disable []string) []Mutator {
-	if len(only) > 0 {
-		set := make(map[string]bool, len(only))
-		for _, t := range only {
-			set[t] = true
-		}
-		var out []Mutator
-		for _, m := range r.mutators {
-			if set[string(m.Type())] {
-				out = append(out, m)
-			}
-		}
-		return out
+	include := len(only) > 0
+	names := disable
+	if include {
+		names = only
 	}
-
-	set := make(map[string]bool, len(disable))
-	for _, t := range disable {
+	set := make(map[string]bool, len(names))
+	for _, t := range names {
 		set[t] = true
 	}
 	var out []Mutator
 	for _, m := range r.mutators {
-		if !set[string(m.Type())] {
+		if set[string(m.Type())] == include {
 			out = append(out, m)
 		}
 	}

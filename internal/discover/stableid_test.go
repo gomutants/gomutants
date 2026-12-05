@@ -213,7 +213,7 @@ func discoverArithmetic(t *testing.T, files map[string]string) []mutator.Mutant 
 	pkgs := []Package{{Dir: dir, ImportPath: "example.com/test/p", GoFiles: names}}
 	reg := mutator.NewRegistry()
 	fset := token.NewFileSet()
-	return Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, "example.com/test").Mutants
+	return Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), dir, nil).Mutants
 }
 
 func TestDiscoverStableIDAnchorsAndOrdinals(t *testing.T) {
@@ -348,7 +348,7 @@ func F(a, b, c bool) bool {
 	pkgs := []Package{{Dir: dir, ImportPath: "example.com/test/p", GoFiles: []string{"p.go"}}}
 	reg := mutator.NewRegistry()
 	mutants := Discover(token.NewFileSet(), pkgs,
-		reg.EnabledMutators([]string{"EXPRESSION_REMOVE"}, nil), dir, "example.com/test").Mutants
+		reg.EnabledMutators([]string{"EXPRESSION_REMOVE"}, nil), dir, nil).Mutants
 
 	if len(mutants) != 4 {
 		t.Fatalf("len(mutants)=%d, want 4", len(mutants))
@@ -533,14 +533,14 @@ func init() { _ = 3 + 4 }
 
 func TestStableIDFile(t *testing.T) {
 	// The ordinary case: a path under the module root renders relative.
-	if got := stableIDFile(filepath.Join("/mod", "internal", "a", "a.go"), "/mod"); got != "internal/a/a.go" {
-		t.Errorf("stableIDFile under root=%q, want %q", got, "internal/a/a.go")
+	if got := relSlashPath("/mod", filepath.Join("/mod", "internal", "a", "a.go")); got != "internal/a/a.go" {
+		t.Errorf("relSlashPath under root=%q, want %q", got, "internal/a/a.go")
 	}
 	// An empty module root has no relative form, so the absolute path stands
 	// in. It still differs per file, which is all the ordinal counter needs.
 	abs := filepath.Join("/elsewhere", "a.go")
-	if got := stableIDFile(abs, ""); got != filepath.ToSlash(abs) {
-		t.Errorf("stableIDFile with empty root=%q, want %q", got, filepath.ToSlash(abs))
+	if got := relSlashPath("", abs); got != filepath.ToSlash(abs) {
+		t.Errorf("relSlashPath with empty root=%q, want %q", got, filepath.ToSlash(abs))
 	}
 }
 
@@ -573,7 +573,7 @@ func discoverArithmeticMulti(t *testing.T, pkgFiles map[string]map[string]string
 	}
 	reg := mutator.NewRegistry()
 	fset := token.NewFileSet()
-	return Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), root, "example.com/test").Mutants
+	return Discover(fset, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil), root, nil).Mutants
 }
 
 func TestDiscoverStableIDsAreIndependentOfThePackageArgument(t *testing.T) {
@@ -700,6 +700,12 @@ func TestFormatCandidatesTruncatesExactly(t *testing.T) {
 	want := "  a.go:F:T#1\n  a.go:F:T#2\n  a.go:F:T#3\n  a.go:F:T#4\n  a.go:F:T#5\n  ... and 2 more"
 	if got != want {
 		t.Errorf("formatCandidates =\n%q\nwant\n%q", got, want)
+	}
+	// Exactly one candidate past the cap must still emit the summary line.
+	gotOneExtra := formatCandidates(mutantsWithIDs(ids[:maxAmbiguousListed+1]...))
+	wantOneExtra := "  a.go:F:T#1\n  a.go:F:T#2\n  a.go:F:T#3\n  a.go:F:T#4\n  a.go:F:T#5\n  ... and 1 more"
+	if gotOneExtra != wantOneExtra {
+		t.Errorf("formatCandidates(cap+1) =\n%q\nwant\n%q", gotOneExtra, wantOneExtra)
 	}
 }
 

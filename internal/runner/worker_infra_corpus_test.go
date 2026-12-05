@@ -61,7 +61,7 @@ func TestInfraClassificationBuildCorpus(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := classifyBuildFailure(anyErr, false, "", tc.stderr); got != tc.want {
+			if got := classifyBuildFailure(anyErr, "", tc.stderr); got != tc.want {
 				t.Errorf("classified %v, want %v\nstderr: %q", got, tc.want, tc.stderr)
 			}
 		})
