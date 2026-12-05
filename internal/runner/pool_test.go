@@ -1100,13 +1100,19 @@ func TestMeasureBaselineAndRunCoverageBoundProcessTree(t *testing.T) {
 	cancel()
 
 	_, _ = MeasureBaseline(ctx, t.TempDir(), []string{"testmod"}, "", nil)
-	if lastCmd == nil || lastCmd.WaitDelay != proctree.DrainDelay {
+	if lastCmd == nil {
+		t.Fatal("MeasureBaseline did not invoke execCommandContext")
+	}
+	if lastCmd.WaitDelay != proctree.DrainDelay {
 		t.Errorf("MeasureBaseline: cmd.WaitDelay = %v, want proctree.DrainDelay (%v)", lastCmd.WaitDelay, proctree.DrainDelay)
 	}
 
 	lastCmd = nil
 	_, _ = RunCoverage(ctx, t.TempDir(), []string{"testmod"}, "", "", t.TempDir(), nil)
-	if lastCmd == nil || lastCmd.WaitDelay != proctree.DrainDelay {
+	if lastCmd == nil {
+		t.Fatal("RunCoverage did not invoke execCommandContext")
+	}
+	if lastCmd.WaitDelay != proctree.DrainDelay {
 		t.Errorf("RunCoverage: cmd.WaitDelay = %v, want proctree.DrainDelay (%v)", lastCmd.WaitDelay, proctree.DrainDelay)
 	}
 }

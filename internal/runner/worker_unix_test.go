@@ -256,6 +256,56 @@ func TestRSSMonitorSkipsHandleAddedMidScan(t *testing.T) {
 	}
 }
 
+type lifecycleScanStub struct {
+	blockNext   atomic.Bool
+	inScan      chan struct{}
+	releaseScan chan struct{}
+	releaseOnce sync.Once
+	h2Polled    chan struct{}
+}
+
+func newLifecycleScanStub(t *testing.T) *lifecycleScanStub {
+	t.Helper()
+	s := &lifecycleScanStub{
+		inScan:      make(chan struct{}, 1),
+		releaseScan: make(chan struct{}),
+		h2Polled:    make(chan struct{}, 1),
+	}
+	t.Cleanup(s.release)
+	return s
+}
+
+func (s *lifecycleScanStub) release() {
+	s.releaseOnce.Do(func() { close(s.releaseScan) })
+}
+
+func (s *lifecycleScanStub) scan(watched map[int]bool) (map[int]int64, error) {
+	if s.blockNext.CompareAndSwap(true, false) {
+		s.inScan <- struct{}{}
+		<-s.releaseScan
+	}
+	if watched[1002] && !watched[1001] {
+		select {
+		case s.h2Polled <- struct{}{}:
+		default:
+		}
+	}
+	out := make(map[int]int64, len(watched))
+	for pgid := range watched {
+		out[pgid] = 50
+	}
+	return out, nil
+}
+
+func waitSignal(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatal(msg)
+	}
+}
+
 func TestRSSMonitorWatchAndStopLifecycle(t *testing.T) {
 	origPoll := monitorPollInterval
 	origScan := scanGroupRSSFunc
@@ -267,34 +317,9 @@ func TestRSSMonitorWatchAndStopLifecycle(t *testing.T) {
 	})
 	monitorPollInterval = 5 * time.Millisecond
 
-	var (
-		blockNext   atomic.Bool
-		inScan      = make(chan struct{}, 1)
-		releaseScan = make(chan struct{})
-		releaseOnce sync.Once
-		release     = func() { releaseOnce.Do(func() { close(releaseScan) }) }
-		h2Polled    = make(chan struct{}, 1)
-	)
-	t.Cleanup(release)
-
+	stub := newLifecycleScanStub(t)
 	killCmdFunc = func(*exec.Cmd) error { return nil }
-	scanGroupRSSFunc = func(watched map[int]bool) (map[int]int64, error) {
-		if blockNext.CompareAndSwap(true, false) {
-			inScan <- struct{}{}
-			<-releaseScan
-		}
-		if watched[1002] && !watched[1001] {
-			select {
-			case h2Polled <- struct{}{}:
-			default:
-			}
-		}
-		out := make(map[int]int64, len(watched))
-		for pgid := range watched {
-			out[pgid] = 50
-		}
-		return out, nil
-	}
+	scanGroupRSSFunc = stub.scan
 
 	mon := newRSSMonitor()
 	cmd1 := &exec.Cmd{Process: &os.Process{Pid: 1001}}
@@ -320,20 +345,12 @@ func TestRSSMonitorWatchAndStopLifecycle(t *testing.T) {
 	}
 
 	// Confirm h2 continues to be polled after h1 stopped.
-	select {
-	case <-h2Polled:
-	case <-time.After(time.Second):
-		t.Fatal("remaining handle was not polled after stopping first handle")
-	}
+	waitSignal(t, stub.h2Polled, "remaining handle was not polled after stopping first handle")
 
 	// Hold the next scan in flight, then stop the last handle and verify
 	// stop() closes stopCh and waits for the in-flight tick to finish.
-	blockNext.Store(true)
-	select {
-	case <-inScan:
-	case <-time.After(time.Second):
-		t.Fatal("scan never entered blocking tick")
-	}
+	stub.blockNext.Store(true)
+	waitSignal(t, stub.inScan, "scan never entered blocking tick")
 
 	stopReturned := make(chan struct{})
 	go func() {
@@ -355,12 +372,8 @@ func TestRSSMonitorWatchAndStopLifecycle(t *testing.T) {
 	case <-time.After(25 * time.Millisecond):
 	}
 
-	release()
-	select {
-	case <-stopReturned:
-	case <-time.After(time.Second):
-		t.Fatal("stop did not return after in-flight tick finished")
-	}
+	stub.release()
+	waitSignal(t, stopReturned, "stop did not return after in-flight tick finished")
 
 	// A subsequent watch/stop cycle must work cleanly after stopCh/doneCh reset.
 	h3 := mon.watch(cmd1, 100)
