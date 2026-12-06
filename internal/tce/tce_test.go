@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gomutants/gomutants/internal/mutator"
 	"github.com/gomutants/gomutants/internal/proctree"
@@ -322,6 +323,30 @@ func TestRun_SerializesCallback(t *testing.T) {
 	dg.Run(context.Background(), ms, 1, t.TempDir(), func(mutator.Mutant) { atomic.AddInt32(&calls, 1) })
 	if n := atomic.LoadInt32(&calls); n != 2 {
 		t.Errorf("onResult called %d times, want 2", n)
+	}
+}
+
+// TestRun_RespectsSingleWorker pins that workers=1 spawns at most one worker
+// goroutine (kills max(1, workers) -> max(2, workers)).
+func TestRun_RespectsSingleWorker(t *testing.T) {
+	d := cachedDetector(t)
+	var active, maxActive atomic.Int32
+	defer swapExec(func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+		cur := active.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		active.Add(-1)
+		return exec.CommandContext(ctx, "true")
+	})()
+	ms := []mutator.Mutant{validMutant(), validMutant()}
+	d.Run(context.Background(), ms, 1, t.TempDir(), nil)
+	if got := maxActive.Load(); got != 1 {
+		t.Errorf("max concurrent workers with workers=1 = %d, want 1", got)
 	}
 }
 

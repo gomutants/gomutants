@@ -836,11 +836,36 @@ func TestWorkerTestBuildDeadline(t *testing.T) {
 	fakeBuildsAndRuns(t, func(string) []string { return []string{"sh", "-c", "sleep 3 & sleep 3"} },
 		func(string) []string { return []string{"true"} })
 	start := time.Now()
-	if got := w.runGroups(context.Background(), m, w.routeRuns(m), time.Minute); got != mutator.StatusInfraError {
+	var got mutator.MutantStatus
+	stderr := captureStderr(t, func() {
+		got = w.runGroups(context.Background(), m, w.routeRuns(m), time.Minute)
+	})
+	if got != mutator.StatusInfraError {
 		t.Errorf("runGroups = %v, want INFRA ERROR", got)
+	}
+	wantStderr := "gomutants: worker 0: building m/calc took over 300ms, treating as INFRA ERROR\n"
+	if stderr != wantStderr {
+		t.Errorf("stderr = %q, want %q", stderr, wantStderr)
 	}
 	if took := time.Since(start); took > 2*time.Second {
 		t.Errorf("runGroups took %v, want the build's group killed at 300ms", took)
+	}
+}
+
+// TestWorkerRunGroupsSubtractsElapsedBudget pins `left -= r.ran` in runGroups:
+// two packages sharing a 320ms budget where pkg 1 takes 220ms (leaving 100ms)
+// and pkg 2 takes 150ms must time out on pkg 2. Mutating `-=` to `+=` (540ms)
+// or `=` (220ms) both give pkg 2 enough budget to pass.
+func TestWorkerRunGroupsSubtractsElapsedBudget(t *testing.T) {
+	w, m, _ := recheckWorker(t, time.Minute, func(pkg string) []string {
+		if pkg == "m/calc" {
+			return []string{"sleep", "0.22"}
+		}
+		return []string{"sleep", "0.15"}
+	})
+	runs := []pkgRun{{pkg: "m/calc"}, {pkg: "m/app"}}
+	if got := w.runGroups(context.Background(), m, runs, 320*time.Millisecond); got != mutator.StatusTimedOut {
+		t.Errorf("runGroups = %v, want TIMED OUT", got)
 	}
 }
 
@@ -1241,6 +1266,24 @@ func TestMeasureSuiteCap(t *testing.T) {
 			}
 		})
 	}
+	t.Run("exact two-poll boundary succeeds", func(t *testing.T) {
+		mon := stubMonitor(t)
+		mon.rss.Store(0)
+		origSince := sinceFunc
+		t.Cleanup(func() { sinceFunc = origSince })
+		sinceFunc = func(time.Time) time.Duration { return 2 * monitorPollInterval }
+		w, _ := fakeWorker(t, nil, 30*time.Second)
+		w.exec.MemoryCap = 2 << 20
+		fakeBuildsAndRuns(t, func(string) []string { return []string{"true"} }, func(string) []string { return []string{"true"} })
+		var got suiteCapResult
+		stderr := captureStderr(t, func() { got = w.measureSuite(context.Background(), "m/calc", t.TempDir(), nil) })
+		if got != (suiteCapResult{cap: 2 << 20}) {
+			t.Errorf("measureSuite at exact boundary = %+v, want cap=2MiB", got)
+		}
+		if stderr != "" {
+			t.Errorf("stderr = %q, want empty", stderr)
+		}
+	})
 }
 
 func TestMeasureSuiteFails(t *testing.T) {

@@ -81,17 +81,16 @@ func TestChildGOMAXPROCSFor(t *testing.T) {
 		}
 	}
 
-	// workers >= 2: result must be ≤ NumCPU. Mutating `/` to `*` blows past
-	// NumCPU even for small worker counts. Mutating `<=` to `<` returns
-	// max(1, NumCPU) when workers==1, which is also > NumCPU/2 here.
-	if got := childGOMAXPROCSFor(2); got > runtime.NumCPU() {
-		t.Errorf("childGOMAXPROCSFor(2) = %d, must be ≤ NumCPU=%d (ARITHMETIC_BASE on / would inflate it)",
+	// workers >= 2: result must be in [1, NumCPU]. Mutating `<= 1` to `<= 2`
+	// returns 0 for workers=2; mutating `/` to `*` blows past NumCPU.
+	if got := childGOMAXPROCSFor(2); got < 1 || got > runtime.NumCPU() {
+		t.Errorf("childGOMAXPROCSFor(2) = %d, must be in [1, NumCPU=%d]",
 			got, runtime.NumCPU())
 	}
-	// At least 1 — the max(1, ...) clamp is also load-bearing on
-	// single-CPU CI hosts.
-	if got := childGOMAXPROCSFor(8); got < 1 {
-		t.Errorf("childGOMAXPROCSFor(8) = %d, must be ≥ 1", got)
+	// When workers > NumCPU, NumCPU/workers == 0 so max(1, ...) must clamp
+	// to exactly 1 (kills both 1->0 and 1->2).
+	if got := childGOMAXPROCSFor(runtime.NumCPU() + 1); got != 1 {
+		t.Errorf("childGOMAXPROCSFor(NumCPU+1) = %d, want 1", got)
 	}
 }
 
@@ -768,14 +767,21 @@ func TestMeasureBaseline(t *testing.T) {
 }
 
 func TestMeasureBaselineFailure(t *testing.T) {
-	_, err := MeasureBaseline(context.Background(), t.TempDir(), []string{"definitely/nonexistent/pkg/zzz"}, "", nil)
+	d, err := MeasureBaseline(context.Background(), t.TempDir(), []string{"definitely/nonexistent/pkg/zzz"}, "", nil)
 	if err == nil {
 		t.Fatal("expected error for nonexistent package")
+	}
+	if d != 0 {
+		t.Errorf("expected zero duration on error, got %v", d)
 	}
 	// Error must wrap stderr. Kills STATEMENT_REMOVE on `cmd.Stderr = &stderr`.
 	msg := err.Error()
 	if !strings.Contains(msg, "definitely/nonexistent/pkg/zzz") && !strings.Contains(msg, "no required module") && !strings.Contains(msg, "cannot find") {
 		t.Errorf("error should include stderr content, got: %q", msg)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Errorf("error should wrap *exec.ExitError, got: %v", err)
 	}
 }
 
@@ -815,6 +821,10 @@ func TestRunCoverageFailure(t *testing.T) {
 	msg := err.Error()
 	if !strings.Contains(msg, "definitely/nonexistent/pkg/zzz") && !strings.Contains(msg, "no required module") && !strings.Contains(msg, "cannot find") {
 		t.Errorf("error should include stderr content, got: %q", msg)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Errorf("error should wrap *exec.ExitError, got: %v", err)
 	}
 }
 

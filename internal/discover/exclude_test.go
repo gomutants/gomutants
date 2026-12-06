@@ -1,8 +1,10 @@
 package discover
 
 import (
+	"errors"
 	"path/filepath"
 	"reflect"
+	"regexp/syntax"
 	"testing"
 )
 
@@ -40,6 +42,10 @@ func TestNewExcluderInvalidPattern(t *testing.T) {
 	e, err := NewExcluder([]string{"valid", "([unclosed"})
 	if err == nil {
 		t.Fatal("want error for invalid regexp, got nil")
+	}
+	var syntaxErr *syntax.Error
+	if !errors.As(err, &syntaxErr) {
+		t.Errorf("want wrapped *syntax.Error, got %v", err)
 	}
 	if e != nil {
 		t.Errorf("want nil Excluder on error, got %+v", e)
@@ -143,6 +149,12 @@ func TestApplyExcludes(t *testing.T) {
 	// Input must not be mutated in place.
 	if len(pkgs[1].GoFiles) != 2 {
 		t.Errorf("ApplyExcludes mutated its input: pkg[1] now %v", pkgs[1].GoFiles)
+	}
+	// A single-file package emptied by exclusion is also dropped (kills len(p.GoFiles) > 0 -> > 1).
+	oneFile := []Package{{Dir: "/m/gen", ImportPath: "example.com/m/gen", GoFiles: []string{"only.go"}}}
+	gotOne, nOne := ApplyExcludes(oneFile, e, "/m")
+	if len(gotOne) != 0 || nOne != 1 {
+		t.Errorf("single-file emptied package: got (%+v, %d), want (empty, 1)", gotOne, nOne)
 	}
 }
 

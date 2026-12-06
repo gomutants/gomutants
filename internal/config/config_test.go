@@ -14,6 +14,24 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestDefaultWorkersFloor(t *testing.T) {
+	orig := numCPU
+	t.Cleanup(func() { numCPU = orig })
+
+	for _, tc := range []struct {
+		cpus, want int
+	}{
+		{0, 1},
+		{1, 1},
+		{4, 4},
+	} {
+		numCPU = func() int { return tc.cpus }
+		if got := DefaultWorkers(); got != tc.want {
+			t.Errorf("DefaultWorkers() with NumCPU=%d = %d, want %d", tc.cpus, got, tc.want)
+		}
+	}
+}
+
 func TestDefault(t *testing.T) {
 	cfg := Default()
 	if got, want := DefaultWorkers(), max(1, runtime.NumCPU()); got != want {

@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -438,8 +439,29 @@ func TestFilterByCallsNilExcluderIsNoOp(t *testing.T) {
 	if len(kept) != len(res.Mutants) {
 		t.Errorf("kept %d mutants, want all %d", len(kept), len(res.Mutants))
 	}
+	if len(kept) > 0 && &kept[0] != &res.Mutants[0] {
+		t.Errorf("nil excluder should return original mutants slice directly")
+	}
 	if suppressed != nil {
 		t.Errorf("want nil suppressions, got %v", suppressed)
+	}
+	if nilKept, _ := FilterByCalls(fset, nil, res.Files, nil); nilKept != nil {
+		t.Errorf("nil excluder with nil mutants should return nil, got %v", nilKept)
+	}
+}
+
+// TestBuildCallSpansSkipsUnnameableCallEvenWithMatchAll pins the defence-in-depth
+// selector == "" guard in buildCallSpans.
+func TestBuildCallSpansSkipsUnnameableCallEvenWithMatchAll(t *testing.T) {
+	src := "package p\nfunc f() int { return func() int { return 1 + 2 }() }\n"
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "anon.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ce := &CallExcluder{regexpSet: regexpSet{regexp.MustCompile(".*")}}
+	if spans := buildCallSpans(fset, &ParsedFile{File: file, Src: []byte(src)}, ce); len(spans) != 0 {
+		t.Errorf("expected no spans for anonymous call, got %+v", spans)
 	}
 }
 

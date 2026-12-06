@@ -224,10 +224,12 @@ func (c *Config) CanonicalTestFlags() string {
 	return strings.Join(c.TestFlagFields(), " ")
 }
 
+var numCPU = runtime.NumCPU
+
 // DefaultWorkers returns the default worker count: NumCPU. Floored at 1.
 // Use --workers / -w to override.
 func DefaultWorkers() int {
-	return max(1, runtime.NumCPU())
+	return max(1, numCPU())
 }
 
 func Default() Config {

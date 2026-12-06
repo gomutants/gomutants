@@ -1,0 +1,1123 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"go/token"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gomutants/gomutants/internal/cache"
+	"github.com/gomutants/gomutants/internal/config"
+	"github.com/gomutants/gomutants/internal/coverage"
+	"github.com/gomutants/gomutants/internal/discover"
+	"github.com/gomutants/gomutants/internal/mutator"
+	"github.com/gomutants/gomutants/internal/report"
+	"github.com/gomutants/gomutants/internal/runner"
+)
+
+func TestPipelineSetupAndResolve(t *testing.T) {
+	origOut, origErr := stdout, stderr
+	origGetwd, origGoRoot, origGoVer, origLoad := getwdFunc, goRootFunc, goVersionFunc, cacheLoadFunc
+	origResolve, origClosure, origDeps := resolvePackagesFunc, integrationClosureFunc, resolveDepsFunc
+	t.Cleanup(func() {
+		stdout, stderr = origOut, origErr
+		getwdFunc, goRootFunc, goVersionFunc, cacheLoadFunc = origGetwd, origGoRoot, origGoVer, origLoad
+		resolvePackagesFunc, integrationClosureFunc, resolveDepsFunc = origResolve, origClosure, origDeps
+	})
+
+	dir := t.TempDir()
+	boom := errors.New("boom")
+
+	// Missing go.mod -> readModuleName error.
+	var out, errBuf bytes.Buffer
+	stdout, stderr = &out, &errBuf
+	getwdFunc = func() (string, error) { return dir, nil }
+	mr := &mutationRun{cfg: config.Default()}
+	if err := mr.setup(context.Background()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing go.mod setup err = %v", err)
+	}
+
+	// Write go.mod; goRootFunc failure wraps boom.
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/m\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	goRootFunc = func(context.Context, string) (string, error) { return "", boom }
+	if err := mr.setup(context.Background()); !errors.Is(err, boom) {
+		t.Errorf("goRoot err = %v, want %v", err, boom)
+	}
+
+	// Unknown mutator warnings (1 in --only, 1 in --disable, and 0 unknown -> no hint).
+	goRootFunc = func(context.Context, string) (string, error) { return "/goroot", nil }
+	goVersionFunc = func(context.Context) string { return "go1.26.0" }
+	var loadedToolchain string
+	cacheLoadFunc = func(_, _, _, _, _, tc string) *cache.Cache {
+		loadedToolchain = tc
+		return &cache.Cache{}
+	}
+
+	for _, tc := range []struct {
+		only, disable []string
+		wantHint      bool
+	}{
+		{[]string{"NO_SUCH_ONLY"}, nil, true},
+		{nil, []string{"NO_SUCH_DISABLE"}, true},
+		{[]string{"NO_SUCH_ONLY"}, []string{"NO_SUCH_DISABLE"}, true},
+		{nil, nil, false},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		mr = &mutationRun{
+			cfg:  config.Config{Cache: "c.json", Workers: 2, Verbose: true, Only: tc.only, Disable: tc.disable},
+			opts: runOptions{packages: []string{"./..."}},
+		}
+		if err := mr.setup(context.Background()); err != nil {
+			t.Fatalf("setup(%v,%v): %v", tc.only, tc.disable, err)
+		}
+		if loadedToolchain != "go1.26.0" {
+			t.Errorf("goToolchain = %q, want go1.26.0", loadedToolchain)
+		}
+		if got := strings.Contains(errBuf.String(), "--list-mutators"); got != tc.wantHint {
+			t.Errorf("hint for (%v,%v) = %v, want %v; stderr=%q", tc.only, tc.disable, got, tc.wantHint, errBuf.String())
+		}
+		if len(tc.only) > 0 && !strings.Contains(errBuf.String(), "NO_SUCH_ONLY") {
+			t.Errorf("missing unknown --only warning: %q", errBuf.String())
+		}
+		if len(tc.disable) > 0 && !strings.Contains(errBuf.String(), "NO_SUCH_DISABLE") {
+			t.Errorf("missing unknown --disable warning: %q", errBuf.String())
+		}
+		if !strings.Contains(out.String(), "Workers: 2") {
+			t.Errorf("missing header in stdout: %q", out.String())
+		}
+		// Check mr.term was initialized with total == 0 (kills 0 -> -1 and 0 -> 1).
+		out.Reset()
+		mr.term.OnResult(mutator.Mutant{Status: mutator.StatusKilled, RelFile: "a.go", Line: 1, Col: 1})
+		if !strings.Contains(out.String(), "[1/0]") {
+			t.Errorf("expected initial terminal total=0 ([1/0]), got %q", out.String())
+		}
+	}
+
+	// resolvePackages: with 0 excluded files and with 1 excluded file.
+	ex, _ := discover.NewExcluder([]string{`skip\.go$`})
+	for _, nFiles := range []int{0, 1} {
+		out.Reset()
+		files := []string{"keep.go"}
+		if nFiles == 1 {
+			files = append(files, "skip.go")
+		}
+		resolvePackagesFunc = func(context.Context, string, []string, string) ([]discover.Package, error) {
+			return []discover.Package{{ImportPath: "example.com/m", Dir: dir, GoFiles: files}}, nil
+		}
+		mr = &mutationRun{
+			projectDir: dir,
+			term:       report.NewTerminal(&out, 0, false, false),
+			filters:    runFilters{excluder: ex},
+		}
+		if err := mr.resolvePackages(context.Background()); err != nil {
+			t.Fatalf("resolvePackages: %v", err)
+		}
+		if !slices.Equal(mr.allPkgDirs, []string{dir}) {
+			t.Errorf("allPkgDirs = %v", mr.allPkgDirs)
+		}
+		if !strings.Contains(out.String(), "Resolving packages...") {
+			t.Errorf("missing Phase line: %q", out.String())
+		}
+		if nFiles == 1 && !strings.Contains(out.String(), "1 files excluded") {
+			t.Errorf("expected excluded count in PhaseDone, got %q", out.String())
+		}
+		if nFiles == 0 && strings.Contains(out.String(), "excluded") {
+			t.Errorf("unexpected excluded count when 0 excluded: %q", out.String())
+		}
+	}
+
+	// resolveCoverageScope: non-integration vs integration.
+	mr = &mutationRun{
+		opts:       runOptions{packages: []string{"./pkg"}},
+		cfg:        config.Config{CoverPkg: "./..."},
+		allPkgDirs: []string{"/a"},
+	}
+	mr.resolveCoverageScope(context.Background())
+	if !slices.Equal(mr.coveragePatterns, []string{"./pkg"}) || !slices.Equal(mr.rDirs, []string{"/a"}) || mr.coverPkgEff != "./..." {
+		t.Errorf("non-integration scope = (%v, %v, %q)", mr.coveragePatterns, mr.rDirs, mr.coverPkgEff)
+	}
+	integrationClosureFunc = func(context.Context, string, []string, string, string) ([]string, []string, string, error) {
+		return []string{"m/app"}, []string{"/app"}, "m/lib", nil
+	}
+	mr.cfg.Integration = true
+	mr.resolveCoverageScope(context.Background())
+	if !slices.Equal(mr.coveragePatterns, []string{"m/app"}) || !slices.Equal(mr.rDirs, []string{"/app"}) || mr.coverPkgEff != "m/lib" {
+		t.Errorf("integration scope = (%v, %v, %q)", mr.coveragePatterns, mr.rDirs, mr.coverPkgEff)
+	}
+
+	// resolveCacheDeps: nil cache is no-op; non-integration with coverPkgEff appends patterns;
+	// error disables cache and warns; embeds & foreignSuites populated.
+	depsCalls := 0
+	resolveDepsFunc = func(_ context.Context, _, _ string, pats []string, _ string) (*discover.PackageDeps, error) {
+		depsCalls++
+		return nil, boom
+	}
+	mr = &mutationRun{loadedCache: nil}
+	mr.resolveCacheDeps(context.Background())
+	if depsCalls != 0 {
+		t.Error("resolveCacheDeps should skip when loadedCache is nil")
+	}
+
+	errBuf.Reset()
+	var gotPats []string
+	resolveDepsFunc = func(_ context.Context, _, _ string, pats []string, _ string) (*discover.PackageDeps, error) {
+		gotPats = pats
+		return nil, boom
+	}
+	mr = &mutationRun{
+		loadedCache:      &cache.Cache{},
+		coveragePatterns: []string{"./a"},
+		coverPkgEff:      "./b,./c",
+	}
+	mr.resolveCacheDeps(context.Background())
+	if mr.loadedCache != nil || !strings.Contains(errBuf.String(), "disabling cache") {
+		t.Errorf("error should nil loadedCache and warn; cache=%v stderr=%q", mr.loadedCache, errBuf.String())
+	}
+	if !slices.Equal(gotPats, []string{"./a", "./b", "./c"}) {
+		t.Errorf("non-integration coverPkgEff patterns = %v", gotPats)
+	}
+
+	// Non-integration with empty coverPkgEff must NOT append "" to patterns.
+	mr = &mutationRun{
+		loadedCache:      &cache.Cache{},
+		coveragePatterns: []string{"./a"},
+		coverPkgEff:      "",
+	}
+	mr.resolveCacheDeps(context.Background())
+	if !slices.Equal(gotPats, []string{"./a"}) {
+		t.Errorf("empty coverPkgEff patterns = %v, want [./a]", gotPats)
+	}
+
+	// Integration mode must NOT re-append coverPkgEff to patterns, and foreignSuites is built.
+	depDir := t.TempDir()
+	embedFile := filepath.Join(depDir, "data.txt")
+	if err := os.WriteFile(embedFile, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	suiteDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(suiteDir, "s_test.go"), []byte("package s\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolveDepsFunc = func(_ context.Context, _, _ string, pats []string, _ string) (*discover.PackageDeps, error) {
+		gotPats = pats
+		return &discover.PackageDeps{
+			ProdDeps:   map[string][]string{depDir: {depDir}},
+			TestDeps:   map[string][]string{suiteDir: {depDir}},
+			EmbedFiles: map[string][]string{depDir: {"data.txt"}},
+		}, nil
+	}
+	mr = &mutationRun{
+		loadedCache:      &cache.Cache{},
+		cfg:              config.Config{Integration: true},
+		coveragePatterns: []string{"./app"},
+		coverPkgEff:      "./lib",
+		rDirs:            []string{suiteDir},
+	}
+	mr.resolveCacheDeps(context.Background())
+	if !slices.Equal(gotPats, []string{"./app"}) {
+		t.Errorf("integration patterns should not append coverPkgEff: %v", gotPats)
+	}
+	if err := os.WriteFile(filepath.Join(depDir, "x.go"), []byte("package d\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pkgHashes := func(h *cache.Hasher, pDir string) (string, string) {
+		c := &cache.Cache{}
+		c.Update([]mutator.Mutant{{File: filepath.Join(pDir, "x.go"), RelFile: "x.go", Status: mutator.StatusKilled}}, h, pDir)
+		if len(c.Entries) != 1 {
+			t.Fatalf("expected 1 cache entry, got %d", len(c.Entries))
+		}
+		return c.Entries[0].PkgHash, c.Entries[0].TestsHash
+	}
+	h1, t1 := pkgHashes(mr.hasher, depDir)
+	// Editing embedFile must change PkgHash (proves maps.Copy(embeds, deps.EmbedFiles) ran).
+	if err := os.WriteFile(embedFile, []byte("v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Editing foreign suite test must change TestsHash (proves foreignSuites wired).
+	if err := os.WriteFile(filepath.Join(suiteDir, "s_test.go"), []byte("package s // edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mr.resolveCacheDeps(context.Background())
+	h2, t2 := pkgHashes(mr.hasher, depDir)
+	if h1 == h2 {
+		t.Error("deps.EmbedFiles did not affect pkg hash")
+	}
+	if t1 == t2 {
+		t.Error("foreignSuites did not affect tests hash under --integration")
+	}
+
+	// Non-integration with CoverPkg != "" also populates foreignSuites.
+	mr = &mutationRun{
+		loadedCache:      &cache.Cache{},
+		cfg:              config.Config{CoverPkg: "./..."},
+		coveragePatterns: []string{"./app"},
+		rDirs:            []string{suiteDir},
+	}
+	mr.resolveCacheDeps(context.Background())
+	_, t3 := pkgHashes(mr.hasher, depDir)
+	if err := os.WriteFile(filepath.Join(suiteDir, "s_test.go"), []byte("package s // edit2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mr.resolveCacheDeps(context.Background())
+	_, t4 := pkgHashes(mr.hasher, depDir)
+	if t3 == t4 {
+		t.Error("foreignSuites did not affect tests hash under --coverpkg")
+	}
+}
+
+func TestPipelineCheckRunMutantIDAndDiscover(t *testing.T) {
+	origErr := stderr
+	origGitRoot, origGitDiff := gitRootFunc, runGitDiffFunc
+	t.Cleanup(func() {
+		stderr = origErr
+		gitRootFunc, runGitDiffFunc = origGitRoot, origGitDiff
+	})
+
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "a.go")
+	src := "package m\n\n// gomutants:disable-next-line BOGUS_NAME\nfunc Add(a, b int) int {\n\t// gomutants:disable-next-line ARITHMETIC_BASE reason=\"ok\"\n\treturn a + b\n}\n"
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pkg := discover.Package{ImportPath: "example.com/m", Dir: dir, GoFiles: []string{"a.go"}}
+	emptyPkg := discover.Package{ImportPath: "example.com/empty", Dir: dir}
+	enabled := mutator.NewRegistry().EnabledMutators(nil, nil)
+
+	var errBuf bytes.Buffer
+	stderr = &errBuf
+
+	// discoveryPkgs returns mr.pkgs directly without copying when RunMutantID == "".
+	mr := &mutationRun{projectDir: dir, pkgs: []discover.Package{pkg}}
+	if got := mr.discoveryPkgs(); len(got) != 1 || &got[0] != &mr.pkgs[0] {
+		t.Errorf("discoveryPkgs empty ID did not return mr.pkgs directly: %+v", got)
+	}
+
+	// checkRunMutantID: no matching files in scope (emptyPkg only).
+	mr = &mutationRun{
+		projectDir:      dir,
+		pkgs:            []discover.Package{emptyPkg},
+		enabledMutators: enabled,
+		cfg:             config.Config{RunMutantID: "a.go:Add:RETURN_ZERO#1"},
+	}
+	if err := mr.checkRunMutantID(context.Background()); err == nil || !strings.Contains(err.Error(), "no source file") {
+		t.Errorf("empty scope err = %v", err)
+	}
+
+	// checkRunMutantID: unknown mutant ID fails with FilterByStableID usage error.
+	errBuf.Reset()
+	mr.pkgs = []discover.Package{emptyPkg, pkg}
+	mr.cfg.RunMutantID = "a.go:Add:NO_SUCH#1"
+	if err := mr.checkRunMutantID(context.Background()); err == nil || exitCodeForError(err) != exitCodeUsageError || !strings.Contains(err.Error(), "no mutant matches") {
+		t.Errorf("unknown ID err = %v", err)
+	}
+
+	// checkRunMutantID: suppressed mutant returns usageError and flushes buffered directive warnings.
+	errBuf.Reset()
+	mr.cfg.RunMutantID = "a.go:Add:ARITHMETIC_BASE#1"
+	if err := mr.checkRunMutantID(context.Background()); err == nil || !strings.Contains(err.Error(), "suppressed") {
+		t.Errorf("suppressed ID err = %v", err)
+	}
+	if !strings.Contains(errBuf.String(), "BOGUS_NAME") {
+		t.Errorf("expected buffered directive warning on error, got %q", errBuf.String())
+	}
+
+	// checkRunMutantID: filterBySource error (--changed-since git failure) propagates.
+	boom := errors.New("git boom")
+	gitRootFunc = func(context.Context, string) (string, error) { return "", boom }
+	mr.cfg.RunMutantID = "a.go:Add:RETURN_ZERO#1"
+	mr.cfg.ChangedSince = "main"
+	if err := mr.checkRunMutantID(context.Background()); !errors.Is(err, boom) {
+		t.Errorf("gitRoot err = %v, want %v", err, boom)
+	}
+
+	// checkRunMutantID: valid mutant succeeds without printing warnings and sets earlyTarget.
+	errBuf.Reset()
+	mr.cfg.ChangedSince = ""
+	if err := mr.checkRunMutantID(context.Background()); err != nil {
+		t.Fatalf("valid checkRunMutantID: %v", err)
+	}
+	if errBuf.Len() != 0 {
+		t.Errorf("valid checkRunMutantID should hold back warnings, got %q", errBuf.String())
+	}
+	if mr.earlyTarget.StableID != "a.go:Add:RETURN_ZERO#1" {
+		t.Errorf("earlyTarget = %+v", mr.earlyTarget)
+	}
+
+	// discoverMutants with RunMutantID: happy path sets runTarget, verbose prints suppressed.
+	var outBuf bytes.Buffer
+	mr.term = report.NewTerminal(&outBuf, 0, false, false)
+	mr.cfg.Verbose = true
+	mr.profile, _ = coverage.ParseBytes([]byte("mode: set\nexample.com/m/a.go:6.2,6.14 1 1\n"))
+	parsed, err := mr.discoverMutants(context.Background())
+	if err != nil {
+		t.Fatalf("discoverMutants valid RunMutantID: %v", err)
+	}
+	if parsed == nil || mr.runTarget == nil || mr.runTarget.StableID != "a.go:Add:RETURN_ZERO#1" {
+		t.Errorf("parsed=%v runTarget=%+v", parsed != nil, mr.runTarget)
+	}
+	if mr.pendingCount != 1 || !strings.Contains(outBuf.String(), "1 found (0 not covered, 1 to test)") {
+		t.Errorf("pendingCount=%d out=%q", mr.pendingCount, outBuf.String())
+	}
+
+	// discoverMutants with RunMutantID: FilterByStableID fails.
+	mr.cfg.RunMutantID = "a.go:Add:NO_SUCH#1"
+	if _, err := mr.discoverMutants(context.Background()); err == nil {
+		t.Error("expected FilterByStableID error in discoverMutants")
+	}
+
+	// discoverMutants with RunMutantID: checkSameRunTarget mismatch.
+	mr.cfg.RunMutantID = "a.go:Add:RETURN_ZERO#1"
+	mr.earlyTarget.Line = 999
+	if _, err := mr.discoverMutants(context.Background()); err == nil || !strings.Contains(err.Error(), "changed during the run") {
+		t.Errorf("checkSameRunTarget mismatch err = %v", err)
+	}
+
+	// discoverMutants with RunMutantID dropped by suppression after baseline.
+	mr.cfg.RunMutantID = "a.go:Add:ARITHMETIC_BASE#1"
+	mr.earlyTarget = mutator.Mutant{StableID: "a.go:Add:ARITHMETIC_BASE#1", Line: 6, Col: 11, Original: "+"}
+	errBuf.Reset()
+	if _, err := mr.discoverMutants(context.Background()); err == nil || !strings.Contains(err.Error(), "suppressed") {
+		t.Errorf("dropped RunMutantID err = %v", err)
+	}
+	if !strings.Contains(errBuf.String(), "suppressed ARITHMETIC_BASE") {
+		t.Errorf("verbose should log suppressed mutant to stderr, got %q", errBuf.String())
+	}
+
+	// discoverMutants without RunMutantID: counts both pending and not-covered, and callSuppressed.
+	callEx, _ := discover.NewCallExcluder([]string{"fmt.Println"})
+	src2 := "package m\n\nimport \"fmt\"\n\nfunc F(a int) int {\n\tfmt.Println(a + 1)\n\treturn a + 2\n}\n"
+	if err := os.WriteFile(srcPath, []byte(src2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outBuf.Reset()
+	mr = &mutationRun{
+		projectDir:      dir,
+		pkgs:            []discover.Package{pkg},
+		enabledMutators: enabled,
+		filters:         runFilters{callExcluder: callEx},
+		term:            report.NewTerminal(&outBuf, 0, false, false),
+		pendingCount:    99, // must be reset to 0 before counting
+	}
+	mr.profile, _ = coverage.ParseBytes([]byte("mode: set\n"))
+	if _, err := mr.discoverMutants(context.Background()); err != nil {
+		t.Fatalf("discoverMutants all: %v", err)
+	}
+	if mr.pendingCount != 0 || len(mr.callSuppressed) == 0 || len(mr.suppressed) == 0 {
+		t.Errorf("pending=%d callSup=%d sup=%d", mr.pendingCount, len(mr.callSuppressed), len(mr.suppressed))
+	}
+	wantFound := "found (" + string(rune('0'+len(mr.mutants))) + " not covered, 0 to test)"
+	if len(mr.mutants) == 0 || !strings.Contains(outBuf.String(), wantFound) || !strings.Contains(outBuf.String(), "Discovering mutants...") {
+		t.Errorf("out = %q, want %q (len=%d)", outBuf.String(), wantFound, len(mr.mutants))
+	}
+
+	// changedLines: RunGitDiff error, then success + memoised second call, plus FilterByDiff.
+	gitRootFunc = func(context.Context, string) (string, error) { return dir, nil }
+	runGitDiffFunc = func(context.Context, string, string) (map[string][]discover.LineRange, error) {
+		return nil, boom
+	}
+	mr.cfg.ChangedSince = "main"
+	if _, _, err := mr.changedLines(context.Background()); !errors.Is(err, boom) {
+		t.Errorf("RunGitDiff err = %v, want %v", err, boom)
+	}
+	diffCalls := 0
+	runGitDiffFunc = func(context.Context, string, string) (map[string][]discover.LineRange, error) {
+		diffCalls++
+		return map[string][]discover.LineRange{"a.go": {{Start: 7, End: 7}}}, nil
+	}
+	root, ranges, err := mr.changedLines(context.Background())
+	if err != nil || root != dir || len(ranges["a.go"]) != 1 {
+		t.Fatalf("changedLines = (%q, %v, %v)", root, ranges, err)
+	}
+	// Second call hits diffLoaded memoisation.
+	if _, _, err := mr.changedLines(context.Background()); err != nil || diffCalls != 1 {
+		t.Errorf("changedLines memoisation: err=%v calls=%d", err, diffCalls)
+	}
+	// filterBySource applies FilterByDiff.
+	kept, _, _, err := mr.filterBySource(context.Background(), token.NewFileSet(), []mutator.Mutant{
+		{File: srcPath, Line: 6},
+		{File: srcPath, Line: 7},
+	}, nil, &errBuf)
+	if err != nil || len(kept) != 1 || kept[0].Line != 7 {
+		t.Errorf("filterBySource with diff: kept=%+v err=%v", kept, err)
+	}
+}
+
+func TestPipelineCoverageBaselineCacheAndBuildMap(t *testing.T) {
+	origErr := stderr
+	origCov, origParse, origBase, origMap := runCoverageFunc, parseBytesFunc, measureBaselineFunc, buildTestMapFunc
+	origResolveCov := resolveCoverPkgFunc
+	t.Cleanup(func() {
+		stderr = origErr
+		runCoverageFunc, parseBytesFunc, measureBaselineFunc, buildTestMapFunc = origCov, origParse, origBase, origMap
+		resolveCoverPkgFunc = origResolveCov
+	})
+
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/m\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcPath, []byte("package m\nfunc F() int { return 1 + 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	stderr = &errBuf
+	boom := errors.New("boom")
+
+	// collectCoverage: unreadable profilePath wraps os.ErrNotExist.
+	runCoverageFunc = func(context.Context, string, []string, string, string, string, []string) (string, error) {
+		return filepath.Join(dir, "missing.cov"), nil
+	}
+	mr := &mutationRun{term: report.NewTerminal(&out, 0, false, false)}
+	if err := mr.collectCoverage(context.Background()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing profile err = %v, want os.ErrNotExist", err)
+	}
+
+	// collectCoverage: parseBytesFunc error propagates.
+	covPath := filepath.Join(dir, "cov.out")
+	if err := os.WriteFile(covPath, []byte("mode: set\nexample.com/m/a.go:2.14,2.30 1 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCoverageFunc = func(context.Context, string, []string, string, string, string, []string) (string, error) {
+		return covPath, nil
+	}
+	parseBytesFunc = func([]byte) (*coverage.Profile, error) { return nil, boom }
+	if err := mr.collectCoverage(context.Background()); !errors.Is(err, boom) {
+		t.Errorf("parse err = %v, want %v", err, boom)
+	}
+
+	// collectCoverage: fresh run populates profileBytes and coverStart, prints Phase + PhaseDone.
+	parseBytesFunc = coverage.ParseBytes
+	out.Reset()
+	mr = &mutationRun{term: report.NewTerminal(&out, 0, false, false)}
+	if err := mr.collectCoverage(context.Background()); err != nil {
+		t.Fatalf("collectCoverage fresh: %v", err)
+	}
+	if len(mr.profileBytes) == 0 || mr.coverStart.IsZero() {
+		t.Errorf("profileBytes=%d coverStart=%v", len(mr.profileBytes), mr.coverStart)
+	}
+	if !strings.Contains(out.String(), "Collecting coverage...") || !strings.Contains(out.String(), "done (") || strings.Contains(out.String(), ", cached") {
+		t.Errorf("fresh collectCoverage output = %q", out.String())
+	}
+
+	// cachedCoverageProfile: integration uses mr.rDirs (distinct from mr.pkgs).
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir2, "b.go"), []byte("package b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h := cache.NewHasher(nil, cache.Deps{})
+	mrInt := &mutationRun{
+		projectDir:  dir,
+		rDirs:       []string{dir, dir2},
+		pkgs:        []discover.Package{{Dir: dir}},
+		cfg:         config.Config{Integration: true},
+		hasher:      h,
+		loadedCache: &cache.Cache{},
+		term:        report.NewTerminal(&out, 0, false, false),
+	}
+	// First call misses (empty cache) and hashes mr.rDirs (different from hashing only mr.pkgs).
+	if hit := mrInt.cachedCoverageProfile(context.Background()); hit || mrInt.coverageKey == "" {
+		t.Fatalf("first cachedCoverageProfile: hit=%v key=%q", hit, mrInt.coverageKey)
+	}
+	key := mrInt.coverageKey
+	mrOnlyDir := &mutationRun{
+		projectDir:  dir,
+		rDirs:       []string{dir},
+		pkgs:        []discover.Package{{Dir: dir}},
+		cfg:         config.Config{Integration: true},
+		hasher:      cache.NewHasher(nil, cache.Deps{}),
+		loadedCache: &cache.Cache{},
+	}
+	mrOnlyDir.cachedCoverageProfile(context.Background())
+	if mrOnlyDir.coverageKey == key {
+		t.Error("integration cachedCoverageProfile did not hash mr.rDirs")
+	}
+
+	// Wrong CoverageKey with non-empty profile -> miss (kills key == check -> true).
+	mrInt.loadedCache.CoverageKey = "wrong-key"
+	mrInt.loadedCache.CoverageProfile = "mode: set\n"
+	if mrInt.cachedCoverageProfile(context.Background()) {
+		t.Error("mismatched CoverageKey should miss")
+	}
+
+	// Key matches but CoverageProfile == "" -> miss.
+	mrInt.loadedCache.CoverageKey = key
+	mrInt.loadedCache.CoverageProfile = ""
+	if mrInt.cachedCoverageProfile(context.Background()) {
+		t.Error("empty CoverageProfile should miss")
+	}
+
+	// Key matches + non-empty profile, but parseBytesFunc fails -> miss.
+	mrInt.loadedCache.CoverageProfile = "mode: set\n"
+	parseBytesFunc = func([]byte) (*coverage.Profile, error) { return nil, boom }
+	if mrInt.cachedCoverageProfile(context.Background()) {
+		t.Error("parse error should miss")
+	}
+
+	// Key matches + valid profile -> hit! Also test via collectCoverage to check ", cached" suffix.
+	parseBytesFunc = coverage.ParseBytes
+	out.Reset()
+	mrInt.profile = nil
+	runCoverageFunc = func(context.Context, string, []string, string, string, string, []string) (string, error) {
+		return "", errors.New("should not run coverage on cache hit")
+	}
+	if err := mrInt.collectCoverage(context.Background()); err != nil {
+		t.Fatalf("collectCoverage cached: %v", err)
+	}
+	if !mrInt.coverFromCache || mrInt.profile == nil || !strings.Contains(out.String(), ", cached") {
+		t.Errorf("cached collectCoverage: fromCache=%v profile=%v out=%q", mrInt.coverFromCache, mrInt.profile != nil, out.String())
+	}
+
+	// Non-integration with coverPkg resolution error -> derr != nil -> miss, key stays "".
+	resolveCoverPkgFunc = func(context.Context, string, []string, string) ([]discover.Package, error) {
+		return nil, boom
+	}
+	mrNonInt := &mutationRun{
+		projectDir:  dir,
+		pkgs:        []discover.Package{{Dir: dir}},
+		coverPkgEff: "./...",
+		hasher:      h,
+		loadedCache: &cache.Cache{CoverageKey: "", CoverageProfile: "mode: set\n"},
+	}
+	if mrNonInt.cachedCoverageProfile(context.Background()) || mrNonInt.coverageKey != "" {
+		t.Errorf("derr should skip hashing and miss: key=%q", mrNonInt.coverageKey)
+	}
+	// Non-integration with non-existent pkg dir -> HashCoverageInputs returns error -> key stays "".
+	mrBadDir := &mutationRun{
+		projectDir:  dir,
+		pkgs:        []discover.Package{{Dir: filepath.Join(dir, "nope")}},
+		hasher:      h,
+		loadedCache: &cache.Cache{CoverageKey: "", CoverageProfile: "mode: set\n"},
+	}
+	if mrBadDir.cachedCoverageProfile(context.Background()) || mrBadDir.coverageKey != "" {
+		t.Errorf("herr should miss: key=%q", mrBadDir.coverageKey)
+	}
+
+	// measureBaseline: adaptive true ("ceiling") vs false ("timeout") and baseline * coefficient.
+	measureBaselineFunc = func(context.Context, string, []string, string, []string) (time.Duration, error) {
+		return 2 * time.Second, nil
+	}
+	for _, adaptive := range []bool{true, false} {
+		out.Reset()
+		mr = &mutationRun{
+			cfg:  config.Config{TimeoutCoefficient: 5, AdaptiveTimeout: adaptive},
+			term: report.NewTerminal(&out, 0, false, false),
+		}
+		if err := mr.measureBaseline(context.Background()); err != nil {
+			t.Fatalf("measureBaseline: %v", err)
+		}
+		if mr.testTimeout != 10*time.Second {
+			t.Errorf("testTimeout = %v, want 10s", mr.testTimeout)
+		}
+		wantLabel := "timeout"
+		if adaptive {
+			wantLabel = "ceiling"
+		}
+		if !strings.Contains(out.String(), "Measuring baseline...") || !strings.Contains(out.String(), wantLabel+": 10s") {
+			t.Errorf("measureBaseline(%v) out = %q", adaptive, out.String())
+		}
+	}
+
+	// preReadSources attaches srcCache to mr.hasher.
+	pkg := discover.Package{ImportPath: "example.com/m", Dir: dir, GoFiles: []string{"a.go"}}
+	h2 := cache.NewHasher(nil, cache.Deps{})
+	mr = &mutationRun{pkgs: []discover.Package{pkg}, hasher: h2}
+	// Prime memoized hash, then provide different in-memory bytes via preReadSources;
+	// SetSrcCache must clear the memoized hash and hash the in-memory bytes instead.
+	hashOf := func(h *cache.Hasher) string {
+		c := &cache.Cache{}
+		c.Update([]mutator.Mutant{{File: srcPath, RelFile: "a.go", Status: mutator.StatusKilled}}, h, dir)
+		return c.Entries[0].PkgHash
+	}
+	oldHash := hashOf(h2)
+	if err := mr.preReadSources(map[string]*discover.ParsedFile{
+		srcPath: {Src: []byte("package m\nfunc F() int { return 99 }\n")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	newHash := hashOf(h2)
+	if oldHash == newHash {
+		t.Error("preReadSources did not call mr.hasher.SetSrcCache")
+	}
+
+	// buildTestMap: pendingCount == 0 skips; ctx cancelled returns ctx.Err(); non-coverpkg error warns & falls back;
+	// success prints done and warnings.
+	called := false
+	buildTestMapFunc = func(context.Context, string, []string, coverage.BuildOptions) (*coverage.TestMap, error) {
+		called = true
+		return nil, boom
+	}
+	mr = &mutationRun{pendingCount: 0, term: report.NewTerminal(&out, 0, false, false)}
+	if err := mr.buildTestMap(context.Background()); err != nil || called {
+		t.Errorf("pendingCount=0: err=%v called=%v", err, called)
+	}
+
+	// pendingCount == 1 must call buildTestMapFunc (kills 0 -> 1).
+	out.Reset()
+	errBuf.Reset()
+	mr = &mutationRun{pendingCount: 1, testMap: &coverage.TestMap{}, term: report.NewTerminal(&out, 0, false, false)}
+	if err := mr.buildTestMap(context.Background()); err != nil {
+		t.Fatalf("non-coverpkg fallback err = %v", err)
+	}
+	if mr.testMap != nil || !strings.Contains(errBuf.String(), "warning: per-test coverage map failed") ||
+		!strings.Contains(out.String(), "Building per-test coverage map...") || !strings.Contains(out.String(), "skipped") {
+		t.Errorf("fallback: testMap=%v errBuf=%q out=%q", mr.testMap, errBuf.String(), out.String())
+	}
+
+	// Cancelled ctx returns ctx.Err().
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := mr.buildTestMap(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled buildTestMap err = %v, want context.Canceled", err)
+	}
+
+	// Success prints "done" and emits every warning from the TestMap.
+	out.Reset()
+	errBuf.Reset()
+	tmWithWarn := coverage.NewTestMapForTesting(coverage.TestMapFixture{Warnings: []string{"w1", "w2"}})
+	buildTestMapFunc = func(context.Context, string, []string, coverage.BuildOptions) (*coverage.TestMap, error) {
+		return tmWithWarn, nil
+	}
+	if err := mr.buildTestMap(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "done") {
+		t.Errorf("buildTestMap success out = %q", out.String())
+	}
+	if !strings.Contains(errBuf.String(), "warning: per-test coverage map: w1\nwarning: per-test coverage map: w2\n") {
+		t.Errorf("buildTestMap warnings stderr = %q", errBuf.String())
+	}
+}
+
+func TestPipelineApplyCacheRunMutantsCheckpointReportsAndThresholds(t *testing.T) {
+	origOut, origErr := stdout, stderr
+	origPool, origTCE, origSave, origSince := runPoolFunc, runTCEFunc, cacheSaveFunc, timeSinceFunc
+	t.Cleanup(func() {
+		stdout, stderr = origOut, origErr
+		runPoolFunc, runTCEFunc, cacheSaveFunc, timeSinceFunc = origPool, origTCE, origSave, origSince
+	})
+
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "a.go")
+	src := []byte("package m\nfunc F() int { return 1 + 2 }\n")
+	if err := os.WriteFile(srcPath, src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	stdout, stderr = &out, &errBuf
+
+	// applyCache: nil loadedCache, RunMutantID != "", 0 hits, hits with DetectEquivalent=false (demotes), DetectEquivalent=true (keeps).
+	m1 := mutator.Mutant{File: srcPath, RelFile: "a.go", Line: 2, Col: 25, Type: mutator.ArithmeticBase, StartOffset: 30, EndOffset: 31, Original: "+", Replacement: "-", Status: mutator.StatusPending}
+	m2 := mutator.Mutant{File: srcPath, RelFile: "a.go", Line: 2, Col: 23, Type: mutator.IntegerIncrement, StartOffset: 28, EndOffset: 29, Original: "1", Replacement: "2", Status: mutator.StatusPending}
+	h := cache.NewHasher(map[string][]byte{srcPath: src}, cache.Deps{})
+	c := &cache.Cache{SchemaVersion: cache.SchemaVersion, GoModule: "example.com/m"}
+	m1Eq := m1
+	m1Eq.Status = mutator.StatusEquivalent
+	c.Update([]mutator.Mutant{m1Eq}, h, dir)
+
+	// nil loadedCache with empty RunMutantID returns early without panicking.
+	mrNilCache := &mutationRun{loadedCache: nil, mutants: []mutator.Mutant{m1}, pendingCount: 1}
+	mrNilCache.applyCache()
+	if mrNilCache.pendingCount != 1 {
+		t.Errorf("nil cache changed pendingCount to %d", mrNilCache.pendingCount)
+	}
+
+	// RunMutantID set -> skips cache.
+	mr := &mutationRun{
+		cfg:          config.Config{RunMutantID: "x"},
+		loadedCache:  c,
+		hasher:       h,
+		mutants:      []mutator.Mutant{m1, m2},
+		pendingCount: 2,
+		term:         report.NewTerminal(&out, 0, false, false),
+	}
+	mr.applyCache()
+	if mr.pendingCount != 2 || mr.mutants[0].Status != mutator.StatusPending {
+		t.Errorf("RunMutantID should bypass cache: pending=%d status=%v", mr.pendingCount, mr.mutants[0].Status)
+	}
+
+	// 0 hits -> returns early without Info output.
+	out.Reset()
+	mr = &mutationRun{
+		loadedCache:  &cache.Cache{SchemaVersion: cache.SchemaVersion},
+		hasher:       h,
+		mutants:      []mutator.Mutant{m1},
+		pendingCount: 1,
+		term:         report.NewTerminal(&out, 0, false, false),
+	}
+	mr.applyCache()
+	if out.Len() != 0 || mr.pendingCount != 1 {
+		t.Errorf("0 hits should not log: out=%q pending=%d", out.String(), mr.pendingCount)
+	}
+
+	// 1 hit out of 3 pending with DetectEquivalent=false -> pendingCount becomes 2 (kills -= -> += and -= -> =),
+	// EQUIVALENT demoted to LIVED.
+	out.Reset()
+	mr = &mutationRun{
+		loadedCache:  c,
+		hasher:       h,
+		mutants:      []mutator.Mutant{m1, m2},
+		pendingCount: 3,
+		term:         report.NewTerminal(&out, 0, false, false),
+	}
+	mr.applyCache()
+	if mr.pendingCount != 2 || mr.mutants[0].Status != mutator.StatusLived {
+		t.Errorf("applyCache demote: pending=%d status=%v", mr.pendingCount, mr.mutants[0].Status)
+	}
+
+	// DetectEquivalent=true keeps EQUIVALENT.
+	mr = &mutationRun{
+		cfg:          config.Config{DetectEquivalent: true},
+		loadedCache:  c,
+		hasher:       h,
+		mutants:      []mutator.Mutant{m1, m2},
+		pendingCount: 2,
+		term:         report.NewTerminal(&out, 0, false, false),
+	}
+	mr.applyCache()
+	if mr.mutants[0].Status != mutator.StatusEquivalent {
+		t.Errorf("DetectEquivalent=true should preserve EQUIVALENT, got %v", mr.mutants[0].Status)
+	}
+
+	// demoteEquivalents visits all elements (kills range break).
+	ms := []mutator.Mutant{{Status: mutator.StatusKilled}, {Status: mutator.StatusEquivalent}}
+	demoteEquivalents(ms)
+	if ms[0].Status != mutator.StatusKilled || ms[1].Status != mutator.StatusLived {
+		t.Errorf("demoteEquivalents = %+v", ms)
+	}
+
+	// checkpoint: nil cache, interval <= 0, interval == 1ns, timeSinceFunc exact boundary (< vs <=), save error warning, lastCheckpoint update.
+	saves := 0
+	var saveErr error
+	cacheSaveFunc = func(*cache.Cache, string) error {
+		saves++
+		return saveErr
+	}
+	mr = &mutationRun{loadedCache: nil}
+	mr.checkpoint(true)
+	if saves != 0 {
+		t.Error("nil cache should not save")
+	}
+
+	mr = &mutationRun{
+		cfg:         config.Config{Cache: "c.json", CheckpointInterval: 0},
+		loadedCache: &cache.Cache{},
+		hasher:      h,
+		projectDir:  dir,
+		mutants:     []mutator.Mutant{m1Eq},
+	}
+	mr.checkpoint(false) // interval == 0 skips when !force (kills <= -> <)
+	if saves != 0 {
+		t.Error("interval=0 force=false should not save")
+	}
+	mr.cfg.CheckpointInterval = -1
+	mr.checkpoint(false)
+	if saves != 0 {
+		t.Error("interval=-1 force=false should not save")
+	}
+	mr.cfg.CheckpointInterval = 0
+	mr.checkpoint(true) // force=true saves even with interval=0
+	if saves != 1 || len(mr.loadedCache.Entries) != 1 {
+		t.Errorf("force=true should update and save: saves=%d entries=%d", saves, len(mr.loadedCache.Entries))
+	}
+
+	// Exact boundary: timeSinceFunc == CheckpointInterval (1ns) must save (kills < -> <= and 0 -> 1).
+	saves = 0
+	mr.cfg.CheckpointInterval = 1
+	timeSinceFunc = func(time.Time) time.Duration { return 1 }
+	mr.lastCheckpoint = time.Time{}
+	mr.checkpoint(false)
+	if saves != 1 || mr.lastCheckpoint.IsZero() {
+		t.Errorf("exact boundary should save and update lastCheckpoint: saves=%d ts=%v", saves, mr.lastCheckpoint)
+	}
+	// Below interval must skip.
+	saves = 0
+	timeSinceFunc = func(time.Time) time.Duration { return 0 }
+	mr.checkpoint(false)
+	if saves != 0 {
+		t.Error("below interval should skip")
+	}
+	// Save error warns on stderr and does NOT update lastCheckpoint.
+	errBuf.Reset()
+	saveErr = errors.New("disk full")
+	mr.lastCheckpoint = time.Time{}
+	timeSinceFunc = func(time.Time) time.Duration { return 10 }
+	mr.checkpoint(false)
+	if !strings.Contains(errBuf.String(), "warning: writing cache") || !mr.lastCheckpoint.IsZero() {
+		t.Errorf("save error: stderr=%q lastCheckpoint=%v", errBuf.String(), mr.lastCheckpoint)
+	}
+	saveErr = nil
+
+	// runMutants: exercises BeginProgress, OnResult, checkpoint(false) in pool + TCE,
+	// DetectEquivalent phase lines, CoverageKey/CoverageProfile stamping (and not stamping when coverFromCache or empty key).
+	out.Reset()
+	saves = 0
+	timeSinceFunc = func(time.Time) time.Duration { return time.Hour }
+	runPoolFunc = func(_ context.Context, _ int, _ runner.ExecOpts, _ runner.TimeoutPolicy, _ string, _ map[string][]byte, _ string, _ *coverage.TestMap, mutants []mutator.Mutant, onResult func(mutator.Mutant)) {
+		mutants[0].Status = mutator.StatusLived
+		onResult(mutants[0])
+	}
+	runTCEFunc = func(_ context.Context, _, _ string, _ map[string][]byte, mutants []mutator.Mutant, _ int, _ string, onResult func(mutator.Mutant)) int {
+		mutants[0].Status = mutator.StatusEquivalent
+		onResult(mutants[0])
+		return 1
+	}
+	mr = &mutationRun{
+		cfg:          config.Config{Cache: "c.json", CheckpointInterval: time.Second, DetectEquivalent: true, Verbose: true},
+		loadedCache:  &cache.Cache{},
+		hasher:       h,
+		projectDir:   dir,
+		mutants:      []mutator.Mutant{m1},
+		pendingCount: 1,
+		coverageKey:  "k1",
+		profileBytes: []byte("mode: set\n"),
+		term:         report.NewTerminal(&out, 0, true, false),
+	}
+	mr.runMutants(context.Background())
+	// saves: 1 from pool onResult, 1 from TCE onResult, 1 from final flush = 3.
+	if saves != 3 {
+		t.Errorf("runMutants saves = %d, want 3", saves)
+	}
+	if mr.loadedCache.CoverageKey != "k1" || mr.loadedCache.CoverageProfile != "mode: set\n" {
+		t.Errorf("coverage not stamped into cache: key=%q prof=%q", mr.loadedCache.CoverageKey, mr.loadedCache.CoverageProfile)
+	}
+	if !strings.Contains(out.String(), "[1/1]") || !strings.Contains(out.String(), "Detecting equivalent mutants...") || !strings.Contains(out.String(), "1 equivalent") {
+		t.Errorf("runMutants stdout = %q", out.String())
+	}
+
+	// coverFromCache=true must NOT overwrite CoverageProfile with nil profileBytes.
+	mr.loadedCache.CoverageProfile = "kept"
+	mr.coverFromCache = true
+	mr.profileBytes = nil
+	mr.runMutants(context.Background())
+	if mr.loadedCache.CoverageProfile != "kept" {
+		t.Errorf("coverFromCache=true overwrote profile: %q", mr.loadedCache.CoverageProfile)
+	}
+	// Empty coverageKey must NOT overwrite CoverageKey.
+	mr.coverFromCache = false
+	mr.coverageKey = ""
+	mr.loadedCache.CoverageKey = "old"
+	mr.runMutants(context.Background())
+	if mr.loadedCache.CoverageKey != "old" {
+		t.Errorf("empty coverageKey overwrote key: %q", mr.loadedCache.CoverageKey)
+	}
+
+	// nil loadedCache with non-empty coverageKey must NOT panic (kills mr.loadedCache != nil -> true).
+	mrNoCache := &mutationRun{
+		mutants:      []mutator.Mutant{m1},
+		coverageKey:  "k1",
+		profileBytes: []byte("mode: set\n"),
+		term:         report.NewTerminal(&out, 0, false, false),
+	}
+	mrNoCache.runMutants(context.Background())
+
+	// Seeded lastCheckpoint suppresses immediate periodic checkpoint during pool.Run
+	// (kills STATEMENT_REMOVE on mr.lastCheckpoint = time.Now()).
+	saves = 0
+	timeSinceFunc = time.Since
+	mrSeed := &mutationRun{
+		cfg:          config.Config{Cache: "c.json", CheckpointInterval: time.Hour},
+		loadedCache:  &cache.Cache{},
+		hasher:       h,
+		projectDir:   dir,
+		mutants:      []mutator.Mutant{m1},
+		pendingCount: 1,
+		term:         report.NewTerminal(&out, 0, false, false),
+	}
+	mrSeed.runMutants(context.Background())
+	if saves != 1 {
+		t.Errorf("seeded lastCheckpoint should only flush once at end, got %d saves", saves)
+	}
+
+	// TTY heartbeat + FinishProgress: StartHeartbeat paints idle line, StopHeartbeat emits \r\033[K,
+	// FinishProgress ends the bar line with \n before DetectEquivalent phase.
+	var ttyOut ttyBuffer
+	runPoolFunc = func(_ context.Context, _ int, _ runner.ExecOpts, _ runner.TimeoutPolicy, _ string, _ map[string][]byte, _ string, _ *coverage.TestMap, mutants []mutator.Mutant, onResult func(mutator.Mutant)) {
+		// Wait briefly so the heartbeat paints its immediate 0s frame; no onResult so
+		// StopHeartbeat at line 705 (not OnResult) is what clears the heartbeat line.
+		time.Sleep(15 * time.Millisecond)
+		mutants[0].Status = mutator.StatusLived
+		_ = onResult
+	}
+	mrTTY := &mutationRun{
+		cfg:          config.Config{DetectEquivalent: true},
+		mutants:      []mutator.Mutant{m1},
+		pendingCount: 1,
+		term:         report.NewTerminal(&ttyOut, 0, false, false),
+	}
+	mrTTY.runMutants(context.Background())
+	ttyStr := ttyOut.String()
+	if !strings.Contains(ttyStr, "(compiling)") {
+		t.Errorf("expected StartHeartbeat '(compiling)' line, got %q", ttyStr)
+	}
+	clearIdx := strings.Index(ttyStr, "\r\033[K")
+	eqIdx := strings.Index(ttyStr, "Detecting equivalent")
+	if clearIdx < 0 || eqIdx <= 0 || clearIdx > eqIdx {
+		t.Errorf("expected StopHeartbeat clear-to-EOL before equivalence phase, got %q", ttyStr)
+	}
+	if ttyStr[eqIdx-1] != '\n' {
+		t.Errorf("expected FinishProgress newline before equivalence phase, got %q", ttyStr)
+	}
+
+	// Real default runTCEFunc returns equivalent count (kills default closure RETURN_ZERO).
+	tceDir := t.TempDir()
+	tceSrc := []byte("package tcet\n\nfunc Zero(x int) int { return x + 0 }\n")
+	tceFile := filepath.Join(tceDir, "z.go")
+	if err := os.WriteFile(filepath.Join(tceDir, "go.mod"), []byte("module tcet\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tceFile, tceSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plus := bytes.IndexByte(tceSrc, '+')
+	tceMutants := []mutator.Mutant{{
+		Type: mutator.ArithmeticBase, File: tceFile, Pkg: "tcet",
+		Original: "+", Replacement: "-", StartOffset: plus, EndOffset: plus + 1,
+		Status: mutator.StatusLived,
+	}}
+	if eq := origTCE(context.Background(), tceDir, "", map[string][]byte{tceFile: tceSrc}, tceMutants, 1, t.TempDir(), nil); eq != 1 {
+		t.Errorf("default runTCEFunc eq = %d, want 1", eq)
+	}
+
+	// writeReports: JSON, Stryker, HTML, GitHub annotations, and every error wrap.
+	out.Reset()
+	repDir := t.TempDir()
+	mr = &mutationRun{
+		cfg:        config.Config{Output: filepath.Join(repDir, "r.json")},
+		opts:       runOptions{strykerOutput: filepath.Join(repDir, "s.json"), htmlOutput: filepath.Join(repDir, "h.html"), annotations: "github"},
+		projectDir: dir,
+		goModule:   "example.com/m",
+		mutants:    []mutator.Mutant{{File: srcPath, RelFile: "a.go", Line: 2, Col: 25, Original: "+", Replacement: "-", Status: mutator.StatusLived, StableID: "id1"}},
+		coverStart: time.Now(),
+		term:       report.NewTerminal(&out, 0, false, false),
+	}
+	if _, err := mr.writeReports(); err != nil {
+		t.Fatalf("writeReports all: %v", err)
+	}
+	if !strings.Contains(out.String(), "Efficacy:") || !strings.Contains(out.String(), "Report:") ||
+		!strings.Contains(out.String(), "Stryker report:") || !strings.Contains(out.String(), "HTML report:") ||
+		!strings.Contains(out.String(), "::warning ") {
+		t.Errorf("writeReports stdout missing sections:\n%s", out.String())
+	}
+	// Stryker-only and HTML-only (kills || -> && and both EXPRESSION_REMOVE).
+	mr.opts.htmlOutput = ""
+	mr.opts.annotations = ""
+	if _, err := mr.writeReports(); err != nil {
+		t.Fatalf("stryker only: %v", err)
+	}
+	mr.opts.strykerOutput = ""
+	mr.opts.htmlOutput = filepath.Join(repDir, "h2.html")
+	if _, err := mr.writeReports(); err != nil {
+		t.Fatalf("html only: %v", err)
+	}
+	// Error paths & %w wrapping for JSON, EncodeStryker, WriteStrykerBytes, WriteHTMLBytes, WriteGitHubAnnotations.
+	mr.cfg.Output = repDir // directory -> write error
+	if _, err := mr.writeReports(); err == nil || errors.Unwrap(err) == nil {
+		t.Errorf("JSON write err = %v", err)
+	}
+	mr.cfg.Output = filepath.Join(repDir, "r2.json")
+	mr.opts.strykerOutput = filepath.Join(repDir, "s2.json")
+	mr.opts.htmlOutput = ""
+	mr.mutants = []mutator.Mutant{{File: filepath.Join(dir, "missing.go"), RelFile: "missing.go", Line: 1, Col: 1, Status: mutator.StatusKilled}}
+	if _, err := mr.writeReports(); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("EncodeStryker err = %v, want wrapped ErrNotExist", err)
+	}
+	mr.mutants[0].File = srcPath
+	mr.opts.strykerOutput = repDir // directory -> WriteStrykerBytes error
+	if _, err := mr.writeReports(); err == nil || errors.Unwrap(err) == nil {
+		t.Errorf("WriteStrykerBytes err = %v", err)
+	}
+	mr.opts.strykerOutput = ""
+	mr.opts.htmlOutput = repDir // directory -> WriteHTMLBytes error
+	if _, err := mr.writeReports(); err == nil || errors.Unwrap(err) == nil {
+		t.Errorf("WriteHTMLBytes err = %v", err)
+	}
+	mr.opts.htmlOutput = ""
+	mr.opts.annotations = "github"
+	mr.mutants[0].Status = mutator.StatusLived
+	boom := errors.New("annot boom")
+	stdout = failingWriter{err: boom}
+	if _, err := mr.writeReports(); !errors.Is(err, boom) {
+		t.Errorf("WriteGitHubAnnotations err = %v, want %v", err, boom)
+	}
+	stdout = &out
+
+	// checkThresholds: warnInfraErrors, runTarget non-verdict (TIMEOUT/INFRA), runTarget KILLED/LIVED,
+	// efficacy zero-denom, efficacy boundary (< vs <=), mcover zero-denom, mcover boundary (< vs <=),
+	// exact mcover formula (tested/(tested+notCovered)*100) and threshold 0.5 (kills 0 -> 1).
+	errBuf.Reset()
+	mr = &mutationRun{}
+	if err := mr.checkThresholds(&report.Report{MutantsInfraError: 1, MutantsTotal: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(errBuf.String(), "ended in INFRA ERROR") {
+		t.Errorf("expected infra warning, got %q", errBuf.String())
+	}
+
+	// runTarget KILLED & LIVED pass; TIMED OUT fails.
+	for _, st := range []mutator.MutantStatus{mutator.StatusKilled, mutator.StatusLived} {
+		target := mutator.Mutant{Status: st}
+		mr = &mutationRun{runTarget: &target}
+		if err := mr.checkThresholds(&report.Report{}); err != nil {
+			t.Errorf("runTarget status %v should pass, got %v", st, err)
+		}
+	}
+	toTarget := mutator.Mutant{Status: mutator.StatusTimedOut}
+	mr = &mutationRun{cfg: config.Config{RunMutantID: "id1"}, runTarget: &toTarget}
+	if err := mr.checkThresholds(&report.Report{}); err == nil || !strings.Contains(err.Error(), "produced no verdict") {
+		t.Errorf("runTarget TIMED OUT err = %v", err)
+	}
+
+	// Zero denominators skip with stderr notice; threshold=0.5 kills 0 -> 1.
+	errBuf.Reset()
+	mr = &mutationRun{opts: runOptions{thresholdEfficacy: 0.5, thresholdMcover: 0.5}}
+	if err := mr.checkThresholds(&report.Report{}); err != nil {
+		t.Errorf("zero denom should skip: %v", err)
+	}
+	if !strings.Contains(errBuf.String(), "--threshold-efficacy not evaluated") ||
+		!strings.Contains(errBuf.String(), "--threshold-mcover not evaluated") {
+		t.Errorf("zero denom stderr = %q", errBuf.String())
+	}
+
+	// Efficacy fail prints exact mcover: 1 killed + 1 lived + 2 not covered => mcover = 2/4*100 = 50.00%, efficacy = 50.00%.
+	mr = &mutationRun{opts: runOptions{thresholdEfficacy: 60}}
+	err := mr.checkThresholds(&report.Report{MutantsKilled: 1, MutantsLived: 1, MutantsNotCovered: 2, TestEfficacy: 50})
+	var ee *exitError
+	if !errors.As(err, &ee) || ee.code != exitCodeEfficacy || !strings.Contains(err.Error(), "mutant coverage: 50.00%") {
+		t.Errorf("efficacy fail err = %v", err)
+	}
+	// Exact boundary: TestEfficacy == thresholdEfficacy passes (kills < -> <=).
+	mr = &mutationRun{opts: runOptions{thresholdEfficacy: 50, thresholdMcover: 50}}
+	if err := mr.checkThresholds(&report.Report{MutantsKilled: 1, MutantsLived: 1, MutantsNotCovered: 2, TestEfficacy: 50}); err != nil {
+		t.Errorf("exact boundary should pass: %v", err)
+	}
+	// 1 tested (0 lived) + 0 not covered -> mcover=100% (kills tested == 0 -> == 1 and mcoverDenom == 0 -> == 1).
+	mr = &mutationRun{opts: runOptions{thresholdEfficacy: 50, thresholdMcover: 50}}
+	errBuf.Reset()
+	if err := mr.checkThresholds(&report.Report{MutantsKilled: 1, TestEfficacy: 100}); err != nil || errBuf.Len() != 0 {
+		t.Errorf("single tested mutant: err=%v stderr=%q", err, errBuf.String())
+	}
+	// Threshold == 0 does NOT warn on zero denom (kills threshold > 0 -> >= 0 and > -1).
+	mr = &mutationRun{opts: runOptions{thresholdEfficacy: 0, thresholdMcover: 0}}
+	errBuf.Reset()
+	if err := mr.checkThresholds(&report.Report{}); err != nil || errBuf.Len() != 0 {
+		t.Errorf("zero threshold should not warn: err=%v stderr=%q", err, errBuf.String())
+	}
+	// mcover fail: 1 killed + 1 not covered => 50% < 60%.
+	mr = &mutationRun{opts: runOptions{thresholdMcover: 60}}
+	err = mr.checkThresholds(&report.Report{MutantsKilled: 1, MutantsNotCovered: 1, TestEfficacy: 100})
+	if !errors.As(err, &ee) || ee.code != exitCodeMutantCoverage || !strings.Contains(err.Error(), "50.00%") {
+		t.Errorf("mcover fail err = %v", err)
+	}
+}

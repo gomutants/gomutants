@@ -23,6 +23,19 @@ import (
 	"github.com/gomutants/gomutants/internal/tce"
 )
 
+// Pipeline test seams local to pipeline.go.
+var (
+	timeSinceFunc  = time.Since
+	gitRootFunc    = discover.GitRoot
+	runGitDiffFunc = discover.RunGitDiff
+	runPoolFunc    = func(ctx context.Context, workers int, exec runner.ExecOpts, policy runner.TimeoutPolicy, tmpDir string, srcCache map[string][]byte, projectDir string, tm *coverage.TestMap, mutants []mutator.Mutant, onResult func(mutator.Mutant)) {
+		runner.NewPool(workers, exec, policy, tmpDir, srcCache, projectDir, tm).Run(ctx, mutants, onResult)
+	}
+	runTCEFunc = func(ctx context.Context, projectDir, tags string, srcCache map[string][]byte, mutants []mutator.Mutant, workers int, tmpDir string, onResult func(mutator.Mutant)) int {
+		return tce.NewDetector(projectDir, tags, srcCache).Run(ctx, mutants, workers, tmpDir, onResult)
+	}
+)
+
 // mutationRun is the state one gomutants invocation carries from phase to
 // phase. run() calls the phase methods in a fixed order; each method reads
 // what earlier phases set and may set or narrow fields for later ones.
@@ -166,7 +179,7 @@ func (mr *mutationRun) resolvePackages(ctx context.Context) error {
 	packages := mr.opts.packages
 
 	mr.term.Phase("Resolving packages...")
-	mr.pkgs, err = discover.ResolvePackages(ctx, mr.projectDir, packages, mr.cfg.Tags)
+	mr.pkgs, err = resolvePackagesFunc(ctx, mr.projectDir, packages, mr.cfg.Tags)
 	if err != nil {
 		return err
 	}
@@ -537,11 +550,11 @@ func (mr *mutationRun) changedLines(ctx context.Context) (string, map[string][]d
 	if mr.diffLoaded {
 		return mr.diffRoot, mr.diffRanges, nil
 	}
-	root, err := discover.GitRoot(ctx, mr.projectDir)
+	root, err := gitRootFunc(ctx, mr.projectDir)
 	if err != nil {
 		return "", nil, fmt.Errorf("--changed-since requires a git repository: %w", err)
 	}
-	ranges, err := discover.RunGitDiff(ctx, mr.projectDir, mr.cfg.ChangedSince)
+	ranges, err := runGitDiffFunc(ctx, mr.projectDir, mr.cfg.ChangedSince)
 	if err != nil {
 		return "", nil, err
 	}
@@ -631,7 +644,7 @@ func (mr *mutationRun) buildTestMap(ctx context.Context) error {
 // applyCache replays prior verdicts for mutants whose package and covering
 // tests are unchanged since the cached run.
 func (mr *mutationRun) applyCache() {
-	if mr.loadedCache == nil || mr.cfg.RunMutantID != "" {
+	if mr.cfg.RunMutantID != "" {
 		return
 	}
 	hits := mr.loadedCache.Lookup(mr.mutants, mr.hasher)
@@ -673,18 +686,17 @@ func (mr *mutationRun) runMutants(ctx context.Context) {
 	// baseline×coefficient ceiling. testTimeout stays the absolute cap.
 	policy := timeoutPolicyFor(&mr.cfg, mr.testTimeout)
 
-	pool := runner.NewPool(mr.cfg.Workers, runner.ExecOpts{
+	// Seed lastCheckpoint so the first periodic checkpoint fires one full
+	// interval into the run, not on the very first mutant.
+	mr.lastCheckpoint = time.Now()
+	runPoolFunc(ctx, mr.cfg.Workers, runner.ExecOpts{
 		TestCPU:   mr.cfg.TestCPU,
 		Tags:      mr.cfg.Tags,
 		TestFlags: mr.cfg.TestFlagFields(),
 		GOROOT:    mr.goroot,
 		MemoryCap: mr.filters.memCap,
 		Short:     runner.ShortFlagFromEnv(),
-	}, policy, mr.tmpDir, mr.srcCache, mr.projectDir, mr.testMap)
-	// Seed lastCheckpoint so the first periodic checkpoint fires one full
-	// interval into the run, not on the very first mutant.
-	mr.lastCheckpoint = time.Now()
-	pool.Run(ctx, mr.mutants, func(m mutator.Mutant) {
+	}, policy, mr.tmpDir, mr.srcCache, mr.projectDir, mr.testMap, mr.mutants, func(m mutator.Mutant) {
 		mr.term.OnResult(m)
 		mr.checkpoint(false)
 	})
@@ -703,8 +715,7 @@ func (mr *mutationRun) runMutants(ctx context.Context) {
 	// (their Status is no longer LIVED).
 	if mr.cfg.DetectEquivalent {
 		mr.term.Phase("Detecting equivalent mutants...")
-		det := tce.NewDetector(mr.projectDir, mr.cfg.Tags, mr.srcCache)
-		equiv := det.Run(ctx, mr.mutants, mr.cfg.Workers, mr.tmpDir, func(mutator.Mutant) {
+		equiv := runTCEFunc(ctx, mr.projectDir, mr.cfg.Tags, mr.srcCache, mr.mutants, mr.cfg.Workers, mr.tmpDir, func(mutator.Mutant) {
 			mr.checkpoint(false)
 		})
 		mr.term.PhaseDone(fmt.Sprintf("%d equivalent", equiv))
@@ -736,7 +747,7 @@ func (mr *mutationRun) checkpoint(force bool) {
 	if !force && mr.cfg.CheckpointInterval <= 0 {
 		return
 	}
-	if !force && time.Since(mr.lastCheckpoint) < mr.cfg.CheckpointInterval {
+	if !force && timeSinceFunc(mr.lastCheckpoint) < mr.cfg.CheckpointInterval {
 		return
 	}
 	mr.loadedCache.Update(mr.mutants, mr.hasher, mr.projectDir)
@@ -822,9 +833,8 @@ func (mr *mutationRun) checkThresholds(r *report.Report) error {
 	}
 	tested := r.MutantsKilled + r.MutantsLived
 	mcoverDenom := tested + r.MutantsNotCovered
-	mcover := 0.0
-	if mcoverDenom > 0 {
-		mcover = float64(tested) / float64(mcoverDenom) * 100
+	mcoverPct := func() float64 {
+		return float64(tested) / float64(mcoverDenom) * 100
 	}
 
 	if mr.opts.thresholdEfficacy > 0 {
@@ -833,17 +843,17 @@ func (mr *mutationRun) checkThresholds(r *report.Report) error {
 		} else if r.TestEfficacy < mr.opts.thresholdEfficacy {
 			return &exitError{
 				code: exitCodeEfficacy,
-				err:  fmt.Errorf("test efficacy %.2f%% below --threshold-efficacy=%.2f%% (mutant coverage: %.2f%%)", r.TestEfficacy, mr.opts.thresholdEfficacy, mcover),
+				err:  fmt.Errorf("test efficacy %.2f%% below --threshold-efficacy=%.2f%% (mutant coverage: %.2f%%)", r.TestEfficacy, mr.opts.thresholdEfficacy, mcoverPct()),
 			}
 		}
 	}
 	if mr.opts.thresholdMcover > 0 {
 		if mcoverDenom == 0 {
 			fmt.Fprintln(stderr, "gomutants: no covered or testable mutants discovered; --threshold-mcover not evaluated")
-		} else if mcover < mr.opts.thresholdMcover {
+		} else if mc := mcoverPct(); mc < mr.opts.thresholdMcover {
 			return &exitError{
 				code: exitCodeMutantCoverage,
-				err:  fmt.Errorf("mutant coverage %.2f%% below --threshold-mcover=%.2f%% (test efficacy: %.2f%%)", mcover, mr.opts.thresholdMcover, r.TestEfficacy),
+				err:  fmt.Errorf("mutant coverage %.2f%% below --threshold-mcover=%.2f%% (test efficacy: %.2f%%)", mc, mr.opts.thresholdMcover, r.TestEfficacy),
 			}
 		}
 	}

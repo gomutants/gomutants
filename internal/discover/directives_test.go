@@ -383,6 +383,9 @@ func G(a, b int) int {
 		if s.Mutant.Line < 4 || s.Mutant.Line > 9 {
 			t.Errorf("suppressed mutant outside F's body: line=%d type=%s", s.Mutant.Line, s.Mutant.Type)
 		}
+		if s.Reason != "generated" {
+			t.Errorf("suppressed mutant reason = %q, want %q", s.Reason, "generated")
+		}
 	}
 	gKept := false
 	for _, m := range kept {
@@ -421,7 +424,7 @@ var x = 1 + 2
 func TestFilterRegexp(t *testing.T) {
 	src := `package p
 
-// gomutants:disable-regexp ^\s*log\.
+// gomutants:disable-regexp ^\s*log\. reason="logging"
 
 import "log"
 
@@ -437,6 +440,9 @@ func F(a, b int) int {
 	for _, s := range suppressed {
 		if strings.Contains(s.Mutant.Original, "+") && s.Mutant.Line == 8 {
 			logSuppressed = true
+		}
+		if s.Reason != "logging" {
+			t.Errorf("suppressed mutant reason = %q, want %q", s.Reason, "logging")
 		}
 	}
 	if !logSuppressed {
@@ -1166,6 +1172,26 @@ func TestFilterByDirectivesWithCacheNoPrefixFastPath(t *testing.T) {
 	}
 	if len(kept) != 1 {
 		t.Errorf("mutant should survive, got %d kept", len(kept))
+	}
+	// Fast path leaves byLine nil without allocating a map.
+	if idx := buildFileIndex(fset, cache[path], "clean.go", io.Discard); idx.byLine != nil {
+		t.Errorf("no-prefix fast path should leave byLine nil, got %v", idx.byLine)
+	}
+}
+
+// TestBuildFileIndexSkipsLineSplitWithoutPendingOrRegexp pins the optimisation
+// gate in buildFileIndex that avoids splitting source lines when only same-line
+// or disable-func directives are present.
+func TestBuildFileIndexSkipsLineSplitWithoutPendingOrRegexp(t *testing.T) {
+	src := []byte("package p\n\nfunc F(a, b int) int {\n\treturn a + b // gomutants:disable ARITHMETIC_BASE\n}\n")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "same.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := buildFileIndex(fset, &ParsedFile{Src: src, File: file}, "same.go", io.Discard)
+	if idx.lines != nil {
+		t.Errorf("same-line-only directives should not split source lines, got %d lines", len(idx.lines))
 	}
 }
 

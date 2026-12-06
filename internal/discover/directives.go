@@ -106,7 +106,6 @@ func buildFileIndex(fset *token.FileSet, pf *ParsedFile, relPath string, warn io
 	if pf == nil {
 		return &fileIndex{}
 	}
-	// gomutants:disable-next-line BRANCH_IF reason="fast-path optimisation; identical observable when removed (the slow path also yields an empty index for files without the prefix)"
 	if !bytes.Contains(pf.Src, directivePrefixBytes) {
 		return &fileIndex{}
 	}
@@ -129,7 +128,6 @@ func buildFileIndex(fset *token.FileSet, pf *ParsedFile, relPath string, warn io
 	// Only materialise the line array if we actually need to scan source
 	// text — for files with only same-line and disable-func directives,
 	// this skips the allocation entirely.
-	// gomutants:disable-next-line CONDITIONALS_BOUNDARY,INTEGER_DECREMENT reason="optimisation gate; widening `> 0` to `>= 0` or `> -1` (always true) just allocates lines unnecessarily, no observable change"
 	if len(b.pending) > 0 || len(b.idx.regexps) > 0 {
 		b.idx.lines = strings.Split(string(pf.Src), "\n")
 	}

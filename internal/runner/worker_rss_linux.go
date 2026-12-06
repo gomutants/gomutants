@@ -16,13 +16,7 @@ var procRoot = "/proc"
 // proportionally across processes in the group, issue #127), falling back to
 // stat RSS when smaps_rollup is missing or unreadable.
 func scanGroupRSS(watched map[int]bool) (map[int]int64, error) {
-	dir, err := os.Open(procRoot)
-	if err != nil {
-		return nil, err
-	}
-	// gomutants:disable-next-line INTEGER_INCREMENT,INTEGER_DECREMENT reason="-2 and 0 read every name as -1 does: any n <= 0 means all"
-	names, err := dir.Readdirnames(-1)
-	_ = dir.Close()
+	entries, err := os.ReadDir(procRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -33,26 +27,21 @@ func scanGroupRSS(watched map[int]bool) (map[int]int64, error) {
 		rss int64
 	}
 	byGroup := make(map[int][]proc, len(watched))
-	// gomutants:disable-next-line INTEGER_INCREMENT,INTEGER_DECREMENT reason="buffer capacity: any size well above a ~300-byte stat line reads the same"
-	statBuf := make([]byte, 1024)
-	for _, name := range names {
-		if name[0] > '9' {
-			continue
+	var buf bytes.Buffer
+	for _, entry := range entries {
+		if name := entry.Name(); name[0] <= '9' {
+			pgid, rssPages := parseProcStat(readProcFile(procRoot+"/"+name+"/stat", &buf))
+			if watched[pgid] {
+				byGroup[pgid] = append(byGroup[pgid], proc{pid: name, rss: int64(rssPages) * page})
+			}
 		}
-		pgid, rssPages := parseProcStat(readProcFile(procRoot+"/"+name+"/stat", statBuf))
-		if !watched[pgid] {
-			continue
-		}
-		byGroup[pgid] = append(byGroup[pgid], proc{pid: name, rss: int64(rssPages) * page})
 	}
 
-	// gomutants:disable-next-line INTEGER_INCREMENT,INTEGER_DECREMENT reason="buffer capacity: any size well above a ~1 KiB smaps_rollup reads the same"
-	rollupBuf := make([]byte, 4096)
 	table := make(map[int]int64, len(byGroup))
 	for pgid, procs := range byGroup {
 		var total int64
 		for _, p := range procs {
-			if pss, ok := parsePss(readProcFile(procRoot+"/"+p.pid+"/smaps_rollup", rollupBuf)); ok {
+			if pss, ok := parsePss(readProcFile(procRoot+"/"+p.pid+"/smaps_rollup", &buf)); ok {
 				total += pss
 			} else {
 				total += p.rss
@@ -83,14 +72,15 @@ func parsePss(rollup []byte) (int64, bool) {
 	return 0, false
 }
 
-func readProcFile(path string, buf []byte) []byte {
+func readProcFile(path string, buf *bytes.Buffer) []byte {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
-	n, _ := f.Read(buf)
+	buf.Reset()
+	_, _ = buf.ReadFrom(f)
 	_ = f.Close()
-	return buf[:n]
+	return buf.Bytes()
 }
 
 // parseProcStat returns the pgrp (field 5) and rss in pages (field 24) from a

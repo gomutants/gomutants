@@ -146,7 +146,7 @@ func buildStrykerReport(mutants []mutator.Mutant, projectDir, frameworkVersion s
 	// deterministic regardless of dispatch order. The id tiebreak is a
 	// lexicographic compare of stable IDs; it only decides ties between
 	// mutants sharing a start position, where any total order will do.
-	for k, f := range files {
+	for _, f := range files {
 		slices.SortStableFunc(f.Mutants, func(a, b strykerMutantResult) int {
 			return cmp.Or(
 				cmp.Compare(a.Location.Start.Line, b.Location.Start.Line),
@@ -154,7 +154,6 @@ func buildStrykerReport(mutants []mutator.Mutant, projectDir, frameworkVersion s
 				cmp.Compare(a.ID, b.ID),
 			)
 		})
-		files[k] = f
 	}
 
 	return strykerReport{
@@ -215,6 +214,6 @@ func newFileIndex(src []byte) *fileIndex {
 // emitters.
 func (fi *fileIndex) lineCol(off int) (line, col int) {
 	off = min(max(off, 0), len(fi.src))
-	i := max(sort.Search(len(fi.lineStarts), func(i int) bool { return fi.lineStarts[i] > off })-1, 0)
+	i := sort.Search(len(fi.lineStarts), func(i int) bool { return fi.lineStarts[i] > off }) - 1
 	return i + 1, off - fi.lineStarts[i] + 1
 }

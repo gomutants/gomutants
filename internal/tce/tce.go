@@ -196,7 +196,6 @@ func (d *Detector) Run(ctx context.Context, mutants []mutator.Mutant, workers in
 		return mutator.CompareMutant(mutants[a], mutants[b])
 	})
 
-	// gomutants:disable-next-line INTEGER_INCREMENT reason="raising the floor from 1 to 2 still clamps to a worker count >=1 that processes the same survivors, so it's observably equivalent; the killable decrement (floor 0 → no workers) is pinned by the workers=0 test"
 	workers = max(1, workers)
 	work := make(chan int, len(lived))
 	for _, idx := range lived {

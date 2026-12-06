@@ -45,3 +45,14 @@ func TestIsMajorVersion(t *testing.T) {
 		}
 	}
 }
+
+// TestKeepUsesFastPath pins the len(lost)==0 fast path in keepUses: when the
+// patched file introduces no unused symbols, keepUses returns patched directly
+// without parsing original or cloning the slice.
+func TestKeepUsesFastPath(t *testing.T) {
+	patched := []byte("package p\n\nfunc F() int { return 1 }\n")
+	got := keepUses("a.go", []byte("not valid go"), patched)
+	if len(got) != len(patched) || &got[0] != &patched[0] {
+		t.Errorf("keepUses did not take the no-lost fast path")
+	}
+}

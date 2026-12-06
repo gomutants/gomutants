@@ -137,10 +137,7 @@ func parseHunkHeader(line string) (LineRange, bool) {
 	if hasCount {
 		count, _ = strconv.Atoi(countStr)
 	}
-	if count <= 0 {
-		return LineRange{}, false
-	}
-	// With count > 0, end < start only where start+count overflowed.
+	// end < start whenever count <= 0 or start+count overflows.
 	end := start + count - 1
 	if end < start {
 		return LineRange{}, false

@@ -1256,8 +1256,12 @@ func TestIntegerIncrementHandlesUnderscores(t *testing.T) {
 // the guard disabled the helper would silently return a wrapped MinInt64
 // instead of dropping the candidate.
 func TestIntegerIncrementSkipsMaxInt64(t *testing.T) {
-	requireCandidates(t, mutator.IntegerIncrement,
-		"package p\nfunc f() int64 { return 9223372036854775807 }\n", 0)
+	const src = "package p\nfunc f() int64 { return 9223372036854775807 }\n"
+	requireCandidates(t, mutator.IntegerIncrement, src, 0)
+	// Decrementing MaxInt64 does not overflow and must still produce a candidate.
+	assertReplacements(t, mutator.IntegerDecrement, src, []replacementCase{
+		{"9223372036854775807", "9223372036854775806"},
+	})
 }
 
 // TestIntegerIncrementLargeLiteral kills the mutation that narrows
@@ -1301,6 +1305,9 @@ func TestIntegerDecrementSkipsUnparseable(t *testing.T) {
 func TestFloatIncrementSkipsUnparseable(t *testing.T) {
 	requireCandidates(t, mutator.FloatIncrement,
 		"package p\nfunc f() float64 { const x = 1e10000; return x }\n", 0)
+	// Exact math.MaxFloat64 is still finite (kills f > math.MaxFloat64 -> >=).
+	requireCandidates(t, mutator.FloatDecrement,
+		"package p\nfunc f() float64 { return 1.7976931348623157e+308 }\n", 1)
 }
 
 func TestIntegerDecrement(t *testing.T) {
@@ -2495,12 +2502,18 @@ var n int
 var e error
 func f() (string, int) { return "", n }
 func g() (int, error) { return n, e }
+func h() (bool, bool) { return true, false }
+type iface interface{ M() }
+func k() iface { return nil }
 `
 	// Slot 0 of f is phantom for ReturnZero ("" is already the zero value),
-	// slot 1 is not.
+	// slot 1 is not. k returns nil in a named interface slot (already zero).
 	assertReplacements(t, mutator.ReturnZero, src, []replacementCase{{"n", "0"}, {"n", "0"}})
 	// Slot 0 of g belongs to ReturnZero, slot 1 to ReturnErrorNil.
 	assertReplacements(t, mutator.ReturnErrorNil, src, []replacementCase{{"e", "nil"}})
+	// Slot 0 of h already equals ReturnTrue's replacement ("true"); slot 1 must
+	// still be visited (kills Discover's continue -> break on the text match).
+	assertReplacements(t, mutator.ReturnTrue, src, []replacementCase{{"false", "true"}})
 }
 
 func TestReturnValueSkipsUnmutableShapes(t *testing.T) {

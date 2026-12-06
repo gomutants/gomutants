@@ -331,11 +331,11 @@ func TestSummaryShowsCachedLineWhenNonZero(t *testing.T) {
 	term := NewTerminal(&buf, 0, false, false)
 	r := &Report{
 		MutantsKilled: 5, MutantsLived: 1,
-		MutantsTotal: 6, MutantsCached: 4,
+		MutantsTotal: 6, MutantsCached: 1,
 		TestEfficacy: 83.33,
 	}
 	term.Summary(r)
-	if !strings.Contains(buf.String(), "Cached:       4  (skipped)\n") {
+	if !strings.Contains(buf.String(), "Cached:       1  (skipped)\n") {
 		t.Errorf("expected Cached line, got %q", buf.String())
 	}
 }
@@ -816,6 +816,45 @@ func TestStopHeartbeatNoOpWithoutStart(t *testing.T) {
 	term.StopHeartbeat()
 	if buf.Len() != 0 {
 		t.Errorf("StopHeartbeat without Start should emit nothing, got %q", buf.String())
+	}
+}
+
+// TestStopHeartbeatWaitsForDone pins the <-done wait in StopHeartbeat so
+// removing it is caught deterministically without relying on scheduling races.
+func TestStopHeartbeatWaitsForDone(t *testing.T) {
+	var buf syncBuf
+	term := &Terminal{
+		w:      &buf,
+		isTTY:  true,
+		total:  5,
+		start:  time.Now(),
+		hbStop: make(chan struct{}),
+		hbDone: make(chan struct{}),
+	}
+
+	returned := make(chan struct{})
+	go func() {
+		term.StopHeartbeat()
+		close(returned)
+	}()
+
+	select {
+	case <-term.hbStop:
+	case <-time.After(time.Second):
+		t.Fatal("StopHeartbeat did not close hbStop")
+	}
+
+	select {
+	case <-returned:
+		t.Fatal("StopHeartbeat returned before hbDone was closed")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(term.hbDone)
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("StopHeartbeat did not return after hbDone closed")
 	}
 }
 

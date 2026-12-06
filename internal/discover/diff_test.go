@@ -3,7 +3,6 @@ package discover
 import (
 	"context"
 	"errors"
-	"fmt"
 	"go/token"
 	"os"
 	"os/exec"
@@ -14,6 +13,12 @@ import (
 
 	"github.com/gomutants/gomutants/internal/mutator"
 )
+
+func TestDiffMaxBufSize(t *testing.T) {
+	if got, want := diffMaxBufSize, 16<<20; got != want {
+		t.Errorf("diffMaxBufSize = %d, want %d", got, want)
+	}
+}
 
 func TestParseUnifiedDiffSingleHunk(t *testing.T) {
 	in := `diff --git a/foo.go b/foo.go
@@ -191,6 +196,8 @@ diff --git a/b.go b/b.go
 
 // errReader returns the canned bytes once, then a hard error. Used to
 // exercise ParseUnifiedDiff's bufio.Scanner.Err() path.
+var errInjectedDiffRead = errors.New("injected read error")
+
 type errReader struct {
 	data []byte
 	used bool
@@ -198,7 +205,7 @@ type errReader struct {
 
 func (r *errReader) Read(p []byte) (int, error) {
 	if r.used {
-		return 0, fmt.Errorf("injected read error")
+		return 0, errInjectedDiffRead
 	}
 	r.used = true
 	n := copy(p, r.data)
@@ -215,6 +222,9 @@ func TestParseUnifiedDiffScannerError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "reading diff") {
 		t.Errorf("error should mention 'reading diff', got: %v", err)
+	}
+	if !errors.Is(err, errInjectedDiffRead) {
+		t.Errorf("error should wrap underlying reader error, got: %v", err)
 	}
 }
 
