@@ -18,10 +18,10 @@ import (
 	"github.com/gomutants/gomutants/internal/discover"
 	"github.com/gomutants/gomutants/internal/mutator"
 	"github.com/gomutants/gomutants/internal/report"
-	"github.com/gomutants/gomutants/internal/runner"
 )
 
-func TestPipelineSetupAndResolve(t *testing.T) {
+func savePipelineSetupSeams(t *testing.T) {
+	t.Helper()
 	origOut, origErr := stdout, stderr
 	origGetwd, origGoRoot, origGoVer, origLoad := getwdFunc, goRootFunc, goVersionFunc, cacheLoadFunc
 	origResolve, origClosure, origDeps := resolvePackagesFunc, integrationClosureFunc, resolveDepsFunc
@@ -30,6 +30,10 @@ func TestPipelineSetupAndResolve(t *testing.T) {
 		getwdFunc, goRootFunc, goVersionFunc, cacheLoadFunc = origGetwd, origGoRoot, origGoVer, origLoad
 		resolvePackagesFunc, integrationClosureFunc, resolveDepsFunc = origResolve, origClosure, origDeps
 	})
+}
+
+func TestPipelineSetupErrorsAndMutatorWarnings(t *testing.T) {
+	savePipelineSetupSeams(t)
 
 	dir := t.TempDir()
 	boom := errors.New("boom")
@@ -61,15 +65,18 @@ func TestPipelineSetupAndResolve(t *testing.T) {
 		return &cache.Cache{}
 	}
 
-	for _, tc := range []struct {
+	type setupWarnCase struct {
 		only, disable []string
 		wantHint      bool
-	}{
-		{[]string{"NO_SUCH_ONLY"}, nil, true},
-		{nil, []string{"NO_SUCH_DISABLE"}, true},
-		{[]string{"NO_SUCH_ONLY"}, []string{"NO_SUCH_DISABLE"}, true},
-		{nil, nil, false},
-	} {
+		wantSubstr    []string
+	}
+	cases := []setupWarnCase{
+		{[]string{"NO_SUCH_ONLY"}, nil, true, []string{"NO_SUCH_ONLY"}},
+		{nil, []string{"NO_SUCH_DISABLE"}, true, []string{"NO_SUCH_DISABLE"}},
+		{[]string{"NO_SUCH_ONLY"}, []string{"NO_SUCH_DISABLE"}, true, []string{"NO_SUCH_ONLY", "NO_SUCH_DISABLE"}},
+		{nil, nil, false, nil},
+	}
+	for _, tc := range cases {
 		out.Reset()
 		errBuf.Reset()
 		mr = &mutationRun{
@@ -82,38 +89,51 @@ func TestPipelineSetupAndResolve(t *testing.T) {
 		if loadedToolchain != "go1.26.0" {
 			t.Errorf("goToolchain = %q, want go1.26.0", loadedToolchain)
 		}
-		if got := strings.Contains(errBuf.String(), "--list-mutators"); got != tc.wantHint {
-			t.Errorf("hint for (%v,%v) = %v, want %v; stderr=%q", tc.only, tc.disable, got, tc.wantHint, errBuf.String())
-		}
-		if len(tc.only) > 0 && !strings.Contains(errBuf.String(), "NO_SUCH_ONLY") {
-			t.Errorf("missing unknown --only warning: %q", errBuf.String())
-		}
-		if len(tc.disable) > 0 && !strings.Contains(errBuf.String(), "NO_SUCH_DISABLE") {
-			t.Errorf("missing unknown --disable warning: %q", errBuf.String())
-		}
-		if !strings.Contains(out.String(), "Workers: 2") {
-			t.Errorf("missing header in stdout: %q", out.String())
-		}
-		// Check mr.term was initialized with total == 0 (kills 0 -> -1 and 0 -> 1).
-		out.Reset()
-		mr.term.OnResult(mutator.Mutant{Status: mutator.StatusKilled, RelFile: "a.go", Line: 1, Col: 1})
-		if !strings.Contains(out.String(), "[1/0]") {
-			t.Errorf("expected initial terminal total=0 ([1/0]), got %q", out.String())
+		assertSetupOutput(t, mr, &out, errBuf.String(), tc.wantHint, tc.wantSubstr)
+	}
+}
+
+func assertSetupOutput(t *testing.T, mr *mutationRun, out *bytes.Buffer, errStr string, wantHint bool, wantSubstr []string) {
+	t.Helper()
+	if got := strings.Contains(errStr, "--list-mutators"); got != wantHint {
+		t.Errorf("hint = %v, want %v; stderr=%q", got, wantHint, errStr)
+	}
+	for _, sub := range wantSubstr {
+		if !strings.Contains(errStr, sub) {
+			t.Errorf("missing unknown mutator warning %q in stderr: %q", sub, errStr)
 		}
 	}
+	if !strings.Contains(out.String(), "Workers: 2") {
+		t.Errorf("missing header in stdout: %q", out.String())
+	}
+	// Check mr.term was initialized with total == 0 (kills 0 -> -1 and 0 -> 1).
+	out.Reset()
+	mr.term.OnResult(mutator.Mutant{Status: mutator.StatusKilled, RelFile: "a.go", Line: 1, Col: 1})
+	if !strings.Contains(out.String(), "[1/0]") {
+		t.Errorf("expected initial terminal total=0 ([1/0]), got %q", out.String())
+	}
+}
+
+func TestPipelineResolvePackagesAndCoverageScope(t *testing.T) {
+	savePipelineSetupSeams(t)
+
+	dir := t.TempDir()
+	var out bytes.Buffer
 
 	// resolvePackages: with 0 excluded files and with 1 excluded file.
 	ex, _ := discover.NewExcluder([]string{`skip\.go$`})
-	for _, nFiles := range []int{0, 1} {
+	for _, tc := range []struct {
+		files       []string
+		wantExclude bool
+	}{
+		{[]string{"keep.go"}, false},
+		{[]string{"keep.go", "skip.go"}, true},
+	} {
 		out.Reset()
-		files := []string{"keep.go"}
-		if nFiles == 1 {
-			files = append(files, "skip.go")
-		}
 		resolvePackagesFunc = func(context.Context, string, []string, string) ([]discover.Package, error) {
-			return []discover.Package{{ImportPath: "example.com/m", Dir: dir, GoFiles: files}}, nil
+			return []discover.Package{{ImportPath: "example.com/m", Dir: dir, GoFiles: tc.files}}, nil
 		}
-		mr = &mutationRun{
+		mr := &mutationRun{
 			projectDir: dir,
 			term:       report.NewTerminal(&out, 0, false, false),
 			filters:    runFilters{excluder: ex},
@@ -127,16 +147,13 @@ func TestPipelineSetupAndResolve(t *testing.T) {
 		if !strings.Contains(out.String(), "Resolving packages...") {
 			t.Errorf("missing Phase line: %q", out.String())
 		}
-		if nFiles == 1 && !strings.Contains(out.String(), "1 files excluded") {
-			t.Errorf("expected excluded count in PhaseDone, got %q", out.String())
-		}
-		if nFiles == 0 && strings.Contains(out.String(), "excluded") {
-			t.Errorf("unexpected excluded count when 0 excluded: %q", out.String())
+		if got := strings.Contains(out.String(), "1 files excluded"); got != tc.wantExclude {
+			t.Errorf("excluded count = %v, want %v; out=%q", got, tc.wantExclude, out.String())
 		}
 	}
 
 	// resolveCoverageScope: non-integration vs integration.
-	mr = &mutationRun{
+	mr := &mutationRun{
 		opts:       runOptions{packages: []string{"./pkg"}},
 		cfg:        config.Config{CoverPkg: "./..."},
 		allPkgDirs: []string{"/a"},
@@ -153,21 +170,28 @@ func TestPipelineSetupAndResolve(t *testing.T) {
 	if !slices.Equal(mr.coveragePatterns, []string{"m/app"}) || !slices.Equal(mr.rDirs, []string{"/app"}) || mr.coverPkgEff != "m/lib" {
 		t.Errorf("integration scope = (%v, %v, %q)", mr.coveragePatterns, mr.rDirs, mr.coverPkgEff)
 	}
+}
 
-	// resolveCacheDeps: nil cache is no-op; non-integration with coverPkgEff appends patterns;
-	// error disables cache and warns; embeds & foreignSuites populated.
+func TestPipelineResolveCacheDepsErrorsAndPatterns(t *testing.T) {
+	savePipelineSetupSeams(t)
+
+	var errBuf bytes.Buffer
+	stderr = &errBuf
+	boom := errors.New("boom")
+
+	// nil cache is a no-op.
 	depsCalls := 0
-	resolveDepsFunc = func(_ context.Context, _, _ string, pats []string, _ string) (*discover.PackageDeps, error) {
+	resolveDepsFunc = func(_ context.Context, _, _ string, _ []string, _ string) (*discover.PackageDeps, error) {
 		depsCalls++
 		return nil, boom
 	}
-	mr = &mutationRun{loadedCache: nil}
+	mr := &mutationRun{loadedCache: nil}
 	mr.resolveCacheDeps(context.Background())
 	if depsCalls != 0 {
 		t.Error("resolveCacheDeps should skip when loadedCache is nil")
 	}
 
-	errBuf.Reset()
+	// Error disables cache and warns; non-integration with coverPkgEff appends patterns.
 	var gotPats []string
 	resolveDepsFunc = func(_ context.Context, _, _ string, pats []string, _ string) (*discover.PackageDeps, error) {
 		gotPats = pats
@@ -196,17 +220,25 @@ func TestPipelineSetupAndResolve(t *testing.T) {
 	if !slices.Equal(gotPats, []string{"./a"}) {
 		t.Errorf("empty coverPkgEff patterns = %v, want [./a]", gotPats)
 	}
+}
 
-	// Integration mode must NOT re-append coverPkgEff to patterns, and foreignSuites is built.
+func TestPipelineResolveCacheDepsEmbedsAndForeignSuites(t *testing.T) {
+	savePipelineSetupSeams(t)
+
 	depDir := t.TempDir()
 	embedFile := filepath.Join(depDir, "data.txt")
 	if err := os.WriteFile(embedFile, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(depDir, "x.go"), []byte("package d\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	suiteDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(suiteDir, "s_test.go"), []byte("package s\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+
+	var gotPats []string
 	resolveDepsFunc = func(_ context.Context, _, _ string, pats []string, _ string) (*discover.PackageDeps, error) {
 		gotPats = pats
 		return &discover.PackageDeps{
@@ -215,7 +247,9 @@ func TestPipelineSetupAndResolve(t *testing.T) {
 			EmbedFiles: map[string][]string{depDir: {"data.txt"}},
 		}, nil
 	}
-	mr = &mutationRun{
+
+	// Integration mode must NOT re-append coverPkgEff to patterns, and foreignSuites is built.
+	mr := &mutationRun{
 		loadedCache:      &cache.Cache{},
 		cfg:              config.Config{Integration: true},
 		coveragePatterns: []string{"./app"},
@@ -226,18 +260,7 @@ func TestPipelineSetupAndResolve(t *testing.T) {
 	if !slices.Equal(gotPats, []string{"./app"}) {
 		t.Errorf("integration patterns should not append coverPkgEff: %v", gotPats)
 	}
-	if err := os.WriteFile(filepath.Join(depDir, "x.go"), []byte("package d\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	pkgHashes := func(h *cache.Hasher, pDir string) (string, string) {
-		c := &cache.Cache{}
-		c.Update([]mutator.Mutant{{File: filepath.Join(pDir, "x.go"), RelFile: "x.go", Status: mutator.StatusKilled}}, h, pDir)
-		if len(c.Entries) != 1 {
-			t.Fatalf("expected 1 cache entry, got %d", len(c.Entries))
-		}
-		return c.Entries[0].PkgHash, c.Entries[0].TestsHash
-	}
-	h1, t1 := pkgHashes(mr.hasher, depDir)
+	h1, t1 := cachePkgAndTestHashes(t, mr.hasher, depDir)
 	// Editing embedFile must change PkgHash (proves maps.Copy(embeds, deps.EmbedFiles) ran).
 	if err := os.WriteFile(embedFile, []byte("v2"), 0o644); err != nil {
 		t.Fatal(err)
@@ -247,7 +270,7 @@ func TestPipelineSetupAndResolve(t *testing.T) {
 		t.Fatal(err)
 	}
 	mr.resolveCacheDeps(context.Background())
-	h2, t2 := pkgHashes(mr.hasher, depDir)
+	h2, t2 := cachePkgAndTestHashes(t, mr.hasher, depDir)
 	if h1 == h2 {
 		t.Error("deps.EmbedFiles did not affect pkg hash")
 	}
@@ -263,35 +286,50 @@ func TestPipelineSetupAndResolve(t *testing.T) {
 		rDirs:            []string{suiteDir},
 	}
 	mr.resolveCacheDeps(context.Background())
-	_, t3 := pkgHashes(mr.hasher, depDir)
+	_, t3 := cachePkgAndTestHashes(t, mr.hasher, depDir)
 	if err := os.WriteFile(filepath.Join(suiteDir, "s_test.go"), []byte("package s // edit2\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	mr.resolveCacheDeps(context.Background())
-	_, t4 := pkgHashes(mr.hasher, depDir)
+	_, t4 := cachePkgAndTestHashes(t, mr.hasher, depDir)
 	if t3 == t4 {
 		t.Error("foreignSuites did not affect tests hash under --coverpkg")
 	}
 }
 
-func TestPipelineCheckRunMutantIDAndDiscover(t *testing.T) {
-	origErr := stderr
-	origGitRoot, origGitDiff := gitRootFunc, runGitDiffFunc
-	t.Cleanup(func() {
-		stderr = origErr
-		gitRootFunc, runGitDiffFunc = origGitRoot, origGitDiff
-	})
+func cachePkgAndTestHashes(t *testing.T, h *cache.Hasher, pDir string) (string, string) {
+	t.Helper()
+	c := &cache.Cache{}
+	c.Update([]mutator.Mutant{{File: filepath.Join(pDir, "x.go"), RelFile: "x.go", Status: mutator.StatusKilled}}, h, pDir)
+	if len(c.Entries) != 1 {
+		t.Fatalf("expected 1 cache entry, got %d", len(c.Entries))
+	}
+	return c.Entries[0].PkgHash, c.Entries[0].TestsHash
+}
 
-	dir := t.TempDir()
-	srcPath := filepath.Join(dir, "a.go")
+func setupDirectiveFixture(t *testing.T) (dir, srcPath string, pkg, emptyPkg discover.Package, enabled []mutator.Mutator) {
+	t.Helper()
+	dir = t.TempDir()
+	srcPath = filepath.Join(dir, "a.go")
 	src := "package m\n\n// gomutants:disable-next-line BOGUS_NAME\nfunc Add(a, b int) int {\n\t// gomutants:disable-next-line ARITHMETIC_BASE reason=\"ok\"\n\treturn a + b\n}\n"
 	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	pkg := discover.Package{ImportPath: "example.com/m", Dir: dir, GoFiles: []string{"a.go"}}
-	emptyPkg := discover.Package{ImportPath: "example.com/empty", Dir: dir}
-	enabled := mutator.NewRegistry().EnabledMutators(nil, nil)
+	pkg = discover.Package{ImportPath: "example.com/m", Dir: dir, GoFiles: []string{"a.go"}}
+	emptyPkg = discover.Package{ImportPath: "example.com/empty", Dir: dir}
+	enabled = mutator.NewRegistry().EnabledMutators(nil, nil)
+	return dir, srcPath, pkg, emptyPkg, enabled
+}
 
+func TestPipelineCheckRunMutantID(t *testing.T) {
+	origErr := stderr
+	origGitRoot := gitRootFunc
+	t.Cleanup(func() {
+		stderr = origErr
+		gitRootFunc = origGitRoot
+	})
+
+	dir, _, pkg, emptyPkg, enabled := setupDirectiveFixture(t)
 	var errBuf bytes.Buffer
 	stderr = &errBuf
 
@@ -351,11 +389,28 @@ func TestPipelineCheckRunMutantIDAndDiscover(t *testing.T) {
 	if mr.earlyTarget.StableID != "a.go:Add:RETURN_ZERO#1" {
 		t.Errorf("earlyTarget = %+v", mr.earlyTarget)
 	}
+}
 
-	// discoverMutants with RunMutantID: happy path sets runTarget, verbose prints suppressed.
-	var outBuf bytes.Buffer
-	mr.term = report.NewTerminal(&outBuf, 0, false, false)
-	mr.cfg.Verbose = true
+func TestPipelineDiscoverMutantsWithRunMutantID(t *testing.T) {
+	origErr := stderr
+	t.Cleanup(func() { stderr = origErr })
+
+	dir, _, pkg, emptyPkg, enabled := setupDirectiveFixture(t)
+	var outBuf, errBuf bytes.Buffer
+	stderr = &errBuf
+
+	mr := &mutationRun{
+		projectDir:      dir,
+		pkgs:            []discover.Package{emptyPkg, pkg},
+		enabledMutators: enabled,
+		cfg:             config.Config{RunMutantID: "a.go:Add:RETURN_ZERO#1", Verbose: true},
+		term:            report.NewTerminal(&outBuf, 0, false, false),
+	}
+	if err := mr.checkRunMutantID(context.Background()); err != nil {
+		t.Fatalf("checkRunMutantID: %v", err)
+	}
+
+	// discoverMutants with RunMutantID: happy path sets runTarget.
 	mr.profile, _ = coverage.ParseBytes([]byte("mode: set\nexample.com/m/a.go:6.2,6.14 1 1\n"))
 	parsed, err := mr.discoverMutants(context.Background())
 	if err != nil {
@@ -391,18 +446,31 @@ func TestPipelineCheckRunMutantIDAndDiscover(t *testing.T) {
 	if !strings.Contains(errBuf.String(), "suppressed ARITHMETIC_BASE") {
 		t.Errorf("verbose should log suppressed mutant to stderr, got %q", errBuf.String())
 	}
+}
 
-	// discoverMutants without RunMutantID: counts both pending and not-covered, and callSuppressed.
-	callEx, _ := discover.NewCallExcluder([]string{"fmt.Println"})
+func TestPipelineDiscoverMutantsAllAndChangedLines(t *testing.T) {
+	origErr := stderr
+	origGitRoot, origGitDiff := gitRootFunc, runGitDiffFunc
+	t.Cleanup(func() {
+		stderr = origErr
+		gitRootFunc, runGitDiffFunc = origGitRoot, origGitDiff
+	})
+
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "a.go")
 	src2 := "package m\n\nimport \"fmt\"\n\nfunc F(a int) int {\n\tfmt.Println(a + 1)\n\treturn a + 2\n}\n"
 	if err := os.WriteFile(srcPath, []byte(src2), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	outBuf.Reset()
-	mr = &mutationRun{
+	pkg := discover.Package{ImportPath: "example.com/m", Dir: dir, GoFiles: []string{"a.go"}}
+	callEx, _ := discover.NewCallExcluder([]string{"fmt.Println"})
+
+	var outBuf, errBuf bytes.Buffer
+	stderr = &errBuf
+	mr := &mutationRun{
 		projectDir:      dir,
 		pkgs:            []discover.Package{pkg},
-		enabledMutators: enabled,
+		enabledMutators: mutator.NewRegistry().EnabledMutators(nil, nil),
 		filters:         runFilters{callExcluder: callEx},
 		term:            report.NewTerminal(&outBuf, 0, false, false),
 		pendingCount:    99, // must be reset to 0 before counting
@@ -420,6 +488,7 @@ func TestPipelineCheckRunMutantIDAndDiscover(t *testing.T) {
 	}
 
 	// changedLines: RunGitDiff error, then success + memoised second call, plus FilterByDiff.
+	boom := errors.New("git boom")
 	gitRootFunc = func(context.Context, string) (string, error) { return dir, nil }
 	runGitDiffFunc = func(context.Context, string, string) (map[string][]discover.LineRange, error) {
 		return nil, boom
@@ -451,7 +520,8 @@ func TestPipelineCheckRunMutantIDAndDiscover(t *testing.T) {
 	}
 }
 
-func TestPipelineCoverageBaselineCacheAndBuildMap(t *testing.T) {
+func savePipelineCoverageSeams(t *testing.T) {
+	t.Helper()
 	origErr := stderr
 	origCov, origParse, origBase, origMap := runCoverageFunc, parseBytesFunc, measureBaselineFunc, buildTestMapFunc
 	origResolveCov := resolveCoverPkgFunc
@@ -460,18 +530,13 @@ func TestPipelineCoverageBaselineCacheAndBuildMap(t *testing.T) {
 		runCoverageFunc, parseBytesFunc, measureBaselineFunc, buildTestMapFunc = origCov, origParse, origBase, origMap
 		resolveCoverPkgFunc = origResolveCov
 	})
+}
+
+func TestPipelineCollectCoverageFreshAndErrors(t *testing.T) {
+	savePipelineCoverageSeams(t)
 
 	dir := t.TempDir()
-	srcPath := filepath.Join(dir, "a.go")
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/m\n\ngo 1.26\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(srcPath, []byte("package m\nfunc F() int { return 1 + 2 }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	var out, errBuf bytes.Buffer
-	stderr = &errBuf
+	var out bytes.Buffer
 	boom := errors.New("boom")
 
 	// collectCoverage: unreadable profilePath wraps os.ErrNotExist.
@@ -509,12 +574,25 @@ func TestPipelineCoverageBaselineCacheAndBuildMap(t *testing.T) {
 	if !strings.Contains(out.String(), "Collecting coverage...") || !strings.Contains(out.String(), "done (") || strings.Contains(out.String(), ", cached") {
 		t.Errorf("fresh collectCoverage output = %q", out.String())
 	}
+}
 
-	// cachedCoverageProfile: integration uses mr.rDirs (distinct from mr.pkgs).
+func TestPipelineCachedCoverageProfile(t *testing.T) {
+	savePipelineCoverageSeams(t)
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/m\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte("package m\nfunc F() int { return 1 + 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	dir2 := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir2, "b.go"), []byte("package b\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+
+	var out bytes.Buffer
+	boom := errors.New("boom")
 	h := cache.NewHasher(nil, cache.Deps{})
 	mrInt := &mutationRun{
 		projectDir:  dir,
@@ -543,26 +621,7 @@ func TestPipelineCoverageBaselineCacheAndBuildMap(t *testing.T) {
 		t.Error("integration cachedCoverageProfile did not hash mr.rDirs")
 	}
 
-	// Wrong CoverageKey with non-empty profile -> miss (kills key == check -> true).
-	mrInt.loadedCache.CoverageKey = "wrong-key"
-	mrInt.loadedCache.CoverageProfile = "mode: set\n"
-	if mrInt.cachedCoverageProfile(context.Background()) {
-		t.Error("mismatched CoverageKey should miss")
-	}
-
-	// Key matches but CoverageProfile == "" -> miss.
-	mrInt.loadedCache.CoverageKey = key
-	mrInt.loadedCache.CoverageProfile = ""
-	if mrInt.cachedCoverageProfile(context.Background()) {
-		t.Error("empty CoverageProfile should miss")
-	}
-
-	// Key matches + non-empty profile, but parseBytesFunc fails -> miss.
-	mrInt.loadedCache.CoverageProfile = "mode: set\n"
-	parseBytesFunc = func([]byte) (*coverage.Profile, error) { return nil, boom }
-	if mrInt.cachedCoverageProfile(context.Background()) {
-		t.Error("parse error should miss")
-	}
+	assertCachedCoverageMisses(t, mrInt, key, boom)
 
 	// Key matches + valid profile -> hit! Also test via collectCoverage to check ", cached" suffix.
 	parseBytesFunc = coverage.ParseBytes
@@ -602,15 +661,56 @@ func TestPipelineCoverageBaselineCacheAndBuildMap(t *testing.T) {
 	if mrBadDir.cachedCoverageProfile(context.Background()) || mrBadDir.coverageKey != "" {
 		t.Errorf("herr should miss: key=%q", mrBadDir.coverageKey)
 	}
+}
 
+func assertCachedCoverageMisses(t *testing.T, mrInt *mutationRun, key string, boom error) {
+	t.Helper()
+	// Wrong CoverageKey with non-empty profile -> miss (kills key == check -> true).
+	mrInt.loadedCache.CoverageKey = "wrong-key"
+	mrInt.loadedCache.CoverageProfile = "mode: set\n"
+	if mrInt.cachedCoverageProfile(context.Background()) {
+		t.Error("mismatched CoverageKey should miss")
+	}
+
+	// Key matches but CoverageProfile == "" -> miss.
+	mrInt.loadedCache.CoverageKey = key
+	mrInt.loadedCache.CoverageProfile = ""
+	if mrInt.cachedCoverageProfile(context.Background()) {
+		t.Error("empty CoverageProfile should miss")
+	}
+
+	// Key matches + non-empty profile, but parseBytesFunc fails -> miss.
+	mrInt.loadedCache.CoverageProfile = "mode: set\n"
+	parseBytesFunc = func([]byte) (*coverage.Profile, error) { return nil, boom }
+	if mrInt.cachedCoverageProfile(context.Background()) {
+		t.Error("parse error should miss")
+	}
+}
+
+func TestPipelineMeasureBaselineAndPreReadSources(t *testing.T) {
+	savePipelineCoverageSeams(t)
+
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(srcPath, []byte("package m\nfunc F() int { return 1 + 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
 	// measureBaseline: adaptive true ("ceiling") vs false ("timeout") and baseline * coefficient.
 	measureBaselineFunc = func(context.Context, string, []string, string, []string) (time.Duration, error) {
 		return 2 * time.Second, nil
 	}
-	for _, adaptive := range []bool{true, false} {
+	for _, tc := range []struct {
+		adaptive  bool
+		wantLabel string
+	}{
+		{true, "ceiling"},
+		{false, "timeout"},
+	} {
 		out.Reset()
-		mr = &mutationRun{
-			cfg:  config.Config{TimeoutCoefficient: 5, AdaptiveTimeout: adaptive},
+		mr := &mutationRun{
+			cfg:  config.Config{TimeoutCoefficient: 5, AdaptiveTimeout: tc.adaptive},
 			term: report.NewTerminal(&out, 0, false, false),
 		}
 		if err := mr.measureBaseline(context.Background()); err != nil {
@@ -619,19 +719,15 @@ func TestPipelineCoverageBaselineCacheAndBuildMap(t *testing.T) {
 		if mr.testTimeout != 10*time.Second {
 			t.Errorf("testTimeout = %v, want 10s", mr.testTimeout)
 		}
-		wantLabel := "timeout"
-		if adaptive {
-			wantLabel = "ceiling"
-		}
-		if !strings.Contains(out.String(), "Measuring baseline...") || !strings.Contains(out.String(), wantLabel+": 10s") {
-			t.Errorf("measureBaseline(%v) out = %q", adaptive, out.String())
+		if !strings.Contains(out.String(), "Measuring baseline...") || !strings.Contains(out.String(), tc.wantLabel+": 10s") {
+			t.Errorf("measureBaseline(%v) out = %q", tc.adaptive, out.String())
 		}
 	}
 
 	// preReadSources attaches srcCache to mr.hasher.
 	pkg := discover.Package{ImportPath: "example.com/m", Dir: dir, GoFiles: []string{"a.go"}}
 	h2 := cache.NewHasher(nil, cache.Deps{})
-	mr = &mutationRun{pkgs: []discover.Package{pkg}, hasher: h2}
+	mr := &mutationRun{pkgs: []discover.Package{pkg}, hasher: h2}
 	// Prime memoized hash, then provide different in-memory bytes via preReadSources;
 	// SetSrcCache must clear the memoized hash and hash the in-memory bytes instead.
 	hashOf := func(h *cache.Hasher) string {
@@ -649,20 +745,27 @@ func TestPipelineCoverageBaselineCacheAndBuildMap(t *testing.T) {
 	if oldHash == newHash {
 		t.Error("preReadSources did not call mr.hasher.SetSrcCache")
 	}
+}
 
-	// buildTestMap: pendingCount == 0 skips; ctx cancelled returns ctx.Err(); non-coverpkg error warns & falls back;
-	// success prints done and warnings.
+func TestPipelineBuildTestMap(t *testing.T) {
+	savePipelineCoverageSeams(t)
+
+	var out, errBuf bytes.Buffer
+	stderr = &errBuf
+	boom := errors.New("boom")
+
+	// buildTestMap: pendingCount == 0 skips.
 	called := false
 	buildTestMapFunc = func(context.Context, string, []string, coverage.BuildOptions) (*coverage.TestMap, error) {
 		called = true
 		return nil, boom
 	}
-	mr = &mutationRun{pendingCount: 0, term: report.NewTerminal(&out, 0, false, false)}
+	mr := &mutationRun{pendingCount: 0, term: report.NewTerminal(&out, 0, false, false)}
 	if err := mr.buildTestMap(context.Background()); err != nil || called {
 		t.Errorf("pendingCount=0: err=%v called=%v", err, called)
 	}
 
-	// pendingCount == 1 must call buildTestMapFunc (kills 0 -> 1).
+	// pendingCount == 1 must call buildTestMapFunc (kills 0 -> 1) and fall back without coverpkg.
 	out.Reset()
 	errBuf.Reset()
 	mr = &mutationRun{pendingCount: 1, testMap: &coverage.TestMap{}, term: report.NewTerminal(&out, 0, false, false)}
@@ -699,28 +802,37 @@ func TestPipelineCoverageBaselineCacheAndBuildMap(t *testing.T) {
 	}
 }
 
-func TestPipelineApplyCacheRunMutantsCheckpointReportsAndThresholds(t *testing.T) {
+func savePipelineRunSeams(t *testing.T) (origTCE func(context.Context, tceRunConfig, []mutator.Mutant, func(mutator.Mutant)) int) {
+	t.Helper()
 	origOut, origErr := stdout, stderr
-	origPool, origTCE, origSave, origSince := runPoolFunc, runTCEFunc, cacheSaveFunc, timeSinceFunc
+	origPool, origSave, origSince := runPoolFunc, cacheSaveFunc, timeSinceFunc
+	origTCE = runTCEFunc
 	t.Cleanup(func() {
 		stdout, stderr = origOut, origErr
 		runPoolFunc, runTCEFunc, cacheSaveFunc, timeSinceFunc = origPool, origTCE, origSave, origSince
 	})
+	return origTCE
+}
 
-	dir := t.TempDir()
-	srcPath := filepath.Join(dir, "a.go")
+func makeSampleMutantFixture(t *testing.T) (dir, srcPath string, h *cache.Hasher, m1, m2 mutator.Mutant) {
+	t.Helper()
+	dir = t.TempDir()
+	srcPath = filepath.Join(dir, "a.go")
 	src := []byte("package m\nfunc F() int { return 1 + 2 }\n")
 	if err := os.WriteFile(srcPath, src, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	m1 = mutator.Mutant{File: srcPath, RelFile: "a.go", Line: 2, Col: 25, Type: mutator.ArithmeticBase, StartOffset: 30, EndOffset: 31, Original: "+", Replacement: "-", Status: mutator.StatusPending}
+	m2 = mutator.Mutant{File: srcPath, RelFile: "a.go", Line: 2, Col: 23, Type: mutator.IntegerIncrement, StartOffset: 28, EndOffset: 29, Original: "1", Replacement: "2", Status: mutator.StatusPending}
+	h = cache.NewHasher(map[string][]byte{srcPath: src}, cache.Deps{})
+	return dir, srcPath, h, m1, m2
+}
 
-	var out, errBuf bytes.Buffer
-	stdout, stderr = &out, &errBuf
+func TestPipelineApplyCacheAndDemoteEquivalents(t *testing.T) {
+	savePipelineRunSeams(t)
 
-	// applyCache: nil loadedCache, RunMutantID != "", 0 hits, hits with DetectEquivalent=false (demotes), DetectEquivalent=true (keeps).
-	m1 := mutator.Mutant{File: srcPath, RelFile: "a.go", Line: 2, Col: 25, Type: mutator.ArithmeticBase, StartOffset: 30, EndOffset: 31, Original: "+", Replacement: "-", Status: mutator.StatusPending}
-	m2 := mutator.Mutant{File: srcPath, RelFile: "a.go", Line: 2, Col: 23, Type: mutator.IntegerIncrement, StartOffset: 28, EndOffset: 29, Original: "1", Replacement: "2", Status: mutator.StatusPending}
-	h := cache.NewHasher(map[string][]byte{srcPath: src}, cache.Deps{})
+	dir, _, h, m1, m2 := makeSampleMutantFixture(t)
+	var out bytes.Buffer
 	c := &cache.Cache{SchemaVersion: cache.SchemaVersion, GoModule: "example.com/m"}
 	m1Eq := m1
 	m1Eq.Status = mutator.StatusEquivalent
@@ -796,15 +908,25 @@ func TestPipelineApplyCacheRunMutantsCheckpointReportsAndThresholds(t *testing.T
 	if ms[0].Status != mutator.StatusKilled || ms[1].Status != mutator.StatusLived {
 		t.Errorf("demoteEquivalents = %+v", ms)
 	}
+}
 
-	// checkpoint: nil cache, interval <= 0, interval == 1ns, timeSinceFunc exact boundary (< vs <=), save error warning, lastCheckpoint update.
+func TestPipelineCheckpoint(t *testing.T) {
+	savePipelineRunSeams(t)
+
+	dir, _, h, m1, _ := makeSampleMutantFixture(t)
+	var errBuf bytes.Buffer
+	stderr = &errBuf
+
+	m1Eq := m1
+	m1Eq.Status = mutator.StatusEquivalent
+
 	saves := 0
 	var saveErr error
 	cacheSaveFunc = func(*cache.Cache, string) error {
 		saves++
 		return saveErr
 	}
-	mr = &mutationRun{loadedCache: nil}
+	mr := &mutationRun{loadedCache: nil}
 	mr.checkpoint(true)
 	if saves != 0 {
 		t.Error("nil cache should not save")
@@ -857,23 +979,30 @@ func TestPipelineApplyCacheRunMutantsCheckpointReportsAndThresholds(t *testing.T
 	if !strings.Contains(errBuf.String(), "warning: writing cache") || !mr.lastCheckpoint.IsZero() {
 		t.Errorf("save error: stderr=%q lastCheckpoint=%v", errBuf.String(), mr.lastCheckpoint)
 	}
-	saveErr = nil
+}
 
-	// runMutants: exercises BeginProgress, OnResult, checkpoint(false) in pool + TCE,
-	// DetectEquivalent phase lines, CoverageKey/CoverageProfile stamping (and not stamping when coverFromCache or empty key).
-	out.Reset()
-	saves = 0
+func TestPipelineRunMutantsAndCoverageStamping(t *testing.T) {
+	savePipelineRunSeams(t)
+
+	dir, _, h, m1, _ := makeSampleMutantFixture(t)
+	var out bytes.Buffer
+	saves := 0
+	cacheSaveFunc = func(*cache.Cache, string) error {
+		saves++
+		return nil
+	}
 	timeSinceFunc = func(time.Time) time.Duration { return time.Hour }
-	runPoolFunc = func(_ context.Context, _ int, _ runner.ExecOpts, _ runner.TimeoutPolicy, _ string, _ map[string][]byte, _ string, _ *coverage.TestMap, mutants []mutator.Mutant, onResult func(mutator.Mutant)) {
+	runPoolFunc = func(_ context.Context, _ poolRunConfig, mutants []mutator.Mutant, onResult func(mutator.Mutant)) {
 		mutants[0].Status = mutator.StatusLived
 		onResult(mutants[0])
 	}
-	runTCEFunc = func(_ context.Context, _, _ string, _ map[string][]byte, mutants []mutator.Mutant, _ int, _ string, onResult func(mutator.Mutant)) int {
+	runTCEFunc = func(_ context.Context, _ tceRunConfig, mutants []mutator.Mutant, onResult func(mutator.Mutant)) int {
 		mutants[0].Status = mutator.StatusEquivalent
 		onResult(mutants[0])
 		return 1
 	}
-	mr = &mutationRun{
+
+	mr := &mutationRun{
 		cfg:          config.Config{Cache: "c.json", CheckpointInterval: time.Second, DetectEquivalent: true, Verbose: true},
 		loadedCache:  &cache.Cache{},
 		hasher:       h,
@@ -939,16 +1068,27 @@ func TestPipelineApplyCacheRunMutantsCheckpointReportsAndThresholds(t *testing.T
 	if saves != 1 {
 		t.Errorf("seeded lastCheckpoint should only flush once at end, got %d saves", saves)
 	}
+}
+
+func TestPipelineRunMutantsTTYAndDefaultTCE(t *testing.T) {
+	origTCE := savePipelineRunSeams(t)
+
+	_, _, _, m1, _ := makeSampleMutantFixture(t)
 
 	// TTY heartbeat + FinishProgress: StartHeartbeat paints idle line, StopHeartbeat emits \r\033[K,
 	// FinishProgress ends the bar line with \n before DetectEquivalent phase.
 	var ttyOut ttyBuffer
-	runPoolFunc = func(_ context.Context, _ int, _ runner.ExecOpts, _ runner.TimeoutPolicy, _ string, _ map[string][]byte, _ string, _ *coverage.TestMap, mutants []mutator.Mutant, onResult func(mutator.Mutant)) {
+	runPoolFunc = func(_ context.Context, _ poolRunConfig, mutants []mutator.Mutant, onResult func(mutator.Mutant)) {
 		// Wait briefly so the heartbeat paints its immediate 0s frame; no onResult so
 		// StopHeartbeat at line 705 (not OnResult) is what clears the heartbeat line.
 		time.Sleep(15 * time.Millisecond)
 		mutants[0].Status = mutator.StatusLived
 		_ = onResult
+	}
+	runTCEFunc = func(_ context.Context, _ tceRunConfig, mutants []mutator.Mutant, onResult func(mutator.Mutant)) int {
+		mutants[0].Status = mutator.StatusEquivalent
+		onResult(mutants[0])
+		return 1
 	}
 	mrTTY := &mutationRun{
 		cfg:          config.Config{DetectEquivalent: true},
@@ -986,14 +1126,26 @@ func TestPipelineApplyCacheRunMutantsCheckpointReportsAndThresholds(t *testing.T
 		Original: "+", Replacement: "-", StartOffset: plus, EndOffset: plus + 1,
 		Status: mutator.StatusLived,
 	}}
-	if eq := origTCE(context.Background(), tceDir, "", map[string][]byte{tceFile: tceSrc}, tceMutants, 1, t.TempDir(), nil); eq != 1 {
+	eq := origTCE(context.Background(), tceRunConfig{
+		projectDir: tceDir,
+		srcCache:   map[string][]byte{tceFile: tceSrc},
+		workers:    1,
+		tmpDir:     t.TempDir(),
+	}, tceMutants, nil)
+	if eq != 1 {
 		t.Errorf("default runTCEFunc eq = %d, want 1", eq)
 	}
+}
 
-	// writeReports: JSON, Stryker, HTML, GitHub annotations, and every error wrap.
-	out.Reset()
+func TestPipelineWriteReports(t *testing.T) {
+	savePipelineRunSeams(t)
+
+	dir, srcPath, _, _, _ := makeSampleMutantFixture(t)
+	var out bytes.Buffer
+	stdout = &out
 	repDir := t.TempDir()
-	mr = &mutationRun{
+
+	mr := &mutationRun{
 		cfg:        config.Config{Output: filepath.Join(repDir, "r.json")},
 		opts:       runOptions{strykerOutput: filepath.Join(repDir, "s.json"), htmlOutput: filepath.Join(repDir, "h.html"), annotations: "github"},
 		projectDir: dir,
@@ -1021,7 +1173,12 @@ func TestPipelineApplyCacheRunMutantsCheckpointReportsAndThresholds(t *testing.T
 	if _, err := mr.writeReports(); err != nil {
 		t.Fatalf("html only: %v", err)
 	}
-	// Error paths & %w wrapping for JSON, EncodeStryker, WriteStrykerBytes, WriteHTMLBytes, WriteGitHubAnnotations.
+
+	assertWriteReportsErrors(t, mr, dir, srcPath, repDir)
+}
+
+func assertWriteReportsErrors(t *testing.T, mr *mutationRun, dir, srcPath, repDir string) {
+	t.Helper()
 	mr.cfg.Output = repDir // directory -> write error
 	if _, err := mr.writeReports(); err == nil || errors.Unwrap(err) == nil {
 		t.Errorf("JSON write err = %v", err)
@@ -1051,13 +1208,16 @@ func TestPipelineApplyCacheRunMutantsCheckpointReportsAndThresholds(t *testing.T
 	if _, err := mr.writeReports(); !errors.Is(err, boom) {
 		t.Errorf("WriteGitHubAnnotations err = %v, want %v", err, boom)
 	}
-	stdout = &out
+}
 
-	// checkThresholds: warnInfraErrors, runTarget non-verdict (TIMEOUT/INFRA), runTarget KILLED/LIVED,
-	// efficacy zero-denom, efficacy boundary (< vs <=), mcover zero-denom, mcover boundary (< vs <=),
-	// exact mcover formula (tested/(tested+notCovered)*100) and threshold 0.5 (kills 0 -> 1).
-	errBuf.Reset()
-	mr = &mutationRun{}
+func TestPipelineCheckThresholds(t *testing.T) {
+	savePipelineRunSeams(t)
+
+	var errBuf bytes.Buffer
+	stderr = &errBuf
+
+	// warnInfraErrors
+	mr := &mutationRun{}
 	if err := mr.checkThresholds(&report.Report{MutantsInfraError: 1, MutantsTotal: 1}); err != nil {
 		t.Fatal(err)
 	}
@@ -1090,8 +1250,13 @@ func TestPipelineApplyCacheRunMutantsCheckpointReportsAndThresholds(t *testing.T
 		t.Errorf("zero denom stderr = %q", errBuf.String())
 	}
 
+	assertThresholdBoundaries(t, &errBuf)
+}
+
+func assertThresholdBoundaries(t *testing.T, errBuf *bytes.Buffer) {
+	t.Helper()
 	// Efficacy fail prints exact mcover: 1 killed + 1 lived + 2 not covered => mcover = 2/4*100 = 50.00%, efficacy = 50.00%.
-	mr = &mutationRun{opts: runOptions{thresholdEfficacy: 60}}
+	mr := &mutationRun{opts: runOptions{thresholdEfficacy: 60}}
 	err := mr.checkThresholds(&report.Report{MutantsKilled: 1, MutantsLived: 1, MutantsNotCovered: 2, TestEfficacy: 50})
 	var ee *exitError
 	if !errors.As(err, &ee) || ee.code != exitCodeEfficacy || !strings.Contains(err.Error(), "mutant coverage: 50.00%") {

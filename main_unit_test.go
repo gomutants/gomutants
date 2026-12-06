@@ -29,112 +29,117 @@ func TestExitCodeConstants(t *testing.T) {
 	}
 }
 
-func TestReadBuildMetaAndCacheToolVersion(t *testing.T) {
+func restoreBuildMeta(t *testing.T) {
+	t.Helper()
 	origRead := readBuildInfoFunc
 	origVer, origCommit, origDate := version, commit, buildDate
 	t.Cleanup(func() {
 		readBuildInfoFunc = origRead
 		version, commit, buildDate = origVer, origCommit, origDate
 	})
+}
 
-	t.Run("no build info returns ldflag defaults", func(t *testing.T) {
-		version, commit, buildDate = devVersion, devCommit, devBuildDate
-		readBuildInfoFunc = func() (*debug.BuildInfo, bool) { return nil, false }
-		m := readBuildMeta()
-		if m.version != devVersion || m.commit != devCommit || m.buildDate != devBuildDate {
-			t.Errorf("readBuildMeta() = %+v", m)
-		}
-		if got := effectiveVersion(); got != devVersion {
-			t.Errorf("effectiveVersion() = %q, want %q", got, devVersion)
-		}
-		if got := cacheToolVersion(); got != "dev+nobuildinfo" {
-			t.Errorf("cacheToolVersion() = %q, want dev+nobuildinfo", got)
-		}
-	})
+func TestReadBuildMetaNoBuildInfo(t *testing.T) {
+	restoreBuildMeta(t)
+	version, commit, buildDate = devVersion, devCommit, devBuildDate
+	readBuildInfoFunc = func() (*debug.BuildInfo, bool) { return nil, false }
+	m := readBuildMeta()
+	if m.version != devVersion || m.commit != devCommit || m.buildDate != devBuildDate {
+		t.Errorf("readBuildMeta() = %+v", m)
+	}
+	if got := effectiveVersion(); got != devVersion {
+		t.Errorf("effectiveVersion() = %q, want %q", got, devVersion)
+	}
+	if got := cacheToolVersion(); got != "dev+nobuildinfo" {
+		t.Errorf("cacheToolVersion() = %q, want dev+nobuildinfo", got)
+	}
+}
 
-	t.Run("module version upgrades dev and trims v prefix", func(t *testing.T) {
-		version, commit, buildDate = devVersion, devCommit, devBuildDate
-		readBuildInfoFunc = func() (*debug.BuildInfo, bool) {
-			return &debug.BuildInfo{
-				Main: debug.Module{Version: "v1.2.3"},
-				Settings: []debug.BuildSetting{
-					{Key: "vcs.revision", Value: "0123456789abcdef"},
-					{Key: "vcs.time", Value: "2026-01-01T00:00:00Z"},
-					{Key: "vcs.modified", Value: "true"},
-				},
-			}, true
-		}
-		m := readBuildMeta()
-		if m.version != "1.2.3" || m.commit != "0123456789abcdef" || m.buildDate != "2026-01-01T00:00:00Z" || !m.vcsDirty {
-			t.Errorf("readBuildMeta() = %+v", m)
-		}
-		if got := cacheToolVersion(); got != "1.2.3+0123456789ab.dirty" {
-			t.Errorf("cacheToolVersion() = %q", got)
-		}
-	})
+func TestReadBuildMetaModuleVersion(t *testing.T) {
+	restoreBuildMeta(t)
+	version, commit, buildDate = devVersion, devCommit, devBuildDate
+	readBuildInfoFunc = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{
+			Main: debug.Module{Version: "v1.2.3"},
+			Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: "0123456789abcdef"},
+				{Key: "vcs.time", Value: "2026-01-01T00:00:00Z"},
+				{Key: "vcs.modified", Value: "true"},
+			},
+		}, true
+	}
+	m := readBuildMeta()
+	if m.version != "1.2.3" || m.commit != "0123456789abcdef" || m.buildDate != "2026-01-01T00:00:00Z" || !m.vcsDirty {
+		t.Errorf("readBuildMeta() = %+v", m)
+	}
+	if got := cacheToolVersion(); got != "1.2.3+0123456789ab.dirty" {
+		t.Errorf("cacheToolVersion() = %q", got)
+	}
+}
 
-	t.Run("exact 12-char revision clean and empty/(devel) version", func(t *testing.T) {
-		version, commit, buildDate = devVersion, devCommit, devBuildDate
-		readBuildInfoFunc = func() (*debug.BuildInfo, bool) {
-			return &debug.BuildInfo{
-				Main: debug.Module{Version: "(devel)"},
-				Settings: []debug.BuildSetting{
-					{Key: "vcs.revision", Value: "0123456789ab"},
-					{Key: "vcs.time", Value: ""},
-					{Key: "vcs.modified", Value: "false"},
-				},
-			}, true
-		}
-		m := readBuildMeta()
-		if m.version != devVersion || m.buildDate != devBuildDate || m.vcsDirty {
-			t.Errorf("readBuildMeta() = %+v", m)
-		}
-		if got := cacheToolVersion(); got != "dev+0123456789ab" {
-			t.Errorf("cacheToolVersion() = %q", got)
-		}
-		// Exact 13-char revision truncates to 12 (kills 12 -> 13).
-		readBuildInfoFunc = func() (*debug.BuildInfo, bool) {
-			return &debug.BuildInfo{
-				Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: "0123456789abc"}},
-			}, true
-		}
-		if got := cacheToolVersion(); got != "dev+0123456789ab" {
-			t.Errorf("13-char rev cacheToolVersion() = %q", got)
-		}
-		// Empty Main.Version keeps devVersion.
-		readBuildInfoFunc = func() (*debug.BuildInfo, bool) {
-			return &debug.BuildInfo{Main: debug.Module{Version: ""}}, true
-		}
-		if got := readBuildMeta().version; got != devVersion {
-			t.Errorf("empty Main.Version gave %q", got)
-		}
-		// Empty vcs.revision does not overwrite devCommit.
-		readBuildInfoFunc = func() (*debug.BuildInfo, bool) {
-			return &debug.BuildInfo{
-				Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: ""}},
-			}, true
-		}
-		if got := readBuildMeta().commit; got != devCommit {
-			t.Errorf("empty vcs.revision gave commit %q", got)
-		}
-	})
+func TestReadBuildMetaRevisionTruncationAndEmptyFields(t *testing.T) {
+	restoreBuildMeta(t)
+	version, commit, buildDate = devVersion, devCommit, devBuildDate
+	readBuildInfoFunc = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{
+			Main: debug.Module{Version: "(devel)"},
+			Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: "0123456789ab"},
+				{Key: "vcs.time", Value: ""},
+				{Key: "vcs.modified", Value: "false"},
+			},
+		}, true
+	}
+	m := readBuildMeta()
+	if m.version != devVersion || m.buildDate != devBuildDate || m.vcsDirty {
+		t.Errorf("readBuildMeta() = %+v", m)
+	}
+	if got := cacheToolVersion(); got != "dev+0123456789ab" {
+		t.Errorf("cacheToolVersion() = %q", got)
+	}
+	// Exact 13-char revision truncates to 12 (kills 12 -> 13).
+	readBuildInfoFunc = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{
+			Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: "0123456789abc"}},
+		}, true
+	}
+	if got := cacheToolVersion(); got != "dev+0123456789ab" {
+		t.Errorf("13-char rev cacheToolVersion() = %q", got)
+	}
+	// Empty Main.Version keeps devVersion.
+	readBuildInfoFunc = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{Main: debug.Module{Version: ""}}, true
+	}
+	if got := readBuildMeta().version; got != devVersion {
+		t.Errorf("empty Main.Version gave %q", got)
+	}
+	// Empty vcs.revision does not overwrite devCommit.
+	readBuildInfoFunc = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{
+			Settings: []debug.BuildSetting{{Key: "vcs.revision", Value: ""}},
+		}, true
+	}
+	if got := readBuildMeta().commit; got != devCommit {
+		t.Errorf("empty vcs.revision gave commit %q", got)
+	}
+}
 
-	t.Run("ldflag values win over build info", func(t *testing.T) {
-		version, commit, buildDate = "9.9.9", "deadbeef", "2025-12-31"
-		readBuildInfoFunc = func() (*debug.BuildInfo, bool) {
-			return &debug.BuildInfo{
-				Main: debug.Module{Version: "v1.0.0"},
-				Settings: []debug.BuildSetting{
-					{Key: "vcs.revision", Value: "11111111111111"},
-					{Key: "vcs.time", Value: "2026-01-01"},
-				},
-			}, true
-		}
-		m := readBuildMeta()
-		if m.version != "9.9.9" || m.commit != "deadbeef" || m.buildDate != "2025-12-31" {
-			t.Errorf("ldflag override failed: %+v", m)
-		}
-	})
+func TestReadBuildMetaLdflagsWin(t *testing.T) {
+	restoreBuildMeta(t)
+	version, commit, buildDate = "9.9.9", "deadbeef", "2025-12-31"
+	readBuildInfoFunc = func() (*debug.BuildInfo, bool) {
+		return &debug.BuildInfo{
+			Main: debug.Module{Version: "v1.0.0"},
+			Settings: []debug.BuildSetting{
+				{Key: "vcs.revision", Value: "11111111111111"},
+				{Key: "vcs.time", Value: "2026-01-01"},
+			},
+		}, true
+	}
+	m := readBuildMeta()
+	if m.version != "9.9.9" || m.commit != "deadbeef" || m.buildDate != "2025-12-31" {
+		t.Errorf("ldflag override failed: %+v", m)
+	}
 }
 
 type failingWriter struct{ err error }
@@ -430,9 +435,17 @@ func TestMainHelpersUnit(t *testing.T) {
 	}
 }
 
-// TestMainRunOrchestration exercises every branch and error path in run()
-// using in-process seams so no real `go test` subprocesses run.
-func TestMainRunOrchestration(t *testing.T) {
+type runOrchestrationHarness struct {
+	t       *testing.T
+	dir     string
+	srcPath string
+	covFile string
+	outBuf  bytes.Buffer
+	errBuf  bytes.Buffer
+}
+
+func newRunOrchestrationHarness(t *testing.T) *runOrchestrationHarness {
+	t.Helper()
 	origOut, origErr := stdout, stderr
 	origGetwd := getwdFunc
 	origGoRoot := goRootFunc
@@ -476,153 +489,169 @@ func TestMainRunOrchestration(t *testing.T) {
 	if err := os.WriteFile(covFile, []byte("mode: set\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	h := &runOrchestrationHarness{t: t, dir: dir, srcPath: srcPath, covFile: covFile}
+	h.reset()
+	return h
+}
 
-	var outBuf, errBuf bytes.Buffer
-	resetSeams := func() {
-		outBuf.Reset()
-		errBuf.Reset()
-		stdout, stderr = &outBuf, &errBuf
-		getwdFunc = func() (string, error) { return dir, nil }
-		goRootFunc = func(context.Context, string) (string, error) { return "/goroot", nil }
-		resolvePackagesFunc = func(context.Context, string, []string, string) ([]discover.Package, error) {
-			return []discover.Package{{ImportPath: "example.com/m", Dir: dir, GoFiles: []string{"a.go"}}}, nil
-		}
-		mkdirTempFunc = func(string, string) (string, error) { return t.TempDir(), nil }
-		runCoverageFunc = func(context.Context, string, []string, string, string, string, []string) (string, error) {
-			return covFile, nil
-		}
-		measureBaselineFunc = func(context.Context, string, []string, string, []string) (time.Duration, error) {
-			return 10 * time.Millisecond, nil
-		}
-		parseBytesFunc = coverage.ParseBytes
-		preReadFilesFunc = discover.PreReadFiles
-		buildTestMapFunc = func(context.Context, string, []string, coverage.BuildOptions) (*coverage.TestMap, error) {
-			return &coverage.TestMap{}, nil
-		}
-		cacheLoadFunc = func(string, string, string, string, string, string) *cache.Cache {
-			return &cache.Cache{SchemaVersion: cache.SchemaVersion, GoModule: "example.com/m"}
-		}
-		cacheSaveFunc = func(*cache.Cache, string) error { return nil }
-		goVersionFunc = func(context.Context) string { return "go1.26" }
-		resolveDepsFunc = func(context.Context, string, string, []string, string) (*discover.PackageDeps, error) {
-			return &discover.PackageDeps{}, nil
-		}
+func (h *runOrchestrationHarness) reset() {
+	h.outBuf.Reset()
+	h.errBuf.Reset()
+	stdout, stderr = &h.outBuf, &h.errBuf
+	getwdFunc = func() (string, error) { return h.dir, nil }
+	goRootFunc = func(context.Context, string) (string, error) { return "/goroot", nil }
+	resolvePackagesFunc = func(context.Context, string, []string, string) ([]discover.Package, error) {
+		return []discover.Package{{ImportPath: "example.com/m", Dir: h.dir, GoFiles: []string{"a.go"}}}, nil
 	}
-
-	baseArgs := func(extra ...string) []string {
-		return append([]string{
-			"--config", filepath.Join(dir, "none.yml"),
-			"--cache=off",
-			"-o", filepath.Join(dir, "report.json"),
-		}, extra...)
+	mkdirTempFunc = func(string, string) (string, error) { return h.t.TempDir(), nil }
+	runCoverageFunc = func(context.Context, string, []string, string, string, string, []string) (string, error) {
+		return h.covFile, nil
 	}
+	measureBaselineFunc = func(context.Context, string, []string, string, []string) (time.Duration, error) {
+		return 10 * time.Millisecond, nil
+	}
+	parseBytesFunc = coverage.ParseBytes
+	preReadFilesFunc = discover.PreReadFiles
+	buildTestMapFunc = func(context.Context, string, []string, coverage.BuildOptions) (*coverage.TestMap, error) {
+		return &coverage.TestMap{}, nil
+	}
+	cacheLoadFunc = func(string, string, string, string, string, string) *cache.Cache {
+		return &cache.Cache{SchemaVersion: cache.SchemaVersion, GoModule: "example.com/m"}
+	}
+	cacheSaveFunc = func(*cache.Cache, string) error { return nil }
+	goVersionFunc = func(context.Context) string { return "go1.26" }
+	resolveDepsFunc = func(context.Context, string, string, []string, string) (*discover.PackageDeps, error) {
+		return &discover.PackageDeps{}, nil
+	}
+}
 
+func (h *runOrchestrationHarness) baseArgs(extra ...string) []string {
+	return append([]string{
+		"--config", filepath.Join(h.dir, "none.yml"),
+		"--cache=off",
+		"-o", filepath.Join(h.dir, "report.json"),
+	}, extra...)
+}
+
+// TestMainRunOrchestrationEarlyErrors exercises early phase errors in run()
+// using in-process seams so no real `go test` subprocesses run.
+func TestMainRunOrchestrationEarlyErrors(t *testing.T) {
+	h := newRunOrchestrationHarness(t)
 	boom := errors.New("boom")
 
 	// runInfoFlag error propagation (--list-mutators with failing stdout)
-	resetSeams()
+	h.reset()
 	stdout = failingWriter{err: boom}
 	if err := run(context.Background(), []string{"--list-mutators"}); !errors.Is(err, boom) {
 		t.Errorf("run(--list-mutators) err = %v, want %v", err, boom)
 	}
 
 	// loadConfig error
-	resetSeams()
-	if err := run(context.Background(), baseArgs("--memory-cap=1MiB")); err == nil {
+	h.reset()
+	if err := run(context.Background(), h.baseArgs("--memory-cap=1MiB")); err == nil {
 		t.Error("expected loadConfig error")
 	}
 
 	// setup error (getwd fails)
-	resetSeams()
+	h.reset()
 	getwdFunc = func() (string, error) { return "", boom }
-	if err := run(context.Background(), baseArgs()); !errors.Is(err, boom) {
+	if err := run(context.Background(), h.baseArgs()); !errors.Is(err, boom) {
 		t.Errorf("setup err = %v, want %v", err, boom)
 	}
 
 	// resolvePackages error
-	resetSeams()
+	h.reset()
 	resolvePackagesFunc = func(context.Context, string, []string, string) ([]discover.Package, error) {
 		return nil, boom
 	}
-	if err := run(context.Background(), baseArgs()); !errors.Is(err, boom) {
+	if err := run(context.Background(), h.baseArgs()); !errors.Is(err, boom) {
 		t.Errorf("resolvePackages err = %v, want %v", err, boom)
 	}
 
 	// checkRunMutantID error must fail fast (before coverage) with usage exit code.
-	resetSeams()
+	h.reset()
 	covCalled := false
 	runCoverageFunc = func(context.Context, string, []string, string, string, string, []string) (string, error) {
 		covCalled = true
-		return covFile, nil
+		return h.covFile, nil
 	}
-	if err := run(context.Background(), baseArgs("--run-mutant-id=nope")); err == nil || exitCodeForError(err) != exitCodeUsageError || covCalled {
+	if err := run(context.Background(), h.baseArgs("--run-mutant-id=nope")); err == nil || exitCodeForError(err) != exitCodeUsageError || covCalled {
 		t.Errorf("checkRunMutantID: err=%v code=%d covCalled=%v", err, exitCodeForError(err), covCalled)
 	}
 
 	// makeTempDir error
-	resetSeams()
+	h.reset()
 	mkdirTempFunc = func(string, string) (string, error) { return "", boom }
-	if err := run(context.Background(), baseArgs()); !errors.Is(err, boom) {
+	if err := run(context.Background(), h.baseArgs()); !errors.Is(err, boom) {
 		t.Errorf("makeTempDir err = %v, want %v", err, boom)
 	}
 
 	// collectCoverage error
-	resetSeams()
+	h.reset()
 	runCoverageFunc = func(context.Context, string, []string, string, string, string, []string) (string, error) {
 		return "", boom
 	}
-	if err := run(context.Background(), baseArgs()); !errors.Is(err, boom) {
+	if err := run(context.Background(), h.baseArgs()); !errors.Is(err, boom) {
 		t.Errorf("collectCoverage err = %v, want %v", err, boom)
 	}
 
 	// measureBaseline error
-	resetSeams()
+	h.reset()
 	measureBaselineFunc = func(context.Context, string, []string, string, []string) (time.Duration, error) {
 		return 0, boom
 	}
-	if err := run(context.Background(), baseArgs()); !errors.Is(err, boom) {
+	if err := run(context.Background(), h.baseArgs()); !errors.Is(err, boom) {
 		t.Errorf("measureBaseline err = %v, want %v", err, boom)
 	}
+}
+
+func TestMainRunOrchestrationDiscoveryAndDryRun(t *testing.T) {
+	h := newRunOrchestrationHarness(t)
+	boom := errors.New("boom")
 
 	// discoverMutants error (invalid --changed-since)
-	resetSeams()
-	if err := run(context.Background(), baseArgs("--changed-since=no-such-ref")); err == nil {
+	h.reset()
+	if err := run(context.Background(), h.baseArgs("--changed-since=no-such-ref")); err == nil {
 		t.Error("expected discoverMutants error on non-git dir")
 	}
 
 	// --dry-run prints mutants and returns nil
-	resetSeams()
-	if err := run(context.Background(), baseArgs("--dry-run")); err != nil {
+	h.reset()
+	if err := run(context.Background(), h.baseArgs("--dry-run")); err != nil {
 		t.Errorf("dry-run err = %v", err)
 	}
-	if !strings.Contains(outBuf.String(), "a.go:") {
-		t.Errorf("dry-run output = %q", outBuf.String())
+	if !strings.Contains(h.outBuf.String(), "a.go:") {
+		t.Errorf("dry-run output = %q", h.outBuf.String())
 	}
 
 	// preReadSources error
-	resetSeams()
+	h.reset()
 	preReadFilesFunc = func([]discover.Package, map[string]*discover.ParsedFile) (map[string][]byte, error) {
 		return nil, boom
 	}
-	if err := run(context.Background(), baseArgs()); !errors.Is(err, boom) {
+	if err := run(context.Background(), h.baseArgs()); !errors.Is(err, boom) {
 		t.Errorf("preReadSources err = %v, want %v", err, boom)
 	}
 
 	// buildTestMap error (fatal under --coverpkg)
-	resetSeams()
+	h.reset()
 	parseBytesFunc = func([]byte) (*coverage.Profile, error) {
 		return coverage.ParseBytes([]byte("mode: set\nexample.com/m/a.go:3.24,3.41 1 1\n"))
 	}
 	buildTestMapFunc = func(context.Context, string, []string, coverage.BuildOptions) (*coverage.TestMap, error) {
 		return nil, boom
 	}
-	if err := run(context.Background(), baseArgs("--coverpkg=example.com/m")); !errors.Is(err, boom) {
+	if err := run(context.Background(), h.baseArgs("--coverpkg=example.com/m")); !errors.Is(err, boom) {
 		t.Errorf("buildTestMap err = %v, want %v", err, boom)
 	}
+}
+
+func TestMainRunOrchestrationCachedAndEndPaths(t *testing.T) {
+	h := newRunOrchestrationHarness(t)
 
 	// Happy path with --cache: exercises resolveCoverageScope, resolveCacheDeps,
 	// applyCache (pre-seeded cache hit), runMutants (final checkpoint save), and checkThresholds.
-	resetSeams()
+	h.reset()
 	depsCalled := false
 	resolveDepsFunc = func(context.Context, string, string, []string, string) (*discover.PackageDeps, error) {
 		depsCalled = true
@@ -630,13 +659,13 @@ func TestMainRunOrchestration(t *testing.T) {
 	}
 	// Precompute hashes for a.go's mutants so applyCache actually hits.
 	fset := token.NewFileSet()
-	discRes := discover.Discover(fset, []discover.Package{{ImportPath: "example.com/m", Dir: dir, GoFiles: []string{"a.go"}}}, mutator.NewRegistry().EnabledMutators(nil, nil), dir, io.Discard)
+	discRes := discover.Discover(fset, []discover.Package{{ImportPath: "example.com/m", Dir: h.dir, GoFiles: []string{"a.go"}}}, mutator.NewRegistry().EnabledMutators(nil, nil), h.dir, io.Discard)
 	for i := range discRes.Mutants {
 		discRes.Mutants[i].Status = mutator.StatusKilled
 	}
 	seedCache := &cache.Cache{SchemaVersion: cache.SchemaVersion, GoModule: "example.com/m"}
-	seedHasher := cache.NewHasher(map[string][]byte{srcPath: []byte("package m\n\nfunc Add(a, b int) int { return a + b }\n")}, cache.Deps{})
-	seedCache.Update(discRes.Mutants, seedHasher, dir)
+	seedHasher := cache.NewHasher(map[string][]byte{h.srcPath: []byte("package m\n\nfunc Add(a, b int) int { return a + b }\n")}, cache.Deps{})
+	seedCache.Update(discRes.Mutants, seedHasher, h.dir)
 	parseBytesFunc = func([]byte) (*coverage.Profile, error) {
 		return coverage.ParseBytes([]byte("mode: set\nexample.com/m/a.go:3.24,3.41 1 1\n"))
 	}
@@ -649,9 +678,9 @@ func TestMainRunOrchestration(t *testing.T) {
 		return nil
 	}
 	if err := run(context.Background(), []string{
-		"--config", filepath.Join(dir, "none.yml"),
-		"--cache", filepath.Join(dir, "c.json"),
-		"-o", filepath.Join(dir, "report.json"),
+		"--config", filepath.Join(h.dir, "none.yml"),
+		"--cache", filepath.Join(h.dir, "c.json"),
+		"-o", filepath.Join(h.dir, "report.json"),
 		"--threshold-efficacy=100",
 	}); err != nil {
 		t.Errorf("cached happy path err = %v", err)
@@ -659,32 +688,32 @@ func TestMainRunOrchestration(t *testing.T) {
 	if !depsCalled || !saveCalled {
 		t.Errorf("depsCalled=%v saveCalled=%v, want both true", depsCalled, saveCalled)
 	}
-	if !strings.Contains(outBuf.String(), "Cache:") {
-		t.Errorf("expected applyCache hit info in stdout, got %q", outBuf.String())
+	if !strings.Contains(h.outBuf.String(), "Cache:") {
+		t.Errorf("expected applyCache hit info in stdout, got %q", h.outBuf.String())
 	}
 
 	// checkThresholds failure path (--threshold-mcover=100 on 0% covered)
-	resetSeams()
-	err := run(context.Background(), baseArgs("--threshold-mcover=100"))
+	h.reset()
+	err := run(context.Background(), h.baseArgs("--threshold-mcover=100"))
 	var ee *exitError
 	if !errors.As(err, &ee) || ee.code != exitCodeMutantCoverage {
 		t.Errorf("threshold-mcover err = %v, want exitCodeMutantCoverage", err)
 	}
 
 	// writeReports error (output path is a directory)
-	resetSeams()
+	h.reset()
 	if err := run(context.Background(), []string{
-		"--config", filepath.Join(dir, "none.yml"),
+		"--config", filepath.Join(h.dir, "none.yml"),
 		"--cache=off",
-		"-o", dir,
+		"-o", h.dir,
 	}); err == nil {
 		t.Error("expected writeReports error when -o is a directory")
 	}
 
 	// Interrupted context during runMutants with a failing worker (non-dir tmpDir)
 	// produces INFRA ERROR mutants, returns ctx.Err(), and invokes warnInfraErrors.
-	resetSeams()
-	blocker := filepath.Join(dir, "not-a-dir")
+	h.reset()
+	blocker := filepath.Join(h.dir, "not-a-dir")
 	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -697,10 +726,10 @@ func TestMainRunOrchestration(t *testing.T) {
 		cancel()
 		return &coverage.TestMap{}, nil
 	}
-	if err := run(ctx, baseArgs()); !errors.Is(err, context.Canceled) {
+	if err := run(ctx, h.baseArgs()); !errors.Is(err, context.Canceled) {
 		t.Errorf("interrupted run err = %v, want context.Canceled", err)
 	}
-	if !strings.Contains(errBuf.String(), "ended in INFRA ERROR") {
-		t.Errorf("interrupted run with INFRA ERROR should warn on stderr, got %q", errBuf.String())
+	if !strings.Contains(h.errBuf.String(), "ended in INFRA ERROR") {
+		t.Errorf("interrupted run with INFRA ERROR should warn on stderr, got %q", h.errBuf.String())
 	}
 }

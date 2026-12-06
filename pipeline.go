@@ -23,16 +23,34 @@ import (
 	"github.com/gomutants/gomutants/internal/tce"
 )
 
+type poolRunConfig struct {
+	workers    int
+	exec       runner.ExecOpts
+	policy     runner.TimeoutPolicy
+	tmpDir     string
+	srcCache   map[string][]byte
+	projectDir string
+	testMap    *coverage.TestMap
+}
+
+type tceRunConfig struct {
+	projectDir string
+	tags       string
+	srcCache   map[string][]byte
+	workers    int
+	tmpDir     string
+}
+
 // Pipeline test seams local to pipeline.go.
 var (
 	timeSinceFunc  = time.Since
 	gitRootFunc    = discover.GitRoot
 	runGitDiffFunc = discover.RunGitDiff
-	runPoolFunc    = func(ctx context.Context, workers int, exec runner.ExecOpts, policy runner.TimeoutPolicy, tmpDir string, srcCache map[string][]byte, projectDir string, tm *coverage.TestMap, mutants []mutator.Mutant, onResult func(mutator.Mutant)) {
-		runner.NewPool(workers, exec, policy, tmpDir, srcCache, projectDir, tm).Run(ctx, mutants, onResult)
+	runPoolFunc    = func(ctx context.Context, cfg poolRunConfig, mutants []mutator.Mutant, onResult func(mutator.Mutant)) {
+		runner.NewPool(cfg.workers, cfg.exec, cfg.policy, cfg.tmpDir, cfg.srcCache, cfg.projectDir, cfg.testMap).Run(ctx, mutants, onResult)
 	}
-	runTCEFunc = func(ctx context.Context, projectDir, tags string, srcCache map[string][]byte, mutants []mutator.Mutant, workers int, tmpDir string, onResult func(mutator.Mutant)) int {
-		return tce.NewDetector(projectDir, tags, srcCache).Run(ctx, mutants, workers, tmpDir, onResult)
+	runTCEFunc = func(ctx context.Context, cfg tceRunConfig, mutants []mutator.Mutant, onResult func(mutator.Mutant)) int {
+		return tce.NewDetector(cfg.projectDir, cfg.tags, cfg.srcCache).Run(ctx, mutants, cfg.workers, cfg.tmpDir, onResult)
 	}
 )
 
@@ -689,14 +707,22 @@ func (mr *mutationRun) runMutants(ctx context.Context) {
 	// Seed lastCheckpoint so the first periodic checkpoint fires one full
 	// interval into the run, not on the very first mutant.
 	mr.lastCheckpoint = time.Now()
-	runPoolFunc(ctx, mr.cfg.Workers, runner.ExecOpts{
-		TestCPU:   mr.cfg.TestCPU,
-		Tags:      mr.cfg.Tags,
-		TestFlags: mr.cfg.TestFlagFields(),
-		GOROOT:    mr.goroot,
-		MemoryCap: mr.filters.memCap,
-		Short:     runner.ShortFlagFromEnv(),
-	}, policy, mr.tmpDir, mr.srcCache, mr.projectDir, mr.testMap, mr.mutants, func(m mutator.Mutant) {
+	runPoolFunc(ctx, poolRunConfig{
+		workers: mr.cfg.Workers,
+		exec: runner.ExecOpts{
+			TestCPU:   mr.cfg.TestCPU,
+			Tags:      mr.cfg.Tags,
+			TestFlags: mr.cfg.TestFlagFields(),
+			GOROOT:    mr.goroot,
+			MemoryCap: mr.filters.memCap,
+			Short:     runner.ShortFlagFromEnv(),
+		},
+		policy:     policy,
+		tmpDir:     mr.tmpDir,
+		srcCache:   mr.srcCache,
+		projectDir: mr.projectDir,
+		testMap:    mr.testMap,
+	}, mr.mutants, func(m mutator.Mutant) {
 		mr.term.OnResult(m)
 		mr.checkpoint(false)
 	})
@@ -715,7 +741,13 @@ func (mr *mutationRun) runMutants(ctx context.Context) {
 	// (their Status is no longer LIVED).
 	if mr.cfg.DetectEquivalent {
 		mr.term.Phase("Detecting equivalent mutants...")
-		equiv := runTCEFunc(ctx, mr.projectDir, mr.cfg.Tags, mr.srcCache, mr.mutants, mr.cfg.Workers, mr.tmpDir, func(mutator.Mutant) {
+		equiv := runTCEFunc(ctx, tceRunConfig{
+			projectDir: mr.projectDir,
+			tags:       mr.cfg.Tags,
+			srcCache:   mr.srcCache,
+			workers:    mr.cfg.Workers,
+			tmpDir:     mr.tmpDir,
+		}, mr.mutants, func(mutator.Mutant) {
 			mr.checkpoint(false)
 		})
 		mr.term.PhaseDone(fmt.Sprintf("%d equivalent", equiv))
