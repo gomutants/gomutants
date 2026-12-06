@@ -2,9 +2,8 @@ package mutator
 
 import (
 	"go/ast"
+	"go/constant"
 	"go/token"
-	"strconv"
-	"strings"
 )
 
 // slotCtx is everything a predicate or replacement needs to reason about one
@@ -94,8 +93,8 @@ func (m *returnValue) Type() MutationType { return m.typ }
 // the patch is `return false` rather than `return (false)`. Both are valid —
 // the replacement is always a complete expression — but only the outer span
 // keeps the candidate reported on the line the `return` starts on. A
-// gomutants:disable-next-line directive resolves to that line, and matching in
-// FilterByDirectives is by exact line, so reporting a multi-line
+// `gomutants:disable-next-line` directive resolves to that line, and matching
+// in FilterByDirectives is by exact line, so reporting a multi-line
 // `return (\n\texpr)` against the inner expression's line would silently stop
 // honouring the directive above it.
 func (m *returnValue) Discover(fset *token.FileSet, file *ast.File, src []byte) []MutantCandidate {
@@ -251,41 +250,12 @@ func (c slotCtx) nilableType(typ ast.Expr) bool {
 // isZeroLit reports whether a basic literal denotes zero, in every form Go
 // can spell one: 0, 00, 0b0, 0x0, 0.0, 0e10, 0x0p0, 0i, a NUL rune literal,
 // and both the interpreted and raw empty string.
-//
-// The three numeric kinds share a path because they share a grammar — an
-// imaginary literal is its real counterpart plus a trailing `i`, and zero
-// scaled by i is still zero.
 func isZeroLit(lit *ast.BasicLit) bool {
-	switch lit.Kind {
-	case token.INT, token.FLOAT, token.IMAG:
-		// Digit separators carry no value and strconv rejects them; the
-		// imaginary suffix is not part of the number either. Neither rewrite
-		// is safe for the quoted kinds — an underscore rune literal and
-		// "a_b" would both change — so this is not hoisted out of the switch.
-		text := strings.TrimSuffix(strings.ReplaceAll(lit.Value, "_", ""), "i")
-		// Both parsers are consulted because neither subsumes the other: only
-		// ParseInt accepts the binary and octal prefixes (`0b0`, `0o0`, `00`),
-		// and only ParseFloat accepts the fractional, exponent and hex-float
-		// forms (`0.0`, `0e10`, `0x0p0`). Each contributes a zero verdict
-		// solely when it parsed the text it was handed — ParseInt yields 0 on
-		// a syntax error, so an unguarded `n == 0` would call `1.5` zero.
-		//
-		// gomutants:disable-next-line INTEGER_DECREMENT reason="ParseInt's bitSize only has to admit zero, which 63 and 64 both do, so decrementing it is observably identical (incrementing past 64 is rejected outright, and is killed)"
-		n, intErr := strconv.ParseInt(text, 0, 64)
-		// gomutants:disable-next-line INTEGER_INCREMENT,INTEGER_DECREMENT reason="strconv.ParseFloat's bitSize argument only branches at 32 vs ≠32 — values 63/64/65 all use the float64 parser, so mutating 64 is observably identical"
-		f, floatErr := strconv.ParseFloat(text, 64)
-		return (intErr == nil && n == 0) || (floatErr == nil && f == 0)
-	case token.CHAR:
-		// Unquote resolves every escape form a NUL rune can be written in.
-		// It cannot fail on a literal the parser accepted, and the ""
-		// it returns on failure is not NUL either way, so the error needs no
-		// branch of its own.
-		s, _ := strconv.Unquote(lit.Value)
-		return s == "\x00"
+	v := constant.MakeFromLiteral(lit.Value, lit.Kind, 0)
+	if v.Kind() == constant.String {
+		return constant.StringVal(v) == ""
 	}
-	// STRING is the only other kind the parser puts in a BasicLit, so this is
-	// the string arm rather than an unreachable default.
-	return lit.Value == `""` || lit.Value == "``"
+	return constant.Sign(v) == 0
 }
 
 // zeroLiterals maps a predeclared type name to the shortest source text for

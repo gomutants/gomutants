@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/gomutants/gomutants/internal/patch"
@@ -155,6 +156,19 @@ func TestWriteOverlay(t *testing.T) {
 	if err := patch.WriteOverlay(srcPath, overlayPath, origFile, content); err != nil {
 		t.Fatalf("WriteOverlay: %v", err)
 	}
+	if runtime.GOOS != "windows" {
+		ref := filepath.Join(dir, "ref")
+		if err := os.WriteFile(ref, nil, 0o644); err != nil {
+			t.Fatalf("write ref: %v", err)
+		}
+		wantPerm := mustPerm(t, ref)
+		if got := mustPerm(t, srcPath); got != wantPerm {
+			t.Errorf("srcPath mode = %04o, want %04o", got, wantPerm)
+		}
+		if got := mustPerm(t, overlayPath); got != wantPerm {
+			t.Errorf("overlayPath mode = %04o, want %04o", got, wantPerm)
+		}
+	}
 	gotSrc, err := os.ReadFile(srcPath)
 	if err != nil || string(gotSrc) != string(content) {
 		t.Errorf("src = (%q, %v), want %q", gotSrc, err, content)
@@ -186,4 +200,13 @@ func TestWriteOverlay(t *testing.T) {
 	if err := patch.WriteOverlay(srcPath, dir, origFile, content); err == nil {
 		t.Error("WriteOverlay with directory as overlayPath: want error")
 	}
+}
+
+func mustPerm(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	return info.Mode().Perm()
 }

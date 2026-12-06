@@ -271,9 +271,6 @@ func BuildTestMap(ctx context.Context, projectDir string, packages []string, opt
 
 	// 3. Run every listed test alone in parallel and index coverage + timings.
 	tm.runSoloTests(ctx, tests, pkgBins, opts)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 
 	// 4. Verify each multi-test group passes together without any mutant.
 	failed := checkGroups(ctx, tm.testGroups(opts.Lines), pkgBins, opts.TestTimeout, opts.Workers)
@@ -334,7 +331,6 @@ func runParallel[T any](ctx context.Context, workers int, items []T, fn func(wor
 		work <- item
 	}
 	close(work)
-	// gomutants:disable-next-line INTEGER_INCREMENT reason="raising the floor from 1 to 2 still clamps to a valid worker count >=1"
 	n := min(max(1, workers), len(items))
 	var wg sync.WaitGroup
 	for id := range n {
@@ -482,7 +478,8 @@ func (tm *TestMap) dropGroups(failed []testGroup) {
 type groupResult int
 
 const (
-	groupPassed groupResult = iota
+	_ groupResult = iota
+	groupPassed
 	groupFailed
 	groupOutOfPorts
 )
@@ -535,13 +532,10 @@ func checkGroups(ctx context.Context, groups []testGroup, pkgBins map[string]*co
 }
 
 func waitRetry(ctx context.Context, d time.Duration) bool {
-	t := time.NewTimer(d)
 	select {
 	case <-ctx.Done():
-		// gomutants:disable-next-line STATEMENT_REMOVE reason="timer cleanup only; Go 1.23+ GC collects unreferenced timers"
-		t.Stop()
 		return false
-	case <-t.C:
+	case <-time.After(d):
 		return true
 	}
 }
@@ -557,7 +551,6 @@ func runGroup(ctx context.Context, cp *compiledPkg, tests []string, timeout time
 	err := cmd.Run()
 	switch {
 	case err == nil || errors.Is(err, exec.ErrWaitDelay):
-		// gomutants:disable-next-line RETURN_ZERO reason="groupPassed is groupResult's zero value, so returning the zero value is observably identical"
 		return groupPassed
 	case out.seen:
 		return groupOutOfPorts

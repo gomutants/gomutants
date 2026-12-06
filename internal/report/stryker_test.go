@@ -2,6 +2,7 @@ package report
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -247,6 +248,9 @@ func TestWriteStryker_PropagatesReadError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "does-not-exist.go") {
 		t.Errorf("error %q should mention the missing file", err)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("error %v should wrap os.ErrNotExist", err)
 	}
 }
 

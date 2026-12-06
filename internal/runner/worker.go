@@ -31,6 +31,7 @@ const maxCapturedOutput = 1 << 20 // 1 MiB
 // Package-level knobs and test indirections.
 var (
 	monitorPollInterval = 1 * time.Second
+	sinceFunc           = time.Since
 	buildTimeout        = 10 * time.Minute
 	writeFileFunc       = os.WriteFile
 	writeOverlayFunc    = patch.WriteOverlay
@@ -52,7 +53,7 @@ type cappedBuffer struct {
 }
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
-	take := min(len(p), max(0, maxCapturedOutput-len(c.buf)))
+	take := min(len(p), maxCapturedOutput-len(c.buf))
 	c.buf = append(c.buf, p[:take]...)
 	if take != len(p) {
 		c.truncated = true
@@ -450,8 +451,7 @@ func (w *Worker) measureSuite(ctx context.Context, pkg, dir string, binArgs []st
 		fmt.Fprintf(os.Stderr, "gomutants: worker %d: %s's tests go over %d MiB without a mutant; raise --memory-cap to test its mutants\n", w.id, pkg, ceiling>>20)
 		return suiteCapResult{overCeiling: true}
 	}
-	// gomutants:disable-next-line CONDITIONALS_BOUNDARY reason="a run's elapsed time never lands on the threshold to the nanosecond, so > and >= can't be told apart"
-	if res.peak == 0 && time.Since(start) > 2*monitorPollInterval {
+	if res.peak == 0 && sinceFunc(start) > 2*monitorPollInterval {
 		return fail("no reading of its memory came back")
 	}
 	if res.runErr != nil {

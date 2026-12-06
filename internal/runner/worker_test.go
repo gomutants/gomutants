@@ -379,6 +379,9 @@ func TestNewWorkerWriteFailures(t *testing.T) {
 			defer func() { writeFileFunc = orig }()
 			var calls atomic.Int32
 			writeFileFunc = func(name string, data []byte, perm os.FileMode) error {
+				if perm != 0o644 {
+					t.Errorf("writeFileFunc(%s) perm = %04o, want 0644", name, perm)
+				}
 				if calls.Add(1) == tt.failCall {
 					return errors.New("inject")
 				}
@@ -524,13 +527,13 @@ func TestMakeCmdGOMAXPROCSEnv(t *testing.T) {
 		}
 	})
 	t.Run("non-zero sets GOMAXPROCS", func(t *testing.T) {
-		w := &Worker{projectDir: "/proj", policy: TimeoutPolicy{Global: time.Second}, childGOMAXPROCS: 3}
+		w := &Worker{projectDir: "/proj", policy: TimeoutPolicy{Global: time.Second}, childGOMAXPROCS: 1}
 		cmd, _, _ := w.makeCmd(context.Background(), "go", w.projectDir, []string{"version"})
 		if cmd.Env == nil {
 			t.Fatal("Env is nil; want GOMAXPROCS override — BRANCH_IF on the body or STATEMENT_REMOVE on the assignment drops it")
 		}
-		if !envContains(cmd.Env, "GOMAXPROCS=3") {
-			t.Errorf("Env missing GOMAXPROCS=3: %v", cmd.Env)
+		if !envContains(cmd.Env, "GOMAXPROCS=1") {
+			t.Errorf("Env missing GOMAXPROCS=1: %v", cmd.Env)
 		}
 		if !envContains(cmd.Env, "PWD=/proj") {
 			t.Errorf("Env missing PWD=/proj: %v", cmd.Env)
@@ -544,14 +547,14 @@ func TestMakeCmdGOMAXPROCSEnv(t *testing.T) {
 func TestBinEnv(t *testing.T) {
 	t.Setenv("PATH", "inherited")
 	want := "PATH=" + filepath.Join("/goroot", "bin") + string(os.PathListSeparator) + "inherited"
-	for _, procs := range []int{0, 3} {
+	for _, procs := range []int{0, 1} {
 		w := &Worker{exec: ExecOpts{GOROOT: "/goroot"}, childGOMAXPROCS: procs}
 		env := w.binEnv("/pkg")
 		if !envContains(env, want) || !envContains(env, "PWD=/pkg") {
 			t.Errorf("childGOMAXPROCS=%d: env lacks %s or PWD=/pkg: %v", procs, want, env)
 		}
-		if got, wantCap := envContains(env, "GOMAXPROCS=3"), procs > 0; got != wantCap {
-			t.Errorf("childGOMAXPROCS=%d: GOMAXPROCS=3 in env = %v, want %v", procs, got, wantCap)
+		if got, wantCap := envContains(env, "GOMAXPROCS=1"), procs > 0; got != wantCap {
+			t.Errorf("childGOMAXPROCS=%d: GOMAXPROCS=1 in env = %v, want %v", procs, got, wantCap)
 		}
 		if extra := len(env) - len(gotest.BinaryEnv("/pkg", w.exec.GOROOT)); extra != min(procs, 1) {
 			t.Errorf("childGOMAXPROCS=%d: %d entries beyond go test's, want %d", procs, extra, min(procs, 1))

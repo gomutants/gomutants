@@ -23,7 +23,6 @@ func Apply(original []byte, start, end int, replacement string) ([]byte, error) 
 // WriteOverlay writes patched Go source to srcPath and a `go -overlay` JSON
 // file at overlayPath mapping origFile to srcPath.
 func WriteOverlay(srcPath, overlayPath, origFile string, content []byte) error {
-	// gomutants:disable-next-line INTEGER_INCREMENT,INTEGER_DECREMENT reason="temp file mode bits are observably irrelevant; read back by go -overlay in the same process"
 	if err := os.WriteFile(srcPath, content, 0o644); err != nil {
 		return err
 	}
@@ -32,6 +31,5 @@ func WriteOverlay(srcPath, overlayPath, origFile string, content []byte) error {
 	}{
 		Replace: map[string]string{origFile: srcPath},
 	})
-	// gomutants:disable-next-line INTEGER_INCREMENT,INTEGER_DECREMENT reason="temp file mode bits are observably irrelevant; read back by go -overlay in the same process"
 	return os.WriteFile(overlayPath, b, 0o644)
 }

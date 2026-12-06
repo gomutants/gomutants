@@ -348,6 +348,10 @@ func TestResolvePackagesErrorMessage(t *testing.T) {
 	if !strings.Contains(msg, "definitely/nonexistent/pkg/zzz") && !strings.Contains(msg, "cannot find") && !strings.Contains(msg, "no required module") {
 		t.Errorf("error should include stderr content, got: %q", msg)
 	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Errorf("error should wrap *exec.ExitError, got: %v", err)
+	}
 }
 
 // TestBuildTestMapCoverPkgNoMatch kills three mutations on the
@@ -758,15 +762,19 @@ func TestBuildTestMapResolveError(t *testing.T) {
 	dir := setupTestProject(t)
 
 	// Stub resolvePackagesFunc to fail.
+	injected := errors.New("injected resolve error")
 	origResolve := resolvePackagesFunc
 	resolvePackagesFunc = func(ctx context.Context, projectDir string, patterns []string, _ string) ([]Package, error) {
-		return nil, fmt.Errorf("injected resolve error")
+		return nil, injected
 	}
 	defer func() { resolvePackagesFunc = origResolve }()
 
 	_, err := BuildTestMap(context.Background(), dir, []string{"testmod"}, BuildOptions{TmpDir: t.TempDir(), Workers: 1})
 	if err == nil {
 		t.Fatal("expected error from resolvePackages")
+	}
+	if !errors.Is(err, injected) {
+		t.Errorf("error should wrap resolve error, got: %v", err)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -356,6 +357,26 @@ func TestWriteJSON(t *testing.T) {
 	}
 	if loaded.MutantsTotal != 10 {
 		t.Errorf("Total=%d", loaded.MutantsTotal)
+	}
+	if runtime.GOOS != "windows" {
+		refDir := filepath.Join(t.TempDir(), "refdir")
+		if err := os.Mkdir(refDir, 0o755); err != nil {
+			t.Fatalf("mkdir ref: %v", err)
+		}
+		refFile := filepath.Join(refDir, "reffile")
+		if err := os.WriteFile(refFile, nil, 0o644); err != nil {
+			t.Fatalf("write ref: %v", err)
+		}
+		refDirInfo, _ := os.Stat(refDir)
+		refFileInfo, _ := os.Stat(refFile)
+		dirInfo, _ := os.Stat(filepath.Dir(path))
+		fileInfo, _ := os.Stat(path)
+		if got, want := dirInfo.Mode().Perm(), refDirInfo.Mode().Perm(); got != want {
+			t.Errorf("dir mode = %04o, want %04o", got, want)
+		}
+		if got, want := fileInfo.Mode().Perm(), refFileInfo.Mode().Perm(); got != want {
+			t.Errorf("file mode = %04o, want %04o", got, want)
+		}
 	}
 }
 

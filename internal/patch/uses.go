@@ -58,7 +58,6 @@ func keepUses(filename string, original, patched []byte) []byte {
 		return patched
 	}
 	lost := unusedOffsets(fset, file)
-	// gomutants:disable-next-line BRANCH_IF,INTEGER_DECREMENT reason="fast-path optimisation; identical observable when removed (with nothing lost there is nothing to repair, and applyEdits of no edits returns the same bytes)"
 	if len(lost) == 0 {
 		return patched
 	}

@@ -4,6 +4,7 @@ package runner
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -126,8 +127,8 @@ func TestScanGroupRSS(t *testing.T) {
 }
 
 func TestReadProcFileMissingReturnsNil(t *testing.T) {
-	buf := make([]byte, 16)
-	if got := readProcFile(filepath.Join(t.TempDir(), "missing"), buf); got != nil {
+	var buf bytes.Buffer
+	if got := readProcFile(filepath.Join(t.TempDir(), "missing"), &buf); got != nil {
 		t.Errorf("readProcFile(missing) = %#v, want nil", got)
 	}
 }

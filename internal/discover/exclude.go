@@ -171,7 +171,6 @@ func globToRegexp(glob string) string {
 // files is the parse cache from Discover; a missing entry is treated as
 // having no excluded calls rather than re-read from disk.
 func FilterByCalls(fset *token.FileSet, mutants []mutator.Mutant, files map[string]*ParsedFile, ce *CallExcluder) ([]mutator.Mutant, []Suppression) {
-	// gomutants:disable-next-line BRANCH_IF reason="fast-path optimisation; identical observable when removed (a nil excluder matches nothing, so the slow path also suppresses nothing)"
 	if ce == nil {
 		return mutants, nil
 	}
@@ -180,13 +179,10 @@ func FilterByCalls(fset *token.FileSet, mutants []mutator.Mutant, files map[stri
 	kept := make([]mutator.Mutant, 0, len(mutants))
 	var suppressed []Suppression
 	for _, m := range mutants {
-		spans, seen := spansByFile[m.File]
-		if !seen {
-			spans = buildCallSpans(fset, files[m.File], ce)
-			// gomutants:disable-next-line STATEMENT_REMOVE reason="memoisation; without it the index is rebuilt per mutant, which is observably identical and only slower"
-			spansByFile[m.File] = spans
+		if _, seen := spansByFile[m.File]; !seen {
+			spansByFile[m.File] = buildCallSpans(fset, files[m.File], ce)
 		}
-		if selector, hit := matchCallSpan(spans, m); hit {
+		if selector, hit := matchCallSpan(spansByFile[m.File], m); hit {
 			suppressed = append(suppressed, Suppression{Mutant: m, Reason: "exclude-calls: " + selector})
 			continue
 		}
@@ -231,7 +227,6 @@ func buildCallSpans(fset *token.FileSet, pf *ParsedFile, ce *CallExcluder) []cal
 			return true
 		}
 		selector := renderCallSelector(call.Fun)
-		// gomutants:disable-next-line EXPRESSION_REMOVE reason="unreachable given NewCallExcluder's all-asterisk rejection; kept as defence in depth, so no test can distinguish it"
 		if selector == "" || !ce.Match(selector) {
 			return true
 		}

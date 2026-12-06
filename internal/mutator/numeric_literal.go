@@ -1,8 +1,11 @@
 package mutator
 
 import (
+	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/token"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -51,43 +54,36 @@ func (m *literalStep) Discover(fset *token.FileSet, file *ast.File, _ []byte) []
 // decimal text of src+delta. Returns ok=false when the literal can't be
 // parsed as a 64-bit value or applying delta would overflow.
 func mutateNumericLiteral(src string, kind token.Token, delta int) (string, bool) {
-	raw := strings.ReplaceAll(src, "_", "")
 	switch kind {
 	case token.INT:
-		v, err := strconv.ParseInt(raw, 0, 64)
+		v, err := strconv.ParseInt(src, 0, 64)
 		if err != nil {
 			// Untyped int constants in Go can exceed int64 (e.g. 1<<63);
 			// skip them rather than guess a representation. ParseInt
 			// returns (MaxInt64, ErrRange) for too-large positives — the
 			// IntegerIncrement path would then wrap to MinInt64 and be
-			// caught by the sign-flip guard below (equivalence), but the
+			// caught by the overflow guard below (equivalence), but the
 			// IntegerDecrement path would silently emit a bogus
 			// "MaxInt64-1" replacement without this early return. The
 			// BRANCH_IF mutant on this block is therefore killable, and
 			// is killed by TestIntegerDecrementSkipsUnparseable.
 			return "", false
 		}
-		result := v + int64(delta)
-		// Signed overflow wraps in Go; detect by sign-flip when stepping up.
-		// The mirror branch (`delta < 0 && result > v`) is unreachable here:
-		// Go's parser models `-N` as a unary minus around the positive literal
-		// `N`, so every BasicLit reaching this function has v ≥ 0 and
-		// v + (-1) can never wrap upward.
-		// gomutants:disable-next-line INTEGER_DECREMENT,CONDITIONALS_BOUNDARY reason="`delta > 0` widened to `delta > -1` (INTEGER_DECREMENT) and `delta >= 0` (CONDITIONALS_BOUNDARY) are equivalent for delta ∈ {+1, -1}: both stay true for +1 and false for -1; `result <= v` (CONDITIONALS_BOUNDARY) is equivalent because v + 1 == v never holds for integers"
-		if delta > 0 && result < v {
+		// Signed overflow wraps in Go; detect MaxInt64 when stepping up.
+		// Decrementing past MinInt64 is unreachable here because Go's parser
+		// models `-N` as a unary minus around the positive literal `N`.
+		if delta == 1 && v == math.MaxInt64 {
 			return "", false
 		}
-		return strconv.FormatInt(result, 10), true
+		return strconv.FormatInt(v+int64(delta), 10), true
 	case token.FLOAT:
-		// gomutants:disable-next-line INTEGER_INCREMENT,INTEGER_DECREMENT reason="strconv.ParseFloat's bitSize argument only branches at 32 vs ≠32 — values 63/64/65 all use the float64 parser, so mutating 64 is observably identical"
-		v, err := strconv.ParseFloat(raw, 64)
-		if err != nil {
+		f, _ := constant.Float64Val(constant.MakeFromLiteral(src, token.FLOAT, 0))
+		if f > math.MaxFloat64 {
 			return "", false
 		}
-		result := v + float64(delta)
-		// gomutants:disable-next-line INTEGER_INCREMENT reason="any negative precision selects FormatFloat's shortest-roundtrip mode; mutating prec from -1 to -2 yields the same output. (Mutating prec to 0 — INTEGER_DECREMENT — is killable and is killed by the existing float-literal tests.)"
-		s := strconv.FormatFloat(result, 'g', -1, 64)
-		// FormatFloat may emit `"1"` for 1.0; force it to remain a float
+		result := f + float64(delta)
+		s := fmt.Sprintf("%g", result)
+		// %g may emit `"1"` for 1.0; force it to remain a float
 		// literal so the surrounding code still type-checks.
 		if !strings.ContainsAny(s, ".eEpP") {
 			s += ".0"

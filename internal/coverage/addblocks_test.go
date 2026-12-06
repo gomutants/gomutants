@@ -60,6 +60,7 @@ func TestRunParallelHonorsCancelAndZeroWorkers(t *testing.T) {
 		if id != 0 {
 			t.Errorf("workers=0 assigned workerID %d, want 0", id)
 		}
+		time.Sleep(10 * time.Millisecond)
 		calls.Add(1)
 	})
 	if calls.Load() != 2 {

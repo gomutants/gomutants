@@ -15,8 +15,8 @@ import (
 	"runtime/debug"
 	"strings"
 	"syscall"
-	"text/tabwriter"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gomutants/gomutants/internal/cache"
 	"github.com/gomutants/gomutants/internal/config"
@@ -69,7 +69,7 @@ func readBuildMeta() buildMeta {
 		commit:    commit,
 		buildDate: buildDate,
 	}
-	info, ok := debug.ReadBuildInfo()
+	info, ok := readBuildInfoFunc()
 	if !ok {
 		return m
 	}
@@ -111,17 +111,20 @@ func formatVersion() string {
 		m.version, m.commit, m.buildDate)
 }
 
-// writeMutatorCatalog renders one greppable line per registered mutator. The
-// registry supplies alphabetical entries; tabwriter only aligns the three
-// fields for terminal readers.
+// writeMutatorCatalog renders one greppable line per registered mutator,
+// aligning the three columns with two spaces of padding for terminal readers.
 func writeMutatorCatalog(w io.Writer, entries []mutator.CatalogEntry) error {
-	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	for _, entry := range entries {
-		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\n", entry.Type, entry.Description, entry.Example); err != nil {
+	var typeW, descW int
+	for _, e := range entries {
+		typeW = max(typeW, utf8.RuneCountInString(string(e.Type)))
+		descW = max(descW, utf8.RuneCountInString(e.Description))
+	}
+	for _, e := range entries {
+		if _, err := fmt.Fprintf(w, "%-*s  %-*s  %s\n", typeW, e.Type, descW, e.Description, e.Example); err != nil {
 			return err
 		}
 	}
-	return tw.Flush()
+	return nil
 }
 
 // cacheToolVersion is the identifier stamped into the cache's
@@ -141,10 +144,7 @@ func cacheToolVersion() string {
 	if m.vcsRev == "" {
 		return m.version + "+nobuildinfo"
 	}
-	short := m.vcsRev
-	if len(short) > 12 {
-		short = short[:12]
-	}
+	short := m.vcsRev[:min(len(m.vcsRev), 12)]
 	if m.vcsDirty {
 		return m.version + "+" + short + ".dirty"
 	}
@@ -156,8 +156,8 @@ func main() {
 	defer stop()
 
 	if err := run(ctx, os.Args[1:]); err != nil {
-		fmt.Fprintf(os.Stderr, "gomutants: %v\n", err)
-		os.Exit(exitCodeForError(err))
+		fmt.Fprintf(stderr, "gomutants: %v\n", err)
+		osExitFunc(exitCodeForError(err))
 	}
 }
 
@@ -199,19 +199,23 @@ var stderr io.Writer = os.Stderr
 // Pipeline function seams, swappable so tests can selectively fail
 // individual steps and lock down each error-handling path.
 var (
-	buildTestMapFunc    = coverage.BuildTestMap
-	runCoverageFunc     = runner.RunCoverage
-	measureBaselineFunc = runner.MeasureBaseline
-	parseBytesFunc      = coverage.ParseBytes
-	preReadFilesFunc    = discover.PreReadFiles
-	mkdirTempFunc       = os.MkdirTemp
-	getwdFunc           = os.Getwd
-	cacheLoadFunc       = cache.Load
-	cacheSaveFunc       = cache.Save
-	resolveCoverPkgFunc = discover.ResolvePackages
-	resolveDepsFunc     = discover.ResolveDeps
-	goVersionFunc       = runGoVersion
-	goRootFunc          = gotest.GOROOT
+	readBuildInfoFunc      = debug.ReadBuildInfo
+	osExitFunc             = os.Exit
+	integrationClosureFunc = discover.IntegrationClosure
+	resolvePackagesFunc    = discover.ResolvePackages
+	buildTestMapFunc       = coverage.BuildTestMap
+	runCoverageFunc        = runner.RunCoverage
+	measureBaselineFunc    = runner.MeasureBaseline
+	parseBytesFunc         = coverage.ParseBytes
+	preReadFilesFunc       = discover.PreReadFiles
+	mkdirTempFunc          = os.MkdirTemp
+	getwdFunc              = os.Getwd
+	cacheLoadFunc          = cache.Load
+	cacheSaveFunc          = cache.Save
+	resolveCoverPkgFunc    = discover.ResolvePackages
+	resolveDepsFunc        = discover.ResolveDeps
+	goVersionFunc          = runGoVersion
+	goRootFunc             = gotest.GOROOT
 )
 
 // phaseDurationDisplay rounds a duration to 100ms precision for display
@@ -644,13 +648,13 @@ func integrationScope(ctx context.Context, projectDir, goModule string, pkgs []d
 	for _, p := range pkgs {
 		targets = append(targets, p.ImportPath)
 	}
-	rPatterns, rDirs, cpkg, err := discover.IntegrationClosure(ctx, projectDir, targets, goModule, tags)
+	rPatterns, rDirs, cpkg, err := integrationClosureFunc(ctx, projectDir, targets, goModule, tags)
 	if err == nil {
 		return rPatterns, rDirs, cpkg
 	}
 	fmt.Fprintf(stderr, "gomutants: integration closure failed (%v); falling back to ./... — this can be slow on large modules\n", err)
 	coverPkg = strings.Join(targets, ",")
-	if all, rerr := discover.ResolvePackages(ctx, projectDir, []string{"./..."}, tags); rerr == nil {
+	if all, rerr := resolvePackagesFunc(ctx, projectDir, []string{"./..."}, tags); rerr == nil {
 		return []string{"./..."}, dirsOfPackages(all), coverPkg
 	}
 	return []string{"./..."}, dirsOfPackages(pkgs), coverPkg

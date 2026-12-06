@@ -65,7 +65,7 @@ func parseConfigFlags(args []string, cfg *config.Config, o *cliOptions, out io.W
 	fs.Func("checkpoint-interval", fmt.Sprintf("how often to flush completed mutant outcomes to the cache mid-run so a hard kill (OOM, CI timeout, SIGKILL) loses at most this much progress; 0 disables (default: %s)", config.DefaultCheckpointInterval), func(s string) error {
 		d, err := time.ParseDuration(s)
 		if err != nil {
-			return fmt.Errorf("--checkpoint-interval: %w", err)
+			return fmt.Errorf("--checkpoint-interval: %v", err)
 		}
 		if d < 0 {
 			return fmt.Errorf("--checkpoint-interval must be >= 0, got %s", d)
@@ -192,20 +192,20 @@ type runFilters struct {
 func loadConfig(opts *cliOptions) (config.Config, runFilters, error) {
 	cfg, err := config.Load(opts.configPath)
 	if err != nil {
-		return cfg, runFilters{}, usageError(err)
+		return config.Config{}, runFilters{}, usageError(err)
 	}
 	var overlay cliOptions
 	if err := parseConfigFlags(opts.rawArgs, &cfg, &overlay, io.Discard); err != nil {
-		return cfg, runFilters{}, usageError(err)
+		return config.Config{}, runFilters{}, usageError(err)
 	}
 	cfg.ApplyDefaults()
 	cfg.ResolveCache()
 
 	if cfg.TestCPU < 0 {
-		return cfg, runFilters{}, usageErrorf("--test-cpu must be >= 0, got %d", cfg.TestCPU)
+		return config.Config{}, runFilters{}, usageErrorf("--test-cpu must be >= 0, got %d", cfg.TestCPU)
 	}
 	if cfg.Quiet && cfg.Verbose {
-		return cfg, runFilters{}, usageErrorf("--quiet and --verbose cannot be used together")
+		return config.Config{}, runFilters{}, usageErrorf("--quiet and --verbose cannot be used together")
 	}
 
 	// Integration mode computes -coverpkg from the target packages so that
@@ -213,7 +213,7 @@ func loadConfig(opts *cliOptions) (config.Config, runFilters, error) {
 	// explicit --coverpkg would conflict with that computed value, so refuse
 	// rather than silently pick one.
 	if cfg.Integration && cfg.CoverPkg != "" {
-		return cfg, runFilters{}, usageErrorf("--integration manages -coverpkg automatically; do not also pass --coverpkg")
+		return config.Config{}, runFilters{}, usageErrorf("--integration manages -coverpkg automatically; do not also pass --coverpkg")
 	}
 
 	// --run-mutant-id exists to answer "did the test I just wrote kill this
@@ -222,18 +222,17 @@ func loadConfig(opts *cliOptions) (config.Config, runFilters, error) {
 	// a script reads as a kill. Checked after merging because dry-run is
 	// also a config-file key.
 	if cfg.RunMutantID != "" && cfg.DryRun {
-		return cfg, runFilters{}, usageErrorf("--run-mutant-id cannot be used with --dry-run: a dry run tests nothing, so there is no verdict to report")
+		return config.Config{}, runFilters{}, usageErrorf("--run-mutant-id cannot be used with --dry-run: a dry run tests nothing, so there is no verdict to report")
 	}
 
 	// Checked after merging so a value from .gomutants.yml is screened
 	// too, not just the CLI one.
 	if err := checkTestFlags(cfg.TestFlagFields()); err != nil {
-		return cfg, runFilters{}, usageError(err)
+		return config.Config{}, runFilters{}, usageError(err)
 	}
 	memCap, err := cfg.MemoryCapBytes()
 	if err != nil {
-		// gomutants:disable-next-line RETURN_ZERO reason="run drops cfg on an error, as on every other return of loadConfig's"
-		return cfg, runFilters{}, usageError(err)
+		return config.Config{}, runFilters{}, usageError(err)
 	}
 
 	// Compile user-supplied patterns before any project or Go-tool work.
@@ -241,11 +240,11 @@ func loadConfig(opts *cliOptions) (config.Config, runFilters, error) {
 	// happens to be unbuildable, so configuration must win that race.
 	excluder, err := discover.NewExcluder(cfg.ExcludeFiles)
 	if err != nil {
-		return cfg, runFilters{}, usageErrorf("--exclude-files: %w", err)
+		return config.Config{}, runFilters{}, usageErrorf("--exclude-files: %w", err)
 	}
 	callExcluder, err := discover.NewCallExcluder(cfg.ResolvedExcludeCalls())
 	if err != nil {
-		return cfg, runFilters{}, usageErrorf("--exclude-calls: %w", err)
+		return config.Config{}, runFilters{}, usageErrorf("--exclude-calls: %w", err)
 	}
 
 	// Periodic checkpointing rides on the cache file; with --cache=off

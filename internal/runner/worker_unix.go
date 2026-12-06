@@ -194,6 +194,5 @@ func (m *rssMonitor) recordProbeFailure(err error) {
 
 // groupAlive reports whether any process is still in process group pgid.
 func groupAlive(pgid int) bool {
-	// gomutants:disable-next-line INTEGER_DECREMENT reason="signal -1 returns EINVAL for a live group (also != ESRCH), and ESRCH for an empty group"
-	return syscall.Kill(-pgid, 0) != syscall.ESRCH
+	return syscall.Kill(-pgid, 0) == nil
 }

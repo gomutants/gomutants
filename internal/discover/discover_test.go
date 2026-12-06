@@ -2,7 +2,7 @@ package discover
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"go/token"
 	"os"
 	"path/filepath"
@@ -618,9 +618,10 @@ func TestParseFileReadError(t *testing.T) {
 	path := filepath.Join(dir, "ok.go")
 	os.WriteFile(path, []byte(goSrc), 0o644)
 
+	injected := errors.New("injected read error")
 	orig := readFileBytesFunc
 	readFileBytesFunc = func(string) ([]byte, error) {
-		return nil, fmt.Errorf("injected read error")
+		return nil, injected
 	}
 	defer func() { readFileBytesFunc = orig }()
 
@@ -631,6 +632,9 @@ func TestParseFileReadError(t *testing.T) {
 	}
 	if !strings.HasPrefix(err.Error(), "read ") {
 		t.Errorf("parseFile must wrap read errors with a 'read <path>:' prefix so the early-return cannot be silently dropped; got: %v", err)
+	}
+	if !errors.Is(err, injected) {
+		t.Errorf("parseFile error must wrap read error, got: %v", err)
 	}
 	if !strings.Contains(err.Error(), "injected read error") {
 		t.Errorf("wrapped error should preserve the underlying cause via %%w; got: %v", err)

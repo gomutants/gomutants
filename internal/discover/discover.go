@@ -327,7 +327,7 @@ func longestCommonPrefix(pkgs []Package) string {
 		return ""
 	}
 	prefix := pkgs[0].ImportPath
-	for _, p := range pkgs[1:] {
+	for _, p := range pkgs {
 		for !strings.HasPrefix(p.ImportPath, prefix) {
 			slash := strings.LastIndex(prefix, "/")
 			if slash == -1 {

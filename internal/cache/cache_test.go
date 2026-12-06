@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -476,6 +477,23 @@ func TestSave_CreatesParentDir(t *testing.T) {
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("file not created: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		refDir := filepath.Join(t.TempDir(), "ref")
+		if err := os.Mkdir(refDir, 0o755); err != nil {
+			t.Fatalf("mkdir ref: %v", err)
+		}
+		refInfo, err := os.Stat(refDir)
+		if err != nil {
+			t.Fatalf("stat ref: %v", err)
+		}
+		dirInfo, err := os.Stat(filepath.Dir(path))
+		if err != nil {
+			t.Fatalf("stat parent dir: %v", err)
+		}
+		if got, want := dirInfo.Mode().Perm(), refInfo.Mode().Perm(); got != want {
+			t.Errorf("parent dir mode = %04o, want %04o", got, want)
+		}
 	}
 }
 
