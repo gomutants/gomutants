@@ -13,8 +13,8 @@ inputs:
     required: true
   version:
     description: |
-      gomutants version to install. A release tag — stable ("v0.5.0") or
-      a release candidate ("v0.5.1-rc0") — downloads a pre-built binary
+      gomutants version to install. A release tag — stable ("v0.7.4") or
+      a release candidate ("v0.7.4-rc0") — downloads a pre-built binary
       from the GitHub release and verifies its signed build attestation
       via `gh attestation verify`. "latest" does the same, resolving to
       the newest stable release; it never selects a release candidate,
