@@ -12,8 +12,20 @@ workers: 10
 # than many narrow ones.
 test-cpu: 0
 
-# Per-mutant timeout = baseline test duration * this coefficient (default: 10).
+# Multiplier applied to baseline test duration for the global timeout ceiling
+# (and the per-mutant timeout when adaptive-timeout is false). Default: 10.
 timeout-coefficient: 10
+
+# Size each mutant's timeout from recorded per-test durations instead of the
+# global ceiling (default: true).
+# adaptive-timeout: true
+
+# Multiplier on the sum of covering test durations when adaptive-timeout is
+# true, clamped to [timeout-min, timeout-coefficient * baseline] (default: 3.0).
+# timeout-margin: 3.0
+
+# Minimum per-mutant timeout when adaptive-timeout is true (default: 2s).
+# timeout-min: 2s
 
 # Coverage package pattern passed to go test -coverpkg.
 # Useful when your tests are in a separate package from the code under test.
