@@ -181,11 +181,13 @@ ratio_vs_cold() {
 }
 
 mutant_total() {
-  jq '[.files[].mutations[]] | length' "$1"
+  local report="$1"
+  jq '[.files[].mutations[]] | length' "$report"
 }
 
 tested_count() {
-  jq '[.files[].mutations[] | select(.status=="KILLED" or .status=="LIVED")] | length' "$1"
+  local report="$1"
+  jq '[.files[].mutations[] | select(.status=="KILLED" or .status=="LIVED")] | length' "$report"
 }
 
 summarize_target() {
