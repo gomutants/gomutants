@@ -403,6 +403,18 @@ func newGitRepo(t *testing.T) *gitRepo {
 	return r
 }
 
+// gitTestEnv returns an environment for test git subprocesses with
+// deterministic author/committer identities and isolated from global and
+// system git configuration (such as commit.gpgsign=true).
+func gitTestEnv() []string {
+	return append(os.Environ(),
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
+		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
+	)
+}
+
 // git runs one git command in the repository, failing the test if it exits
 // non-zero. The context is created per call rather than held on the struct:
 // a stored Context outlives the call it belongs to and cannot be scoped or
@@ -411,10 +423,7 @@ func (r *gitRepo) git(args ...string) {
 	r.t.Helper()
 	cmd := exec.CommandContext(context.Background(), "git", args...)
 	cmd.Dir = r.dir
-	cmd.Env = append(os.Environ(),
-		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
-		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
-	)
+	cmd.Env = gitTestEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		r.t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -829,10 +838,7 @@ func TestChangedSinceCWDInvariant(t *testing.T) {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, "git", args...)
 		cmd.Dir = dir
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
-			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
-		)
+		cmd.Env = gitTestEnv()
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -958,4 +964,21 @@ func TestFilterByDiffBreaksAfterFirstHunkMatch(t *testing.T) {
 	if len(got) != 1 {
 		t.Errorf("mutant in overlapping hunks must not be duplicated; got %d entries: %v", len(got), got)
 	}
+}
+
+// TestGitRepoCommitIsolatedFromGlobalGPGSign is a regression test ensuring
+// git test helpers ignore user-global git configuration such as
+// commit.gpgsign=true (which breaks `go test ./internal/discover` whenever
+// signing keys or gpg-agent are unavailable).
+func TestGitRepoCommitIsolatedFromGlobalGPGSign(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	content := "[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /nonexistent-gpg-binary\n"
+	if err := os.WriteFile(globalCfg, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+
+	r := newGitRepo(t)
+	r.write("f.go", "package p\nfunc F() int { return 1 }\n")
+	r.commit("init")
 }

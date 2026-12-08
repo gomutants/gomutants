@@ -3,6 +3,7 @@ package mutator
 import (
 	"go/ast"
 	"go/token"
+	"strings"
 )
 
 type statementRemove struct{}
@@ -16,12 +17,14 @@ func (s *statementRemove) Discover(fset *token.FileSet, file *ast.File, src []by
 		case *ast.AssignStmt:
 			// Only plain assignment (=), not short declaration (:=).
 			// Skip malformed AssignStmt with empty Rhs (parser error recovery)
-			// and blank-LHS `_ = expr` (byte-identical patch).
+			// and all-blank LHS (`_ = expr`, `_, _ = expr`) which would be
+			// byte-identical patches.
 			// The replacement keeps the RHS, so its calls still run and
 			// nothing it uses goes unused.
 			if stmt.Tok == token.ASSIGN && len(stmt.Rhs) > 0 && !isBlankLhs(stmt.Lhs) {
 				rhs := srcText(fset, src, stmt.Rhs[0].Pos(), stmt.Rhs[len(stmt.Rhs)-1].End())
-				candidates = append(candidates, spanCandidate(fset, src, StatementRemove, stmt.Pos(), stmt.End(), "_ = "+rhs))
+				lhs := strings.Repeat("_, ", len(stmt.Lhs)-1) + "_"
+				candidates = append(candidates, spanCandidate(fset, src, StatementRemove, stmt.Pos(), stmt.End(), lhs+" = "+rhs))
 			}
 
 		case *ast.ExprStmt:
@@ -38,9 +41,11 @@ func (s *statementRemove) Discover(fset *token.FileSet, file *ast.File, src []by
 }
 
 func isBlankLhs(lhs []ast.Expr) bool {
-	if len(lhs) != 1 {
-		return false
+	for _, e := range lhs {
+		id, ok := e.(*ast.Ident)
+		if !ok || id.Name != "_" {
+			return false
+		}
 	}
-	id, ok := lhs[0].(*ast.Ident)
-	return ok && id.Name == "_"
+	return true
 }

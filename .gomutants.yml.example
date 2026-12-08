@@ -24,25 +24,27 @@ timeout-coefficient: 10
 # tags: "integration,debug"
 
 # Whitespace-separated flags forwarded verbatim to the inner go test runs
-# (per-mutant, coverage, baseline) and to nothing else. Mainly for trading
-# mutation fidelity for speed on property-based suites; changing this value
-# invalidates the incremental cache, since verdicts recorded under one value
-# don't describe another. Setting it also stands adaptive timeouts down to
-# the global ceiling, since the per-test timings are measured without these
-# flags. Flags gomutants manages (-overlay, -run, -args, -timeout,
-# -coverprofile, -coverpkg, -c, -o, -exec) are rejected, in their -test.*
-# spellings too.
+# (per-mutant, coverage, baseline, and per-test coverage map) and to nothing
+# else. Mainly for trading mutation fidelity for speed on property-based
+# suites; changing this value invalidates the incremental cache, since
+# verdicts recorded under one value don't describe another. Adaptive timeouts
+# stay enabled, because the per-test coverage map applies these same flags to
+# its solo timing runs. Before an -args boundary, flags gomutants manages
+# (-overlay, -run, -timeout, -coverprofile, -coverpkg, -c, -o, -exec) are
+# rejected; their -test.* spellings are rejected anywhere (including after
+# -args). -args itself is supported as a boundary for raw test-binary flags.
 # test-flags: "-short"
 
 # Memory cap of the process group of each mutant's build and test run, in
 # MiB or GiB, from 64MiB to 1024GiB (default: 2GiB). A run over it is
-# killed and its mutant reads TIMED OUT, or INFRA ERROR if its package's
-# build needs more than it, or its tests more than 4x it, without any
-# mutant. A package whose tests go over it without any mutant gets up to
-# 4x it for its test runs. The coverage, per-test coverage-map, baseline
-# and --detect-equivalent runs aren't capped. "off" disables it.
-# The cache doesn't record it, so a cached TIMED OUT stays cached after a
-# change. No effect on Windows.
+# killed — builds read INFRA ERROR directly (raise memory-cap to test its
+# mutants), and test runs read TIMED OUT (or INFRA ERROR if the package's
+# tests need more than 4x it without any mutant or can't be measured). A
+# package whose tests use more than half of it without any mutant gets up
+# to 4x it for its test runs. The coverage, per-test coverage-map, baseline
+# and --detect-equivalent runs aren't capped. "off" disables it. The cache
+# doesn't record it, so a cached TIMED OUT stays cached after a change. No
+# effect on Windows.
 # memory-cap: 2GiB
 
 # JSON report output path (default: mutation-report.json).
@@ -63,12 +65,15 @@ output: mutation-report.json
 # later run test a single mutant, with no CLI value that turns it back off.
 
 # Incremental-analysis cache path. The default (".gomutants-cache.json")
-# enables caching at that path; set to "off" to disable. Per-mutant
-# outcomes are keyed by content hashes of the production file and the
-# test files that cover the mutant (resolved from the per-test coverage
-# map; falls back to all _test.go in the mutant's package directory).
-# On the next run, mutants whose source and covering tests are byte-
-# identical to the cached run are skipped.
+# enables caching at that path; set to "off" to disable. Invalidation is
+# package-scoped: per-mutant outcomes are keyed by content hashes of the
+# mutant's package production sources (including transitive local
+# dependencies and //go:embed inputs) and the test suites that can exercise
+# it (the package's *_test.go files, any foreign suites linking it under
+# --integration/--coverpkg, and their transitive local test dependencies
+# and //go:embed inputs). Cache lookup runs before the per-test coverage
+# map is built, so runs where every pending mutant is a cache hit skip
+# building the map altogether.
 # cache: .gomutants-cache.json
 
 # How often to flush completed mutant outcomes to the cache file while a

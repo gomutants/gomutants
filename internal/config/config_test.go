@@ -240,6 +240,62 @@ func TestLoadInvalidYAML(t *testing.T) {
 	}
 }
 
+func loadYAML(t *testing.T, body string) (Config, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), ".gomutants.yml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return Load(path)
+}
+
+// TestLoadUnknownFieldRejected is a regression test ensuring typos and unknown
+// keys in .gomutants.yml fail loudly instead of silently falling back to
+// defaults.
+func TestLoadUnknownFieldRejected(t *testing.T) {
+	cases := map[string]string{
+		"typo for workers":                "worker: 4\n",
+		"typo for memory-cap":             "mem-cap: 4GiB\n",
+		"unknown key alongside valid key": "workers: 4\nunknown-option: true\n",
+	}
+
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := loadYAML(t, body)
+			if err == nil {
+				t.Fatalf("Load(%q) succeeded; want error for unknown config field", body)
+			}
+			if errors.Unwrap(err) == nil {
+				t.Errorf("expected wrapped error, got %v", err)
+			}
+		})
+	}
+}
+
+// TestLoadEmptyAndCommentsOnly ensures empty and comment-only config files
+// remain valid and resolve to built-in defaults (guarding yaml.Decoder EOF
+// handling when strict KnownFields decoding is enabled).
+func TestLoadEmptyAndCommentsOnly(t *testing.T) {
+	want := Default()
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{"empty file", ""},
+		{"comments only", "# gomutants config\n# nothing overridden yet\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := loadYAML(t, tc.yaml)
+			if err != nil {
+				t.Fatalf("Load(%s): %v", tc.name, err)
+			}
+			if !reflect.DeepEqual(cfg, want) {
+				t.Errorf("Load(%s) = %+v, want default %+v", tc.name, cfg, want)
+			}
+		})
+	}
+}
+
 // TestTestFlagFields pins the split contract every consumer depends on:
 // the argv fragments appended to the inner `go test`. Unset must yield
 // nothing appendable (not a one-element slice holding ""), which would
@@ -495,19 +551,13 @@ func TestLoadWithoutExcludeCallsKeepsDefaults(t *testing.T) {
 	}
 }
 
-func TestLoadIgnoresRunMutantID(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, ".gomutants.yml")
-	if err := os.WriteFile(path, []byte("run-mutant-id: \"a.go:F:ARITHMETIC_BASE#1\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
+func TestLoadRejectsRunMutantID(t *testing.T) {
+	cfg, err := loadYAML(t, "run-mutant-id: \"a.go:F:ARITHMETIC_BASE#1\"\n")
+	if err == nil {
+		t.Fatalf("Load succeeded with RunMutantID=%q; want error because run-mutant-id is CLI-only", cfg.RunMutantID)
 	}
 	if cfg.RunMutantID != "" {
-		t.Errorf("RunMutantID=%q, want empty — the config key must be ignored", cfg.RunMutantID)
+		t.Errorf("RunMutantID=%q, want empty", cfg.RunMutantID)
 	}
 }
 
