@@ -959,3 +959,20 @@ func TestFilterByDiffBreaksAfterFirstHunkMatch(t *testing.T) {
 		t.Errorf("mutant in overlapping hunks must not be duplicated; got %d entries: %v", len(got), got)
 	}
 }
+
+// TestGitRepoCommitIsolatedFromGlobalGPGSign is a regression test ensuring
+// git test helpers ignore user-global git configuration such as
+// commit.gpgsign=true (which breaks `go test ./internal/discover` whenever
+// signing keys or gpg-agent are unavailable).
+func TestGitRepoCommitIsolatedFromGlobalGPGSign(t *testing.T) {
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	content := "[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /nonexistent-gpg-binary\n"
+	if err := os.WriteFile(globalCfg, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+
+	r := newGitRepo(t)
+	r.write("f.go", "package p\nfunc F() int { return 1 }\n")
+	r.commit("init")
+}

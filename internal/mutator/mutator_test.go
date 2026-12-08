@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"reflect"
 	"strings"
 	"testing"
@@ -1210,6 +1211,109 @@ func f() int {
 	}
 	if !found {
 		t.Errorf("expected a candidate for `_, b = 1, 2`; BRANCH_IF on isBlankLhs's len-check elides the early-return and lhs[0]=`_` makes the multi-LHS look blank")
+	}
+}
+
+// TestStatementRemoveMultiLhs is a regression test ensuring multi-LHS plain
+// assignments emit one blank identifier per LHS slot so the patched file
+// compiles cleanly instead of failing with an assignment-mismatch NOT VIABLE.
+func TestStatementRemoveMultiLhs(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "two values",
+			src: `package p
+func f() int {
+	var a, b int
+	a, b = 1, 2
+	return a + b
+}
+`,
+			want: "_, _ = 1, 2",
+		},
+		{
+			name: "partial blank lhs",
+			src: `package p
+func f() int {
+	var b int
+	_, b = 1, 2
+	return b
+}
+`,
+			want: "_, _ = 1, 2",
+		},
+		{
+			name: "multi-return call",
+			src: `package p
+func pair() (int, int) { return 1, 2 }
+func f() int {
+	var a, b int
+	a, b = pair()
+	return a + b
+}
+`,
+			want: "_, _ = pair()",
+		},
+		{
+			name: "three values",
+			src: `package p
+func f() int {
+	var a, b, c int
+	a, b, c = 1, 2, 3
+	return a + b + c
+}
+`,
+			want: "_, _, _ = 1, 2, 3",
+		},
+	}
+
+	m := findMutator(t, mutator.StatementRemove)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fset, file, srcBytes := parse(t, tc.src)
+			candidates := m.Discover(fset, file, srcBytes)
+			if len(candidates) != 1 {
+				t.Fatalf("expected 1 candidate, got %d (%+v)", len(candidates), candidates)
+			}
+			got := candidates[0].Replacement
+			if got != tc.want {
+				t.Errorf("replacement = %q, want %q", got, tc.want)
+			}
+
+			// Patched source must parse and type-check without assignment mismatch.
+			c := candidates[0]
+			patched := tc.src[:c.StartOffset] + c.Replacement + tc.src[c.EndOffset:]
+			pfset := token.NewFileSet()
+			pfile, err := parser.ParseFile(pfset, "patched.go", patched, 0)
+			if err != nil {
+				t.Fatalf("patched source failed to parse: %v\n%s", err, patched)
+			}
+			var conf types.Config
+			if _, err := conf.Check("p", pfset, []*ast.File{pfile}, nil); err != nil {
+				t.Errorf("patched source failed to type-check: %v\n%s", err, patched)
+			}
+		})
+	}
+}
+
+// TestStatementRemoveSkipsAllBlankMultiLhs is a regression test ensuring
+// multi-LHS assignments whose slots are all `_` are skipped rather than
+// emitting a phantom or non-compiling mutation.
+func TestStatementRemoveSkipsAllBlankMultiLhs(t *testing.T) {
+	src := `package p
+func pair() (int, int) { return 1, 2 }
+func f() {
+	_, _ = pair()
+	_, _, _ = 1, 2, 3
+}
+`
+	fset, file, srcBytes := parse(t, src)
+	m := findMutator(t, mutator.StatementRemove)
+	if candidates := m.Discover(fset, file, srcBytes); len(candidates) != 0 {
+		t.Errorf("expected 0 candidates for all-blank multi-LHS assignments, got %d: %+v", len(candidates), candidates)
 	}
 }
 

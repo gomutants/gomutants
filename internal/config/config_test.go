@@ -240,6 +240,69 @@ func TestLoadInvalidYAML(t *testing.T) {
 	}
 }
 
+// TestLoadUnknownFieldRejected is a regression test ensuring typos and unknown
+// keys in .gomutants.yml fail loudly instead of silently falling back to
+// defaults.
+func TestLoadUnknownFieldRejected(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+	}{
+		{"typo for workers", "worker: 4\n"},
+		{"typo for memory-cap", "mem-cap: 4GiB\n"},
+		{"unknown key alongside valid key", "workers: 4\nunknown-option: true\n"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, ".gomutants.yml")
+			if err := os.WriteFile(path, []byte(tc.yaml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := Load(path)
+			if err == nil {
+				t.Fatalf("Load(%q) succeeded; want error for unknown config field", tc.yaml)
+			}
+			if errors.Unwrap(err) == nil {
+				t.Errorf("expected wrapped error, got %v", err)
+			}
+		})
+	}
+}
+
+// TestLoadEmptyAndCommentsOnly ensures empty and comment-only config files
+// remain valid and resolve to built-in defaults (guarding yaml.Decoder EOF
+// handling when strict KnownFields decoding is enabled).
+func TestLoadEmptyAndCommentsOnly(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+	}{
+		{"empty file", ""},
+		{"comments only", "# gomutants config\n# nothing overridden yet\n"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, ".gomutants.yml")
+			if err := os.WriteFile(path, []byte(tc.yaml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load(%s): %v", tc.name, err)
+			}
+			if want := Default(); !reflect.DeepEqual(cfg, want) {
+				t.Errorf("Load(%s) = %+v, want default %+v", tc.name, cfg, want)
+			}
+		})
+	}
+}
+
 // TestTestFlagFields pins the split contract every consumer depends on:
 // the argv fragments appended to the inner `go test`. Unset must yield
 // nothing appendable (not a one-element slice holding ""), which would
