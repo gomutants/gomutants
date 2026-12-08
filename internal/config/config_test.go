@@ -558,7 +558,7 @@ func TestLoadWithoutExcludeCallsKeepsDefaults(t *testing.T) {
 	}
 }
 
-func TestLoadIgnoresRunMutantID(t *testing.T) {
+func TestLoadRejectsRunMutantID(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ".gomutants.yml")
 	if err := os.WriteFile(path, []byte("run-mutant-id: \"a.go:F:ARITHMETIC_BASE#1\"\n"), 0o644); err != nil {
@@ -566,11 +566,11 @@ func TestLoadIgnoresRunMutantID(t *testing.T) {
 	}
 
 	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
+	if err == nil {
+		t.Fatalf("Load succeeded with RunMutantID=%q; want error because run-mutant-id is CLI-only", cfg.RunMutantID)
 	}
 	if cfg.RunMutantID != "" {
-		t.Errorf("RunMutantID=%q, want empty — the config key must be ignored", cfg.RunMutantID)
+		t.Errorf("RunMutantID=%q, want empty", cfg.RunMutantID)
 	}
 }
 
