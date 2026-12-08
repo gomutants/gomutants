@@ -8,9 +8,9 @@
 
 # gomutants
 
-**Mutation testing built for the Go development loop.**
+**Fast, incremental mutation testing built for real Go codebases.**
 
-Coverage tells you a line ran. **gomutants** tells you whether a test would catch it breaking — and gives you the controls to close gaps in seconds: changed-line scoping, per-test coverage routing, single-mutant reruns, clean `go test -overlay` patching, and a checkpointed content-addressed cache.
+Coverage tells you a line ran. **gomutants** tells you whether a test would catch it breaking — **1.6× faster cold** than Gremlins and Mutago on matched packages, and turning a **7-minute** full scan of `spf13/cobra` into **4.2 s** for a PR diff, **3.0 s** to verify a single mutant, and **1.1 s** on a cached rerun ([see benchmarks](#benchmark-snapshot)). Mutations run via `go test -overlay` with per-test routing and a checkpointed cache, so your working tree is never touched.
 
 ## The Go Development Loop
 
@@ -155,7 +155,16 @@ _Reviewed 2026-08-10 against linked releases. Mutator-set equivalence reports: s
 
 ### Benchmark Snapshot
 
-Three-tool comparison on Apple M1 Pro (10 workers, cache off, `GOTOOLCHAIN=go1.25.7`, 3-run Hyperfine means):
+**Development loop** on Apple M1 Pro (10 workers, full default 28-mutator catalog, `benchmarks/devloop.sh`, 3-run Hyperfine means for incremental modes):
+
+| Target (cold full run) | PR diff (`--changed-since`) | Single mutant (`--run-mutant-id`) | Warm cached rerun |
+|---|---:|---:|---:|
+| `spf13/cobra v1.10.2` (427 s, 2,514 mutants) | **4.23 s** (**101×**) | **2.95 s** (**145×**) | **1.14 s** (**375×**) |
+| `./internal/mutator` (65.2 s, 609 mutants) | **2.10 s** (**31×**) | **1.74 s** (**38×**) | **0.64 s** (**102×**) |
+
+In CI, gomutants gates its own multi-package PRs at 100% efficacy and coverage with `--changed-since` in **2m 45s** ([example PR run](https://github.com/gomutants/gomutants/actions/runs/48111920801)), compared to **68+ min** for the full-tree post-merge run ([`.github/workflows/mutation.yml`](.github/workflows/mutation.yml)).
+
+**Cold engine comparison** (10 workers, cache off, `GOTOOLCHAIN=go1.25.7`, 3-run Hyperfine means):
 
 | Scenario | gomutants | Gremlins 0.6.0 | Mutago 2.8.1 | Mutants (g / G / M) |
 |---|---:|---:|---:|---:|
@@ -165,7 +174,7 @@ Three-tool comparison on Apple M1 Pro (10 workers, cache off, `GOTOOLCHAIN=go1.2
 
 ¹ Default catalogs do different amounts of work. On the medium matched target, gomutants was **1.63× faster** than Gremlins and **1.56× faster** than Mutago (173 ms vs 260 ms / 313 ms per tested mutant).
 
-On unchanged reruns with the cache enabled (May 2026 study on `spf13/cobra`, `prometheus/model/labels`, and `prometheus/tsdb`), warm reruns drop from **6–46 min cold** down to **3–19 s (~120–150× faster)**. See [`benchmarks/results.md`](benchmarks/results.md) for current harness data and [`docs/performance.md`](docs/performance.md) for the broader real-world study.
+See [`benchmarks/devloop-results.md`](benchmarks/devloop-results.md), [`benchmarks/results.md`](benchmarks/results.md), and [`docs/performance.md`](docs/performance.md) for full methodology, caveats, and reproduction scripts.
 
 ## Documentation
 

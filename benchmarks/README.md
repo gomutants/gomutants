@@ -1,7 +1,15 @@
 # Performance benchmarks
 
-Compares the current gomutants checkout with pinned versions of its closest
-buildable performance competitors:
+Two reproducible benchmark harnesses live in this directory:
+
+1. **`benchmarks/devloop.sh`** → [`devloop-results.md`](devloop-results.md) — measures gomutants's full 28-mutator catalog across the four inner-loop modes (cold full run, `--changed-since` PR diff, `--run-mutant-id` single-mutant verify, and warm cached rerun) on `./internal/mutator` and `spf13/cobra v1.10.2`. Requires only `go`, `git`, `hyperfine`, and `jq`:
+
+   ```bash
+   bash benchmarks/devloop.sh
+   SKIP_EXTERNAL=1 bash benchmarks/devloop.sh   # offline, in-repo only
+   ```
+
+2. **`benchmarks/run.sh`** → [`results.md`](results.md) — compares the current gomutants checkout (cold, cache off) with pinned versions of its closest buildable performance competitors:
 
 - [Gremlins v0.6.0](https://github.com/go-gremlins/gremlins/releases/tag/v0.6.0)
 - [Mutago v2.8.1](https://github.com/quality-gates/mutago/releases/tag/v2.8.1)

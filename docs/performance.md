@@ -2,6 +2,25 @@
 
 _Snapshots measured on a 10-core Apple M1 Pro (macOS, AC power). Absolute timings vary by CPU, load, Go release, and build-cache state; treat these as directional snapshots, not specifications._
 
+## Development-Loop Benchmarks (2026-12-08)
+
+[`benchmarks/devloop.sh`](../benchmarks/devloop.sh) measures gomutants's full default **28-mutator** catalog across the four inner-loop workflows on both an in-repo package (`./internal/mutator`) and a pinned real-world Go project (`spf13/cobra v1.10.2`, ~6.1k LOC). Generated output lives in [`benchmarks/devloop-results.md`](../benchmarks/devloop-results.md).
+
+| Target | Cold full run | PR diff (`--changed-since HEAD`) | Single mutant (`--run-mutant-id`) | Warm cached rerun |
+|---|---:|---:|---:|---:|
+| `spf13/cobra v1.10.2` (2,514 mutants) | 427.3 s | **4.23 ± 0.03 s** (**101×**) | **2.95 ± 0.02 s** (**145×**) | **1.14 ± 0.01 s** (**375×**) |
+| `./internal/mutator` (609 mutants) | 65.2 s | **2.10 ± 0.06 s** (**31×**) | **1.74 ± 0.01 s** (**38×**) | **0.64 ± 0.01 s** (**102×**) |
+
+- **Coverage-profile memoization** drops `spf13/cobra`'s unchanged warm rerun to **1.14 s** (down from 2.73 s in the `v0.2.2` study below, despite growing from 1,706 to 2,514 mutants).
+- **In CI**, [`.github/workflows/mutation.yml`](../.github/workflows/mutation.yml) gates gomutants's own multi-package PRs at 100% efficacy and coverage with `--changed-since` in **2m 45s** ([example PR run](https://github.com/gomutants/gomutants/actions/runs/48111920801)), compared to **68+ min** for the full-tree post-merge run.
+
+To reproduce on your machine:
+
+```bash
+bash benchmarks/devloop.sh               # in-repo + spf13/cobra
+SKIP_EXTERNAL=1 bash benchmarks/devloop.sh  # offline, in-repo only
+```
+
 ## Current Three-Tool Harness (2026-08-10)
 
 The maintained benchmark harness lives under [`benchmarks/`](../benchmarks/README.md) and generates [`benchmarks/results.md`](../benchmarks/results.md). It compares `gomutants` (`v0.6.0-rc1`) against `gremlins v0.6.0` and `mutago v2.8.1` inside an isolated `go 1.25.7` module (pinned Gremlins v0.6.0 panics on Go 1.26.x; Gooze v1.0.1 does not compile). All runs use 10 workers, `--cache=off`, 3 Hyperfine runs + warmup, and Mutago's `--coverage --per-test`.
