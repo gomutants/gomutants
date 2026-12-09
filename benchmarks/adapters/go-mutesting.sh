@@ -50,7 +50,7 @@ _gomutesting_disable_except() {
 }
 
 adapter_cmd() {
-  local workdir="$1" pkg="$2" mode="$3" workers="$4" tcoef="$5" out_prefix="$6"
+  local pkg="$2" mode="$3" out_prefix="$6"
   shift 6 || true
 
   local bin
@@ -61,6 +61,7 @@ adapter_cmd() {
   for kv in "$@"; do
     case "$kv" in
       timeout_default=1) exec_timeout="10" ;;
+      *) ;;
     esac
   done
 
@@ -69,6 +70,7 @@ adapter_cmd() {
     matched-core)
       mode_args="$(_gomutesting_disable_except "arithmetic/base expression/comparison")"
       ;;
+    *) ;;
   esac
 
   printf 'rm -f report.json && "%s" --exec-timeout=%s %s %s </dev/null >"%s.log" 2>&1 && cp report.json "%s.json"' \
@@ -76,7 +78,7 @@ adapter_cmd() {
 }
 
 adapter_parse() {
-  local workdir="$1" out_prefix="$2" workers="$3" dest_json="$4"
+  local out_prefix="$2" dest_json="$4"
   local report="${out_prefix}.json"
   local ver
   ver="$(adapter_version)"

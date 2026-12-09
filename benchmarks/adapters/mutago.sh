@@ -49,7 +49,7 @@ _mutago_disable_except() {
 }
 
 adapter_cmd() {
-  local workdir="$1" pkg="$2" mode="$3" workers="$4" tcoef="$5" out_prefix="$6"
+  local pkg="$2" mode="$3" workers="$4" tcoef="$5" out_prefix="$6"
   shift 6 || true
 
   local bin
@@ -66,6 +66,7 @@ adapter_cmd() {
       mutant_id=*) mutant_id="${kv#mutant_id=}" ;;
       base_ref=*) base_ref="${kv#base_ref=}" ;;
       agentic=1) extra_loggers="--logger-summary-json --logger-agentic-json" ;;
+      *) ;;
     esac
   done
 
@@ -92,6 +93,7 @@ adapter_cmd() {
       printf 'skip_without_test: false\n' > "${out_prefix}.mutago.yml"
       cfg_arg="--config=\"${out_prefix}.mutago.yml\""
       ;;
+    *) ;;
   esac
 
   if [[ "$mode" == "single" ]]; then
@@ -104,7 +106,7 @@ adapter_cmd() {
 }
 
 adapter_parse() {
-  local workdir="$1" out_prefix="$2" workers="$3" dest_json="$4"
+  local out_prefix="$2" workers="$3" dest_json="$4"
   local report="${out_prefix}.json"
   local ver
   ver="$(adapter_version)"

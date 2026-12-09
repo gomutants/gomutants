@@ -29,7 +29,7 @@ adapter_prepare() {
 }
 
 adapter_cmd() {
-  local workdir="$1" pkg="$2" mode="$3" workers="$4" tcoef="$5" out_prefix="$6"
+  local pkg="$2" mode="$3" workers="$4" out_prefix="$6"
   shift 6 || true
 
   local bin
@@ -44,6 +44,7 @@ adapter_cmd() {
     case "$kv" in
       cache_path=*) extra_cache="${kv#cache_path=}" ;;
       base_ref=*) base_ref="${kv#base_ref=}" ;;
+      *) ;;
     esac
   done
 
@@ -63,6 +64,7 @@ adapter_cmd() {
       cache_arg=""
       report_dir="${extra_cache:-$report_dir}"
       ;;
+    *) ;;
   esac
 
   # CI=true and </dev/null prevent interactive TUI; --no-update-check prevents network calls.

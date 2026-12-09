@@ -24,6 +24,10 @@ cd "$REPO_ROOT"
 source "$BENCH_ROOT/adapters/common.sh"
 
 ALL_TOOLS=(gomutants gremlins mutago gooze ooze go-mutesting gomu turango)
+readonly MODE_PR_DIFF="pr-diff"
+readonly MODE_CACHE_WARM="cache-warm"
+readonly MODE_CACHE_EDIT1="cache-edit1"
+readonly MODE_SINGLE="single"
 TOOLS_FILTER="${TOOLS:-all}"
 TARGETS_FILTER="${TARGETS:-mutator,cobra}"
 SKIP_EXTERNAL="${SKIP_EXTERNAL:-0}"
@@ -64,6 +68,7 @@ export GOCACHE="$BENCH_GOCACHE"
 cleanup() {
   case "$WORK_ROOT" in
     "$DEV_OUT"/work.*) rm -rf -- "$WORK_ROOT" ;;
+    *) ;;
   esac
   rm -rf -- "$BENCH_GOCACHE"
 }
@@ -113,6 +118,10 @@ prepare_devloop_repo() {
         go test . >/dev/null 2>&1
       )
       echo ".|command.go|if c.HasParent() {|if c != nil && c.HasParent() {"
+      ;;
+    *)
+      echo "Unknown target: $target" >&2
+      return 1
       ;;
   esac
 }
@@ -183,7 +192,7 @@ bench_devloop_target() {
       adapter_available || exit 0
       if [[ "$target" == "cobra" && "$tool" == "gomu" && "${ALLOW_UNSAFE_GOMU_COBRA:-0}" != "1" ]]; then
         echo "  [$tool] skipped on cobra (known host OOM/crash on v0.3.0; set ALLOW_UNSAFE_GOMU_COBRA=1 to override)"
-        write_devloop_record "$DEV_OUT/${target}__pr-diff__${tool}.record.json" "pr-diff" "$target" "$tool" "$(adapter_version)" "$(adapter_effective_workers "$WORKERS")" "skipped" "" "" "skipped: host OOM/reboot under gomu v0.3.0 on cobra"
+        write_devloop_record "$DEV_OUT/${target}__pr-diff__${tool}.record.json" "$MODE_PR_DIFF" "$target" "$tool" "$(adapter_version)" "$(adapter_effective_workers "$WORKERS")" "skipped" "" "" "skipped: host OOM/reboot under gomu v0.3.0 on cobra"
         exit 0
       fi
       if ! adapter_supports "diff"; then
@@ -219,12 +228,12 @@ bench_devloop_target() {
       (cd "$wdir" && TMPDIR="$tool_tmp" run_with_cap "$MAX_RUN_SEC" bash -c "$cmd") >"${out_prefix}.warmup.log" 2>&1 || rc=$?
       if (( rc == 124 )); then
         echo "CAPPED"
-        write_devloop_record "$record_json" "pr-diff" "$target" "$tool" "$ver" "$eff_w" "capped" "" "" "exceeded ${MAX_RUN_SEC}s"
+        write_devloop_record "$record_json" "$MODE_PR_DIFF" "$target" "$tool" "$ver" "$eff_w" "capped" "" "" "exceeded ${MAX_RUN_SEC}s"
         rm -rf "$wdir"
         exit 0
       elif (( rc != 0 )); then
         echo "FAILED (exit $rc; see ${out_prefix}.warmup.log)"
-        write_devloop_record "$record_json" "pr-diff" "$target" "$tool" "$ver" "$eff_w" "error" "" "" "exit $rc"
+        write_devloop_record "$record_json" "$MODE_PR_DIFF" "$target" "$tool" "$ver" "$eff_w" "error" "" "" "exit $rc"
         rm -rf "$wdir"
         exit 0
       fi
@@ -232,14 +241,14 @@ bench_devloop_target() {
 
       if (cd "$wdir" && TMPDIR="$tool_tmp" hyperfine --warmup 0 --runs "$RUNS" --export-json "$hf_json" -n "$tool" "$cmd") >"${out_prefix}.hf.log" 2>&1; then
         adapter_parse "$wdir" "$out_prefix" "$eff_w" "$verdict_json" 2>/dev/null || true
-        write_devloop_record "$record_json" "pr-diff" "$target" "$tool" "$ver" "$eff_w" "ok" "$hf_json" "$verdict_json"
+        write_devloop_record "$record_json" "$MODE_PR_DIFF" "$target" "$tool" "$ver" "$eff_w" "ok" "$hf_json" "$verdict_json"
         local m tst
         m="$(jq -r '.wall_mean | .*100 | round / 100' "$record_json")"
         tst="$(jq -r '(.verdict.killed // 0) + (.verdict.lived // 0)' "$record_json")"
         echo "OK (${m}s | tested=${tst})"
       else
         echo "HYPERFINE_FAILED"
-        write_devloop_record "$record_json" "pr-diff" "$target" "$tool" "$ver" "$eff_w" "error" "" "$verdict_json" "hyperfine failed"
+        write_devloop_record "$record_json" "$MODE_PR_DIFF" "$target" "$tool" "$ver" "$eff_w" "error" "" "$verdict_json" "hyperfine failed"
       fi
       rm -rf "$wdir" "$tool_tmp"
       maybe_prune_gocache
@@ -256,8 +265,8 @@ bench_devloop_target() {
       adapter_available || exit 0
       if [[ "$target" == "cobra" && "$tool" == "gomu" && "${ALLOW_UNSAFE_GOMU_COBRA:-0}" != "1" ]]; then
         echo "  [$tool] skipped on cobra (known host OOM/crash on v0.3.0)"
-        write_devloop_record "$DEV_OUT/${target}__cache-warm__${tool}.record.json" "cache-warm" "$target" "$tool" "$(adapter_version)" "$(adapter_effective_workers "$WORKERS")" "skipped" "" "" "skipped: host OOM/reboot under gomu v0.3.0 on cobra"
-        write_devloop_record "$DEV_OUT/${target}__cache-edit1__${tool}.record.json" "cache-edit1" "$target" "$tool" "$(adapter_version)" "$(adapter_effective_workers "$WORKERS")" "skipped" "" "" "skipped: host OOM/reboot under gomu v0.3.0 on cobra"
+        write_devloop_record "$DEV_OUT/${target}__cache-warm__${tool}.record.json" "$MODE_CACHE_WARM" "$target" "$tool" "$(adapter_version)" "$(adapter_effective_workers "$WORKERS")" "skipped" "" "" "skipped: host OOM/reboot under gomu v0.3.0 on cobra"
+        write_devloop_record "$DEV_OUT/${target}__cache-edit1__${tool}.record.json" "$MODE_CACHE_EDIT1" "$target" "$tool" "$(adapter_version)" "$(adapter_effective_workers "$WORKERS")" "skipped" "" "" "skipped: host OOM/reboot under gomu v0.3.0 on cobra"
         exit 0
       fi
       if ! adapter_supports "cache"; then
@@ -290,13 +299,13 @@ bench_devloop_target() {
       rm -rf "$tool_tmp" && mkdir -p "$tool_tmp"
       if (( rc == 124 )); then
         echo "CAPPED during prime"
-        write_devloop_record "$DEV_OUT/${target}__cache-warm__${tool}.record.json" "cache-warm" "$target" "$tool" "$ver" "$eff_w" "capped" "" "" "prime capped"
-        write_devloop_record "$DEV_OUT/${target}__cache-edit1__${tool}.record.json" "cache-edit1" "$target" "$tool" "$ver" "$eff_w" "capped" "" "" "prime capped"
+        write_devloop_record "$DEV_OUT/${target}__cache-warm__${tool}.record.json" "$MODE_CACHE_WARM" "$target" "$tool" "$ver" "$eff_w" "capped" "" "" "prime capped"
+        write_devloop_record "$DEV_OUT/${target}__cache-edit1__${tool}.record.json" "$MODE_CACHE_EDIT1" "$target" "$tool" "$ver" "$eff_w" "capped" "" "" "prime capped"
         rm -rf "$wdir"
         exit 0
       elif (( rc != 0 )); then
         echo "FAILED during prime (exit $rc)"
-        write_devloop_record "$DEV_OUT/${target}__cache-warm__${tool}.record.json" "cache-warm" "$target" "$tool" "$ver" "$eff_w" "error" "" "" "prime exit $rc"
+        write_devloop_record "$DEV_OUT/${target}__cache-warm__${tool}.record.json" "$MODE_CACHE_WARM" "$target" "$tool" "$ver" "$eff_w" "error" "" "" "prime exit $rc"
         rm -rf "$wdir"
         exit 0
       fi
@@ -308,17 +317,17 @@ bench_devloop_target() {
       local warm_hf="${warm_prefix}.hf.json"
       local warm_rec="${warm_prefix}.record.json"
       local warm_cmd
-      warm_cmd="$(adapter_cmd "$wdir" "$pkg" "cache-warm" "$WORKERS" "$TIMEOUT_COEF" "$warm_prefix" "cache_path=$cache_path")"
+      warm_cmd="$(adapter_cmd "$wdir" "$pkg" "$MODE_CACHE_WARM" "$WORKERS" "$TIMEOUT_COEF" "$warm_prefix" "cache_path=$cache_path")"
       printf "  %-14s (C2 warm unchanged)... " "$tool"
       if (cd "$wdir" && TMPDIR="$tool_tmp" hyperfine --warmup 1 --runs "$RUNS" --export-json "$warm_hf" -n "$tool" "$warm_cmd") >"${warm_prefix}.hf.log" 2>&1; then
         GOOZE_REPORT_DIR="$cache_path" adapter_parse "$wdir" "$warm_prefix" "$eff_w" "$warm_verdict" 2>/dev/null || true
-        write_devloop_record "$warm_rec" "cache-warm" "$target" "$tool" "$ver" "$eff_w" "ok" "$warm_hf" "$warm_verdict"
+        write_devloop_record "$warm_rec" "$MODE_CACHE_WARM" "$target" "$tool" "$ver" "$eff_w" "ok" "$warm_hf" "$warm_verdict"
         local m
         m="$(jq -r '.wall_mean | .*100 | round / 100' "$warm_rec")"
         echo "OK (${m}s)"
       else
         echo "FAILED"
-        write_devloop_record "$warm_rec" "cache-warm" "$target" "$tool" "$ver" "$eff_w" "error" "" "" "hyperfine failed"
+        write_devloop_record "$warm_rec" "$MODE_CACHE_WARM" "$target" "$tool" "$ver" "$eff_w" "error" "" "" "hyperfine failed"
       fi
 
       # C3: Warm rerun after 1-file edit in multi-file package (re-primed snapshot each run so edit invalidation is measured cleanly)
@@ -341,7 +350,7 @@ bench_devloop_target() {
       local edit_hf="${edit_prefix}.hf.json"
       local edit_rec="${edit_prefix}.record.json"
       local edit_cmd
-      edit_cmd="$(adapter_cmd "$wdir" "$pkg" "cache-warm" "$WORKERS" "$TIMEOUT_COEF" "$edit_prefix" "cache_path=$cache_path")"
+      edit_cmd="$(adapter_cmd "$wdir" "$pkg" "$MODE_CACHE_WARM" "$WORKERS" "$TIMEOUT_COEF" "$edit_prefix" "cache_path=$cache_path")"
       local prep_cmd="true"
       if [[ -e "$cache_snap" ]]; then
         prep_cmd="rm -rf '$cache_path' && cp -R '$cache_snap' '$cache_path'"
@@ -363,10 +372,10 @@ bench_devloop_target() {
       fi
       if (( e_rc == 124 )); then
         echo "CAPPED"
-        write_devloop_record "$edit_rec" "cache-edit1" "$target" "$tool" "$ver" "$eff_w" "capped" "" "" "exceeded ${MAX_RUN_SEC}s"
+        write_devloop_record "$edit_rec" "$MODE_CACHE_EDIT1" "$target" "$tool" "$ver" "$eff_w" "capped" "" "" "exceeded ${MAX_RUN_SEC}s"
       elif (( e_rc == 0 )) && python3 -c "import sys; sys.exit(0 if float('$e_sec') > 90 else 1)"; then
         GOOZE_REPORT_DIR="$cache_path" adapter_parse "$wdir" "$edit_prefix" "$eff_w" "$edit_verdict" 2>/dev/null || true
-        python3 - "$edit_rec" "cache-edit1" "$target" "$tool" "$ver" "$eff_w" "$e_sec" "$edit_verdict" <<'PY'
+        python3 - "$edit_rec" "$MODE_CACHE_EDIT1" "$target" "$tool" "$ver" "$eff_w" "$e_sec" "$edit_verdict" <<'PY'
 import json, pathlib, sys
 dest, subtrack, target, tool, ver, eff_w, sec, v_p = sys.argv[1:9]
 rec = {
@@ -382,13 +391,13 @@ PY
         echo "OK (${e_sec}s [1 run])"
       elif (( e_rc == 0 )) && (cd "$wdir" && TMPDIR="$tool_tmp" hyperfine --warmup 0 --runs "$c3_runs" --prepare "$prep_cmd" --export-json "$edit_hf" -n "$tool" "$edit_cmd") >"${edit_prefix}.hf.log" 2>&1; then
         GOOZE_REPORT_DIR="$cache_path" adapter_parse "$wdir" "$edit_prefix" "$eff_w" "$edit_verdict" 2>/dev/null || true
-        write_devloop_record "$edit_rec" "cache-edit1" "$target" "$tool" "$ver" "$eff_w" "ok" "$edit_hf" "$edit_verdict"
+        write_devloop_record "$edit_rec" "$MODE_CACHE_EDIT1" "$target" "$tool" "$ver" "$eff_w" "ok" "$edit_hf" "$edit_verdict"
         local m
         m="$(jq -r '.wall_mean | .*100 | round / 100' "$edit_rec")"
         echo "OK (${m}s)"
       else
         echo "FAILED (exit $e_rc)"
-        write_devloop_record "$edit_rec" "cache-edit1" "$target" "$tool" "$ver" "$eff_w" "error" "" "" "exit $e_rc"
+        write_devloop_record "$edit_rec" "$MODE_CACHE_EDIT1" "$target" "$tool" "$ver" "$eff_w" "error" "" "" "exit $e_rc"
       fi
 
       rm -rf "$wdir" "$tool_tmp" "$cache_snap" "$gomu_hist_snap"
@@ -457,6 +466,7 @@ PY
           (cd "$wdir" && "$(adapter_bin)" test -mutate=. -mutatescope=impact -mutateparallel="$WORKERS" -mutateoperators=operator/boundary -mutatecache="$cache_path" -mutateoutput="${disc_prefix}-turango" "$pkg" </dev/null >/dev/null 2>&1) || true
           mutant_id="$(adapter_first_mutant_id "$disc_prefix")"
           ;;
+        *) ;;
       esac
 
       local single_prefix="$DEV_OUT/${target}__single__${tool}"
@@ -466,13 +476,13 @@ PY
 
       if [[ -z "$mutant_id" ]]; then
         echo "  [$tool] skipped (no mutant ID available for --run-mutant-id)"
-        write_devloop_record "$single_rec" "single" "$target" "$tool" "$ver" "$eff_w" "skipped" "" "" "no mutant id emitted (e.g. 0 escaped for agentic-only IDs)"
+        write_devloop_record "$single_rec" "$MODE_SINGLE" "$target" "$tool" "$ver" "$eff_w" "skipped" "" "" "no mutant id emitted (e.g. 0 escaped for agentic-only IDs)"
         rm -rf "$wdir"
         exit 0
       fi
 
       local single_cmd
-      single_cmd="$(adapter_cmd "$wdir" "$pkg" "single" "$WORKERS" "$TIMEOUT_COEF" "$single_prefix" "cache_path=$cache_path" "mutant_id=$mutant_id")"
+      single_cmd="$(adapter_cmd "$wdir" "$pkg" "$MODE_SINGLE" "$WORKERS" "$TIMEOUT_COEF" "$single_prefix" "cache_path=$cache_path" "mutant_id=$mutant_id")"
       printf "  %-14s (C4 single id=%s)... " "$tool" "${mutant_id:0:24}"
 
       local tool_tmp="${wdir}.tmp"
@@ -482,20 +492,20 @@ PY
       rm -rf "$tool_tmp" && mkdir -p "$tool_tmp"
       if (( s_rc != 0 )); then
         echo "FAILED (exit $s_rc; see ${single_prefix}.warmup.log)"
-        write_devloop_record "$single_rec" "single" "$target" "$tool" "$ver" "$eff_w" "error" "" "" "exit $s_rc"
+        write_devloop_record "$single_rec" "$MODE_SINGLE" "$target" "$tool" "$ver" "$eff_w" "error" "" "" "exit $s_rc"
         rm -rf "$wdir"
         exit 0
       fi
 
       if (cd "$wdir" && TMPDIR="$tool_tmp" hyperfine --warmup 0 --runs "$RUNS" --export-json "$single_hf" -n "$tool" "$single_cmd") >"${single_prefix}.hf.log" 2>&1; then
         adapter_parse "$wdir" "$single_prefix" "$eff_w" "$single_verdict" 2>/dev/null || true
-        write_devloop_record "$single_rec" "single" "$target" "$tool" "$ver" "$eff_w" "ok" "$single_hf" "$single_verdict" "id=$mutant_id"
+        write_devloop_record "$single_rec" "$MODE_SINGLE" "$target" "$tool" "$ver" "$eff_w" "ok" "$single_hf" "$single_verdict" "id=$mutant_id"
         local m
         m="$(jq -r '.wall_mean | .*100 | round / 100' "$single_rec")"
         echo "OK (${m}s)"
       else
         echo "HYPERFINE_FAILED"
-        write_devloop_record "$single_rec" "single" "$target" "$tool" "$ver" "$eff_w" "error" "" "" "hyperfine failed"
+        write_devloop_record "$single_rec" "$MODE_SINGLE" "$target" "$tool" "$ver" "$eff_w" "error" "" "" "hyperfine failed"
       fi
       rm -rf "$wdir" "$tool_tmp"
       maybe_prune_gocache

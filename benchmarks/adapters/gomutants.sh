@@ -30,7 +30,7 @@ adapter_prepare() {
 
 # Args: workdir pkg_pattern mode workers timeout_coef out_prefix [extra_kv...]
 adapter_cmd() {
-  local workdir="$1" pkg="$2" mode="$3" workers="$4" tcoef="$5" out_prefix="$6"
+  local pkg="$2" mode="$3" workers="$4" tcoef="$5" out_prefix="$6"
   shift 6 || true
 
   local bin
@@ -47,6 +47,7 @@ adapter_cmd() {
       cache_path=*) extra_cache="${kv#cache_path=}" ;;
       mutant_id=*) mutant_id="${kv#mutant_id=}" ;;
       base_ref=*) base_ref="${kv#base_ref=}" ;;
+      *) ;;
     esac
   done
 
@@ -71,6 +72,7 @@ adapter_cmd() {
       cache_arg="--cache \"$extra_cache\""
       mode_args="--run-mutant-id \"$mutant_id\""
       ;;
+    *) ;;
   esac
 
   printf '"%s" --workers %s %s %s --quiet %s --output "%s" %s </dev/null' \
@@ -78,7 +80,7 @@ adapter_cmd() {
 }
 
 adapter_parse() {
-  local workdir="$1" out_prefix="$2" workers="$3" dest_json="$4"
+  local out_prefix="$2" workers="$3" dest_json="$4"
   local report="${out_prefix}.json"
   local ver
   ver="$(adapter_version)"

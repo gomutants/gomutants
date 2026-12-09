@@ -35,6 +35,7 @@ if [[ "${1:-}" == "--summarize-only" ]]; then
 fi
 
 ALL_TOOLS=(gomutants gremlins mutago gooze ooze go-mutesting gomu turango)
+readonly MODE_DEFAULTS="defaults"
 TOOLS_FILTER="${TOOLS:-all}"
 TRACKS_FILTER="${TRACKS:-cold-matched,cold-defaults,scaling,resources}"
 TARGETS_FILTER="${TARGETS:-small,mutator,uuid,cobra,multipkg}"
@@ -81,6 +82,7 @@ export GOCACHE="$BENCH_GOCACHE"
 cleanup() {
   case "$WORK_ROOT" in
     "$OUT_DIR"/run-work.*) rm -rf -- "$WORK_ROOT" ;;
+    *) ;;
   esac
   rm -rf -- "$BENCH_GOCACHE"
 }
@@ -202,7 +204,7 @@ measure_one() {
       exit 0
     fi
 
-    if [[ "$mode" != "defaults" ]] && ! adapter_supports "$mode"; then
+    if [[ "$mode" != "$MODE_DEFAULTS" ]] && ! adapter_supports "$mode"; then
       echo "  [$tool] skipped (mode '$mode' unsupported)"
       exit 0
     fi
@@ -489,7 +491,7 @@ if has_csv_item "$TRACKS_FILTER" "cold-defaults"; then
     echo "--- B: ${t}-defaults (default catalog, strongest native flags, runs=${local_runs}) ---"
     for tool in "${SELECTED_TOOLS[@]}"; do
       [[ "$t" == "cobra" ]] && prune_gocache
-      measure_one "cold-defaults" "${t}-defaults" "$t" "defaults" "$tool" "$WORKERS" "$local_runs"
+      measure_one "cold-defaults" "${t}-defaults" "$t" "$MODE_DEFAULTS" "$tool" "$WORKERS" "$local_runs"
     done
   done
 fi
@@ -505,7 +507,7 @@ if has_csv_item "$TRACKS_FILTER" "scaling" && target_enabled "mutator"; then
     echo "--- D: mutator-scale-w${w} (matched-core / defaults for gomu, W=${w}) ---"
     for tool in "${SELECTED_TOOLS[@]}"; do
       mode="matched-core"
-      [[ "$tool" == "gomu" ]] && mode="defaults"
+      [[ "$tool" == "gomu" ]] && mode="$MODE_DEFAULTS"
       measure_one "scaling" "mutator-scale-w${w}" "mutator" "$mode" "$tool" "$w" "$RUNS"
     done
   done
@@ -522,7 +524,7 @@ if has_csv_item "$TRACKS_FILTER" "resources"; then
     echo "--- E1: mutator-resources (Peak RSS, User+Sys CPU at W=${WORKERS}) ---"
     for tool in "${SELECTED_TOOLS[@]}"; do
       mode="matched-core"
-      [[ "$tool" == "gomu" ]] && mode="defaults"
+      [[ "$tool" == "gomu" ]] && mode="$MODE_DEFAULTS"
       measure_one "resources" "mutator-resources" "mutator" "$mode" "$tool" "$WORKERS" 1
     done
   fi
@@ -531,7 +533,7 @@ if has_csv_item "$TRACKS_FILTER" "resources"; then
     echo
     echo "--- E2: small-timeout-default (default tool timeout under W=${WORKERS} contention) ---"
     for tool in "${SELECTED_TOOLS[@]}"; do
-      measure_one "timeout-cliff" "small-timeout-default" "small" "defaults" "$tool" "$WORKERS" 1 "timeout_default=1"
+      measure_one "timeout-cliff" "small-timeout-default" "small" "$MODE_DEFAULTS" "$tool" "$WORKERS" 1 "timeout_default=1"
     done
   fi
 fi

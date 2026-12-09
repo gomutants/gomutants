@@ -30,6 +30,7 @@ WORK_ROOT="$(mktemp -d "$PREFLIGHT_DIR/work.XXXXXX")"
 cleanup() {
   case "$WORK_ROOT" in
     "$PREFLIGHT_DIR"/work.*) rm -rf -- "$WORK_ROOT" ;;
+    *) ;;
   esac
 }
 trap cleanup EXIT

@@ -29,7 +29,7 @@ adapter_prepare() {
 }
 
 adapter_cmd() {
-  local workdir="$1" pkg="$2" mode="$3" workers="$4" tcoef="$5" out_prefix="$6"
+  local pkg="$2" mode="$3" workers="$4" tcoef="$5" out_prefix="$6"
   shift 6 || true
 
   local bin
@@ -44,6 +44,7 @@ adapter_cmd() {
       timeout_default=1) timeout_arg="" ;;
       mutant_id=*) mutant_id="${kv#mutant_id=}" ;;
       base_ref=*) base_ref="${kv#base_ref=}" ;;
+      *) ;;
     esac
   done
 
@@ -61,6 +62,7 @@ adapter_cmd() {
     single)
       mode_args="--mutant \"$mutant_id\""
       ;;
+    *) ;;
   esac
 
   # --test-selection + --map-workers gives Gremlins v0.8.0 its strongest native
@@ -71,7 +73,7 @@ adapter_cmd() {
 }
 
 adapter_parse() {
-  local workdir="$1" out_prefix="$2" workers="$3" dest_json="$4"
+  local out_prefix="$2" workers="$3" dest_json="$4"
   local report="${out_prefix}.json"
   local ver
   ver="$(adapter_version)"

@@ -158,7 +158,7 @@ PY
 }
 
 adapter_cmd() {
-  local workdir="$1" pkg="$2" mode="$3" workers="$4" tcoef="$5" out_prefix="$6"
+  local pkg="$2" workers="$4" out_prefix="$6"
   local rel_dir="${pkg%/...}"
   rel_dir="${rel_dir#./}"
   [[ -z "$rel_dir" ]] && rel_dir="."
@@ -170,7 +170,7 @@ adapter_cmd() {
 }
 
 adapter_parse() {
-  local workdir="$1" out_prefix="$2" workers="$3" dest_json="$4"
+  local out_prefix="$2" workers="$3" dest_json="$4"
   local ver
   ver="$(adapter_version)"
   python3 - "${out_prefix}.log" "$dest_json" "$ver" "$workers" <<'PY'
