@@ -136,20 +136,22 @@ gomutants --changed-since main --test-flags '-short' ./... # faster pre-push on 
 
 ## How It Compares
 
-gomutants focuses on the end-to-end development loop with predictable memory and timeouts. Competitors can be a better fit when their distinct strength is the priority — [Mutago](https://github.com/quality-gates/mutago) for fastest cold full runs on timeout-free suites or agentic JSON, [Gremlins](https://github.com/go-gremlins/gremlins) for a fast lightweight 5-operator run, [Gooze](https://github.com/gooze-dev/gooze) for native CI sharding/OCI transport, [Ooze](https://github.com/gtramontina/ooze) for custom Go-test-embedded viruses, [go-mutesting (Avito)](https://github.com/avito-tech/go-mutesting) for a minimal sequential AST mutator, [gomu](https://github.com/sivchari/gomu) for PR comments and file-level history, or [turango](https://github.com/jh125486/turango) for a `go test` drop-in shim.
+gomutants focuses on the end-to-end development loop with predictable memory and timeouts. Competitors can be a better fit when their distinct strength is the priority — [Mutago](https://github.com/quality-gates/mutago) for fastest cold full runs on timeout-free suites, baseline ratchets, or agentic JSON, [Gremlins](https://github.com/go-gremlins/gremlins) for a lightweight 5-operator run with `--cross-package`, [Gooze](https://github.com/gooze-dev/gooze) for native CI sharding/OCI report transport, SARIF, or an interactive TUI, [Ooze](https://github.com/gtramontina/ooze) for custom Go-test-embedded viruses, [go-mutesting (Avito)](https://github.com/avito-tech/go-mutesting) for a minimal sequential AST mutator with custom `--exec`, [gomu](https://github.com/sivchari/gomu) for automated GitHub PR comments and simple file-level history, or [turango](https://github.com/jh125486/turango) for a `go test` drop-in shim with type-checked `constswap`.
 
-| Tool | Isolation | Parallelism | Test Selection | Diff Scope | Single Mutant | Persistent Cache | Timeout Policy | Memory Cap | Extras |
-|---|---|---|---|---|---|---|---|---|---|
-| **gomutants** | `-overlay` | workers | per-test (default) | merge base + tree | yes (+ cache) | package-sound + cov | adaptive per-test | 2 GiB (default) | TCE, checkpoint, Stryker/HTML |
-| [Mutago 2.10.46](https://github.com/quality-gates/mutago) | `-overlay` | workers | `--per-test` | `--git-diff-lines` | `--run-mutant-id` | no | suite coef | no | baseline, agentic JSON |
-| [Gremlins 0.8.0](https://github.com/go-gremlins/gremlins) | worktree | workers | `--test-selection` | `--diff` | `--mutant` | no | pkg coef + min/max | opt-in | cross-pkg |
-| [Gooze 1.8.0](https://github.com/gooze-dev/gooze) | `-overlay` | `-p` workers | coverage profile | `--diff` | no | file-level | fixed sec (120s) | Linux opt-in | sharding (`-s`), OCI, SARIF |
-| [Ooze 0.2.0](https://github.com/gtramontina/ooze) | temp copy | `go test -parallel` | full pkg suite | no | no | no | `go test` (10m) | no | Go-test library, custom viruses |
-| [go-mutesting](https://github.com/avito-tech/go-mutesting) | in-place rewrite | sequential (`W=1`) | full pkg suite | no | no | no | fixed `--exec-timeout` | no | custom `--exec` |
-| [gomu 0.3.0](https://github.com/sivchari/gomu) | `-overlay` | workers | full pkg suite | file (`--base-sha`) | no | file history | fixed `--timeout` | no | PR comments |
-| [turango](https://github.com/jh125486/turango) | dep copy / worktree | file-level | `-mutatescope=impact` | no | `-mutatemutant` | JSONL verdicts | baseline-derived | no | `go test` shim, TCE, constswap |
+| Tool | Mutators | Isolation | Parallelism | Test Selection | Diff Scope¹ | Single Mutant | Persistent Cache | Timeout Policy | Memory Cap | Extras |
+|---|---:|---|---|---|---|---|---|---|---|---|
+| **gomutants** | 28 | `-overlay` | workers (`NumCPU`) | per-test (default) + `--integration` | lines (`--changed-since`) | yes (+ cache) | pkg-sound (+ deps/embed, cov, checkpoints) | adaptive per-test | 2 GiB proc-group (default, Unix) | TCE, Stryker/HTML, GitHub annot., Claude plugin |
+| [Mutago 2.10.46](https://github.com/quality-gates/mutago) | 33 | `-overlay` | workers (`NumCPU`) | opt-in (`--per-test`) | lines (`--git-diff-lines`) | `--run-mutant-id` | no | fixed 10s / opt-in suite coef | no | `--baseline`, agentic JSON, GitLab/HTML |
+| [Gremlins 0.8.0](https://github.com/go-gremlins/gremlins) | 5 (10) | `-overlay` | workers (`NumCPU`) | opt-in (`--test-selection`) | lines (`--diff`) | `--mutant` | no (cov/map only) | pkg coef + min/max | opt-in (Unix) | `--cross-package`, `//nomutant` |
+| [Gooze 1.8.0](https://github.com/gooze-dev/gooze) | 9 (12) | `-overlay` / `deep-copy` | opt-in (`-p`, def `1`) | full pkg (opt-in cov skip) | lines (`--diff`) | no | pkg-aware (+ interrupt resume) | fixed 120s (`--mutation-timeout`) | opt-in (Linux + disk) | sharding (`-s`), OCI, SARIF, `--arid`, TUI |
+| [Ooze 0.2.0](https://github.com/gtramontina/ooze) | 14 | temp copy | `go test -parallel` | full suite | no | no | no | `go test` (10m) | no | Go-test library, custom viruses |
+| [go-mutesting](https://github.com/avito-tech/go-mutesting) | 15 | in-place rewrite | sequential (`W=1`) | full pkg suite | no | no | no | fixed 10s (`--exec-timeout`) | no | custom `--exec`, HTML, MD5 blacklist |
+| [gomu 0.3.0](https://github.com/sivchari/gomu) | 18 | `-overlay` | workers (def `4`) | full pkg suite | files (`--base-sha`) | no | file + test hash | fixed 30s (`--timeout`) | no | GitHub PR comments, HTML |
+| [turango](https://github.com/jh125486/turango) | 14 | dep copy / `worktree` | file-level (`-mutateparallel`) | opt-in (`-mutatescope=impact`) | no | `-mutatemutant` | resumable JSONL (`-mutatecache`) | baseline-derived (`-mutatetimeout`) | no | `go test` shim, TCE, `constswap`, `-mutateestimate` |
 
-_Reviewed 2026-12-09 against linked releases. Mutator-set equivalence reports: strict superset of ooze v0.2.0 ([uuid](docs/equivalence/ooze/uuid.md)) and equivalent on viable shared mutators to gremlins v0.6.0 ([uuid](docs/equivalence/gremlins/uuid.md), [cobra](docs/equivalence/gremlins/cobra.md))._
+¹ All four line-diff tools (`gomutants`, `Mutago`, `Gremlins`, `Gooze`) include uncommitted working-tree edits. Mutator counts show `default (total)` when extra operators are opt-in.
+
+_Reviewed 2026-12-09 against linked releases (`go-mutesting` @ `9ce5f73`, `turango` @ `0c91846`, matching [`benchmarks/install-tools.sh`](benchmarks/install-tools.sh)). Mutator-set equivalence reports: strict superset of ooze v0.2.0 ([uuid](docs/equivalence/ooze/uuid.md)) and equivalent on viable shared mutators to gremlins v0.6.0 ([uuid](docs/equivalence/gremlins/uuid.md), [cobra](docs/equivalence/gremlins/cobra.md))._
 
 ### Benchmark Snapshot
 
