@@ -17,10 +17,12 @@ The maintained benchmark suite under [`benchmarks/`](../benchmarks/README.md) co
 | go-mutesting (Avito, W=1) | 1.80 ± 0.03 (9m) | 9.21 ± 0.05 (29m) | 75.82 ± 0.23 (46m) | 1,648 | 0 |
 | Gooze v1.8.0² | 2.23 ± 0.02 (44m) | 13.32 ± 0.11 (242m) | 139.97 (352m) | 398 | 10 |
 | Ooze v0.2.0 | 1.65 ± 0.05 (17m) | 9.46 ± 0.24 (79m) | 608.58 (110m) | 5,533 | 0³ |
+| gomu v0.3.0⁴ | 3.53 ± 0.03 (82m) | 116.32 (781m) | 698.35 (1,739m) | 402 | 37 |
 
 ¹ Matched tracks pass `skip_without_test: false` to Mutago v2.10.46 so it tests all package files (its default skips files without a `<name>_test.go` companion).
 ² Gooze's `--mutagens arithmetic,comparison` emits all 5 replacement comparisons per site (~3.3× more mutants). On timeout-free `./internal/mutator` it averaged **55 ms/tested**; on `uuid` its fixed 120s timeout stalled on 10 mutants.
 ³ Ooze has no per-mutant timeout and inherits `go test`'s 10-minute default; on `uuid` its 14-operator parity run (`uuid-ooze14`) hit the 15-minute cap (`>900s`) vs. `gomutants` at **65.47 s** (1,023 tested, **64 ms/tested**).
+⁴ `gomu v0.3.0` has no CLI mutator filter flag; numbers shown are its default 18-mutator catalog.
 
 ### Cold Full Run — Out-of-the-Box Default Catalogs (`spf13/cobra v1.10.2`, 10 workers, cache off)
 
