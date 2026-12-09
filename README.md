@@ -10,7 +10,7 @@
 
 **Fast, incremental mutation testing for Go — PR diffs in seconds, memory-capped, and safe against infinite loops.**
 
-Coverage tells you a line ran. **gomutants** tells you whether a test would catch it breaking — **1.6×–84× faster cold** than 7 Go competitors on `google/uuid`, and turning a **7-minute** full scan of `spf13/cobra` into **4.3 s** for a PR diff, **2.9 s** to verify a single mutant, and **1.2 s** on a cached rerun ([see benchmarks](#benchmark-snapshot)). Mutations run via `go test -overlay` with per-test routing, adaptive timeouts, and a checkpointed cache, so your working tree is never touched.
+Coverage tells you a line ran; **gomutants** proves your tests would catch it breaking. One dependency, zero working-tree edits, per-test routing, adaptive timeouts, and a checkpointed cache — built to run in CI and your local loop without stalling or OOMing your machine ([benchmarks](#benchmark-snapshot)).
 
 ## The Go Development Loop
 
