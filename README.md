@@ -10,7 +10,7 @@
 
 **Fast, incremental mutation testing built for real Go codebases.**
 
-Coverage tells you a line ran. **gomutants** tells you whether a test would catch it breaking — **1.6× faster cold** than Gremlins and Mutago on matched packages, and turning a **7-minute** full scan of `spf13/cobra` into **4.2 s** for a PR diff, **3.0 s** to verify a single mutant, and **1.1 s** on a cached rerun ([see benchmarks](#benchmark-snapshot)). Mutations run via `go test -overlay` with per-test routing and a checkpointed cache, so your working tree is never touched.
+Coverage tells you a line ran. **gomutants** tells you whether a test would catch it breaking — **1.6×–84× faster cold** than 7 Go competitors on `google/uuid`, and turning a **7-minute** full scan of `spf13/cobra` into **4.3 s** for a PR diff, **2.9 s** to verify a single mutant, and **1.2 s** on a cached rerun ([see benchmarks](#benchmark-snapshot)). Mutations run via `go test -overlay` with per-test routing, adaptive timeouts, and a checkpointed cache, so your working tree is never touched.
 
 ## The Go Development Loop
 
@@ -136,45 +136,49 @@ gomutants --changed-since main --test-flags '-short' ./... # faster pre-push on 
 
 ## How It Compares
 
-gomutants focuses on the end-to-end development loop. Competitors can be a better fit when their distinct strength is the priority — [Mutago](https://github.com/quality-gates/mutago) for operator breadth or agentic JSON, [Gremlins](https://github.com/go-gremlins/gremlins) for a simpler cold run, [Gooze](https://github.com/gooze-dev/gooze) for native sharding/OCI transport, or [Ooze](https://github.com/gtramontina/ooze) for custom Go-test-embedded viruses.
+gomutants focuses on the end-to-end development loop with predictable memory and timeouts. Competitors can be a better fit when their distinct strength is the priority — [Mutago](https://github.com/quality-gates/mutago) for fastest cold full runs on timeout-free suites or agentic JSON, [Gremlins](https://github.com/go-gremlins/gremlins) for a fast lightweight 5-operator run, [Gooze](https://github.com/gooze-dev/gooze) for native CI sharding/OCI transport, or [Ooze](https://github.com/gtramontina/ooze) for custom Go-test-embedded viruses.
 
-| Capability | gomutants | Mutago 2.8.1 | Gremlins 0.6.0 | Gooze 1.0.1 |
+| Capability | gomutants | Mutago 2.10.46 | Gremlins 0.8.0 | Gooze 1.8.0 |
 |---|---|---|---|---|
-| Changed-line scope | merge base + working tree | merge base | git ref | none |
-| Stable single-mutant rerun | yes (forced fresh) | yes | no | no |
-| Persistent incremental cache | mutant/package-aware | no | no | file-level |
+| Changed-line scope | merge base + working tree | merge base (`--git-diff-lines`) | git ref (`--diff`) | merge base (`--diff`) |
+| Stable single-mutant rerun | yes (forced fresh + cache) | yes (`--run-mutant-id`) | yes (`--mutant`) | no |
+| Persistent incremental cache | package-sound + memoized cov | no | no | file-level |
 | Mid-run checkpoint/resume | yes | no | no | no |
-| Test-impact selection | covering tests (default) | covering tests (opt-in) | package / full | companion test file |
-| Source isolation | `go test -overlay` | `go test -overlay` | temp worktree | temp copy |
-| Timeout policy | adaptive per-test | clean-suite coef | package coef | fixed seconds |
+| Test-impact selection | covering tests (default) | covering tests (`--per-test`) | covering tests (`--test-selection`) | coverage profile filter |
+| Source isolation | `go test -overlay` | `go test -overlay` | temp worktree | `go test -overlay` (default) |
+| Timeout policy | adaptive per-test | clean-suite coef | package coef + min/max | fixed seconds (120s default) |
+| Memory safety cap | 2 GiB process group (default) | no | opt-in (`--test-memory-limit`) | opt-in Linux only |
 | Equivalent-mutant detection | compiler TCE (opt-in) | no | no | no |
-| Report surfaces | JSON, Stryker, HTML, GitHub | JSON, agentic, HTML, GH/GL | JSON, terminal | TUI, YAML, OCI |
-| Native sharding | no | no | no | yes |
+| Native sharding | no | no | no | yes (`-s i/n`) |
 
-_Reviewed 2026-08-10 against linked releases. Mutator-set equivalence reports: strict superset of ooze v0.2.0 ([uuid](docs/equivalence/ooze/uuid.md)) and equivalent on viable shared mutators to gremlins v0.6.0 ([uuid](docs/equivalence/gremlins/uuid.md), [cobra](docs/equivalence/gremlins/cobra.md))._
+_Reviewed 2026-12-09 against linked releases (also benchmarked against `Ooze v0.2.0`, `avito-tech/go-mutesting`, `gomu v0.3.0`, and `turango`). Mutator-set equivalence reports: strict superset of ooze v0.2.0 ([uuid](docs/equivalence/ooze/uuid.md)) and equivalent on viable shared mutators to gremlins v0.6.0 ([uuid](docs/equivalence/gremlins/uuid.md), [cobra](docs/equivalence/gremlins/cobra.md))._
 
 ### Benchmark Snapshot
 
-**Development loop** on Apple M1 Pro (10 workers, full default 28-mutator catalog, `benchmarks/devloop.sh`, 3-run Hyperfine means for incremental modes):
+Measured on Apple M1 Pro (`go1.27.3`, 10 workers, 3-run Hyperfine means for fast/medium/incremental modes, [`benchmarks/results.md`](benchmarks/results.md)):
 
-| Target (cold full run) | PR diff (`--changed-since`) | Single mutant (`--run-mutant-id`) | Warm cached rerun |
-|---|---:|---:|---:|
-| `spf13/cobra v1.10.2` (427 s, 2,514 mutants) | **4.23 s** (**101×**) | **2.95 s** (**145×**) | **1.14 s** (**375×**) |
-| `./internal/mutator` (65.2 s, 609 mutants) | **2.10 s** (**31×**) | **1.74 s** (**38×**) | **0.64 s** (**102×**) |
+**Cross-tool developer loop (`spf13/cobra v1.10.2`, 10 workers):**
+
+| Tool | Cold full run | PR diff (1-line commit) | Warm cached rerun | Single mutant |
+|---|---:|---:|---:|---:|
+| **gomutants** (28 mutators) | 422.7 s (2,154m) | 4.28 s (5m, **99×**) | 1.15 s (**368×**) | 2.90 s (**146×**) |
+| Gremlins 0.8.0 (5 mutators) | 429.6 s (415m) | 2.95 s (1m) | — | **1.72 s** |
+| Mutago 2.10.46 (33 mutators) | 326.7 s (2,129m) | 3.26 s (4m) | — | 2.99 s |
+| Gooze 1.8.0 (9 mutators) | **297.3 s** (1,369m) | **2.28 s** (2m) | **0.62 s** | — |
 
 In CI, gomutants gates its own multi-package PRs at 100% efficacy and coverage with `--changed-since` in **2m 45s** ([example PR run](https://github.com/gomutants/gomutants/actions/runs/48111920801)), compared to **68+ min** for the full-tree post-merge run ([`.github/workflows/mutation.yml`](.github/workflows/mutation.yml)).
 
-**Cold engine comparison** (10 workers, cache off, `GOTOOLCHAIN=go1.25.7`, 3-run Hyperfine means):
+**Cold matched engine comparison** (arithmetic + comparison core, 10 workers, cache off):
 
-| Scenario | gomutants | Gremlins 0.6.0 | Mutago 2.8.1 | Mutants (g / G / M) |
-|---|---:|---:|---:|---:|
-| Tiny fixture, default catalogs¹ | 11.01 s | **4.27 s** | 11.33 s | 68 / 20 / 63 |
-| Tiny fixture, matched 4 operators | 4.25 s | **3.95 s** | 4.06 s | 18 / 19 / 18 |
-| `internal/mutator`, matched 4 operators | **14.22 s** | 23.16 s | 22.22 s | 84 / 89 / 71 |
+| Target | **gomutants** | Mutago 2.10.46 | Gremlins 0.8.0 | Gooze 1.8.0 | Ooze 0.2.0 | go-mutesting (W=1) | turango |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `testdata/simple` | 1.83 s | 1.80 s | **1.46 s** | 2.23 s | 1.65 s | 1.80 s | 8.44 s |
+| `./internal/mutator` | 6.07 s | **4.94 s** | 5.42 s | 13.32 s¹ | 9.46 s | 9.21 s | 59.34 s |
+| `google/uuid v1.6.0` | **7.23 s** | 11.50 s | 20.75 s | 139.97 s¹ | 608.58 s | 75.82 s | 51.93 s |
 
-¹ Default catalogs do different amounts of work. On the medium matched target, gomutants was **1.63× faster** than Gremlins and **1.56× faster** than Mutago (173 ms vs 260 ms / 313 ms per tested mutant).
+¹ Gooze tests ~3.3× more comparison mutants per site (`55 ms/tested` on timeout-free `mutator`, `398 ms/tested` with 10 fixed-timeout stalls on `uuid`). On `google/uuid`, `gomutants`'s adaptive per-test timeouts made it **1.59×–84× faster** than every competitor (and **65.5 s** vs **>900 s capped** on Ooze's exact 14-operator set).
 
-See [`benchmarks/devloop-results.md`](benchmarks/devloop-results.md), [`benchmarks/results.md`](benchmarks/results.md), and [`docs/performance.md`](docs/performance.md) for full methodology, caveats, and reproduction scripts.
+See [`benchmarks/results.md`](benchmarks/results.md), [`benchmarks/devloop-results.md`](benchmarks/devloop-results.md), and [`docs/performance.md`](docs/performance.md) for all 8 tools, concurrency scaling, Peak RSS, and reproduction scripts.
 
 ## Documentation
 

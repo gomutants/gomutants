@@ -1,49 +1,81 @@
 # Performance
 
-_Snapshots measured on a 10-core Apple M1 Pro (macOS, AC power). Absolute timings vary by CPU, load, Go release, and build-cache state; treat these as directional snapshots, not specifications._
+_Snapshots measured on a 10-core Apple M1 Pro (macOS, AC power, `go1.27.3 darwin/arm64`). Absolute timings vary by CPU, load, Go release, and build-cache state; treat these as directional snapshots, not specifications._
 
-## Development-Loop Benchmarks (2026-12-08)
+## Eight-Tool Competitive Benchmark (2026-12-09)
 
-[`benchmarks/devloop.sh`](../benchmarks/devloop.sh) measures gomutants's full default **28-mutator** catalog across the four inner-loop workflows on both an in-repo package (`./internal/mutator`) and a pinned real-world Go project (`spf13/cobra v1.10.2`, ~6.1k LOC). Generated output lives in [`benchmarks/devloop-results.md`](../benchmarks/devloop-results.md).
+The maintained benchmark suite under [`benchmarks/`](../benchmarks/README.md) compares `gomutants` against all **7 active Go mutation-testing competitors** — **Gremlins v0.8.0** (`--test-selection --map-workers`), **Mutago v2.10.46** (`--coverage --per-test`), **Gooze v1.8.0** (`--workspace overlay --go-cache shared -p 10`), **Ooze v0.2.0** (`ooze.Parallel()`), **avito-tech/go-mutesting** (sequential, `W=1`), **gomu v0.3.0** (`--workers 10`), and **turango** (`-mutatescope=impact -mutateparallel=10`) — across 5 tracks and 147 recorded measurements ([`benchmarks/results.md`](../benchmarks/results.md)).
 
-| Target | Cold full run | PR diff (`--changed-since HEAD`) | Single mutant (`--run-mutant-id`) | Warm cached rerun |
-|---|---:|---:|---:|---:|
-| `spf13/cobra v1.10.2` (2,514 mutants) | 427.3 s | **4.23 ± 0.03 s** (**101×**) | **2.95 ± 0.02 s** (**145×**) | **1.14 ± 0.01 s** (**375×**) |
-| `./internal/mutator` (609 mutants) | 65.2 s | **2.10 ± 0.06 s** (**31×**) | **1.74 ± 0.01 s** (**38×**) | **0.64 ± 0.01 s** (**102×**) |
+### Cold Engine Comparison — Matched Arithmetic + Comparison Core (10 workers, cache off)
 
-- **Coverage-profile memoization** drops `spf13/cobra`'s unchanged warm rerun to **1.14 s** (down from 2.73 s in the `v0.2.2` study below, despite growing from 1,706 to 2,514 mutants).
+| Tool | `testdata/simple` (s) | `./internal/mutator` (s) | `google/uuid v1.6.0` (s) | `uuid` ms / tested | `uuid` Timeouts |
+|---|---:|---:|---:|---:|---:|
+| **gomutants** | 1.83 ± 0.02 (17m) | 6.07 ± 0.03 (68m) | **7.23 ± 0.05** (100m) | **72** | **0** |
+| Mutago v2.10.46¹ | 1.80 ± 0.03 (17m) | **4.94 ± 0.10** (68m) | 11.50 ± 0.59 (99m) | 116 | 0 |
+| Gremlins v0.8.0 | **1.46 ± 0.02** (17m) | 5.42 ± 0.03 (68m) | 20.75 ± 0.07 (94m) | 221 | 2 |
+| turango | 8.44 ± 0.09 (19m) | 59.34 ± 0.43 (94m) | 51.93 ± 3.86 (171m) | 304 | 0 |
+| go-mutesting (Avito, W=1) | 1.80 ± 0.03 (9m) | 9.21 ± 0.05 (29m) | 75.82 ± 0.23 (46m) | 1,648 | 0 |
+| Gooze v1.8.0² | 2.23 ± 0.02 (44m) | 13.32 ± 0.11 (242m) | 139.97 (352m) | 398 | 10 |
+| Ooze v0.2.0 | 1.65 ± 0.05 (17m) | 9.46 ± 0.24 (79m) | 608.58 (110m) | 5,533 | 0³ |
+
+¹ Matched tracks pass `skip_without_test: false` to Mutago v2.10.46 so it tests all package files (its default skips files without a `<name>_test.go` companion).
+² Gooze's `--mutagens arithmetic,comparison` emits all 5 replacement comparisons per site (~3.3× more mutants). On timeout-free `./internal/mutator` it averaged **55 ms/tested**; on `uuid` its fixed 120s timeout stalled on 10 mutants.
+³ Ooze has no per-mutant timeout and inherits `go test`'s 10-minute default; on `uuid` its 14-operator parity run (`uuid-ooze14`) hit the 15-minute cap (`>900s`) vs. `gomutants` at **65.47 s** (1,023 tested, **64 ms/tested**).
+
+### Cold Full Run — Out-of-the-Box Default Catalogs (`spf13/cobra v1.10.2`, 10 workers, cache off)
+
+| Tool | Wall (s) | Tested Mutants | ms / tested | Notes |
+|---|---:|---:|---:|---|
+| **gomutants** (28 mutators) | 422.68 | **2,154** | 196 | Adaptive per-test timeouts, 2 GiB RSS cap |
+| Mutago v2.10.46 (33 mutators) | 326.69 | 2,129 | **153** | Fastest cold default scan on `cobra` |
+| Gooze v1.8.0 (9 mutators) | **297.32** | 1,369 | 217 | Smaller default catalog (omits branch/stmt/loop) |
+| Gremlins v0.8.0 (5 mutators) | 429.60 | 415 | 1,035 | 5.2× fewer tested mutants in slightly more time |
+| go-mutesting (Avito, W=1) | >900 (capped) | — | — | Sequential (`W=1`) |
+| Ooze / gomu / turango | error | — | — | See caveats in [`benchmarks/results.md`](../benchmarks/results.md) |
+
+### Cross-Tool Developer-Loop Comparison (`spf13/cobra v1.10.2`, 10 workers)
+
+| Tool | Cold Full (s) | PR Diff (1-line commit) | Warm Cache (unchanged) | Warm Cache (1-file edit) | Single Mutant Verify |
+|---|---:|---:|---:|---:|---:|
+| **gomutants** | 422.68 | 4.28 ± 0.03 s (5m) | 1.15 ± 0.01 s (**368×**) | 438.93 s¹ | 2.90 ± 0.01 s (**146×**) |
+| Gremlins v0.8.0 | 429.60 | 2.95 ± 0.01 s (1m) | — | — | **1.72 ± 0.01 s** |
+| Mutago v2.10.46 | 326.69 | 3.26 ± 0.03 s (4m) | — | — | 2.99 ± 0.03 s |
+| Gooze v1.8.0 | 297.32 | **2.28 ± 0.01 s** (2m) | **0.62 ± 0.00 s** | **323.54 s** | — |
+| Ooze / go-mutesting / turango | >900s / err | — | — | — | — |
+
+¹ `gomutants` uses package-scoped sound cache invalidation so cross-file edits within a package never replay stale `KILLED` verdicts (use `--changed-since` during active editing for **4.28 s** feedback).
+
+### Concurrency Scaling & Peak Memory (`./internal/mutator`, matched-core)
+
+| Tool | W=1 (s) | W=4 (s) | W=10 (s) | Speedup (W=1→10) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|
+| **gomutants** | 31.65 | 8.95 | 6.54 | **4.84×** | 144.3 |
+| Mutago v2.10.46 | 17.22 | 6.51 | **5.02** | 3.43× | 145.3 |
+| Gremlins v0.8.0 | 25.63 | 7.42 | 5.64 | 4.55× | 141.5 |
+| Ooze v0.2.0 | 43.09 | 12.78 | 9.54 | 4.52× | 127.1 |
+| Gooze v1.8.0 | 76.82 | 22.70 | 13.61 | **5.65×** | **1,033.0** |
+| go-mutesting (Avito) | 9.26 | — | — | 1.00× (seq) | 244.9 |
+| turango | 95.88 | 62.29 | 59.01 | 1.62×¹ | **126.3** |
+| gomu v0.3.0 (defaults) | 411.57 | 135.11 | 114.68 | 3.59× | **1,033.0** |
+
+¹ `turango` parallelizes at the file level (`-mutateparallel`), capping speedup when one large file dominates a package.
+
+### Key Takeaways
+
+- **Adaptive per-test timeouts win on real suites with infinite-loop mutants:** On timeout-free `internal/mutator`, `Mutago v2.10.46` (`4.94 s`) and `Gremlins v0.8.0` (`5.42 s`, now with `--test-selection`) edged out `gomutants` (`6.07 s`) cold. On `google/uuid`, however, `gomutants`'s adaptive per-test timeouts finished in **7.23 s** — **1.59× faster** than Mutago, **2.87× faster** than Gremlins, **7.18× faster** than turango, **10.5× faster** than sequential `go-mutesting`, **19.4× faster** than Gooze, and **84× faster** than Ooze.
+- **Full end-to-end developer loop in one tool:** `gomutants` is the only tool combining sub-5s PR diffs (**4.28 s** on `cobra`), sub-2s warm cached reruns (**1.15 s**), single-mutant verification with cache write-back (**2.90 s**), and low memory (**144 MiB** RSS with a 2 GiB process-group cap). `Gremlins` and `Mutago` have no persistent verdict cache; `Gooze` has no single-mutant verification and spiked to **1,033 MiB** RSS; `gomu v0.3.0` also spiked to **1,033 MiB** on `mutator` and triggered host OOM reboots on `cobra`.
 - **In CI**, [`.github/workflows/mutation.yml`](../.github/workflows/mutation.yml) gates gomutants's own multi-package PRs at 100% efficacy and coverage with `--changed-since` in **2m 45s** ([example PR run](https://github.com/gomutants/gomutants/actions/runs/48111920801)), compared to **68+ min** for the full-tree post-merge run.
 
 To reproduce on your machine:
 
 ```bash
-bash benchmarks/devloop.sh               # in-repo + spf13/cobra
-SKIP_EXTERNAL=1 bash benchmarks/devloop.sh  # offline, in-repo only
-```
-
-## Current Three-Tool Harness (2026-08-10)
-
-The maintained benchmark harness lives under [`benchmarks/`](../benchmarks/README.md) and generates [`benchmarks/results.md`](../benchmarks/results.md). It compares `gomutants` (`v0.6.0-rc1`) against `gremlins v0.6.0` and `mutago v2.8.1` inside an isolated `go 1.25.7` module (pinned Gremlins v0.6.0 panics on Go 1.26.x; Gooze v1.0.1 does not compile). All runs use 10 workers, `--cache=off`, 3 Hyperfine runs + warmup, and Mutago's `--coverage --per-test`.
-
-| Scenario | gomutants | Gremlins 0.6.0 | Mutago 2.8.1 | Mutants (g / G / M) |
-|---|---:|---:|---:|---:|
-| `testdata/simple`, default catalogs¹ | 11.01 ± 0.06 s | **4.27 ± 0.15 s** | 11.33 ± 1.90 s | 68 / 20 / 63 |
-| `testdata/simple`, matched 4 operators | 4.25 ± 0.06 s | **3.95 ± 0.03 s** | 4.06 ± 0.04 s | 18 / 19 / 18 |
-| `internal/mutator`, matched 4 operators | **14.22 ± 0.13 s** | 23.16 ± 0.25 s | 22.22 ± 7.94 s | 84 / 89 / 71 |
-
-¹ Default catalogs run different workloads and measure out-of-the-box wait time rather than equal throughput.
-
-- On the medium matched target (`internal/mutator`), gomutants was **1.63× faster** than Gremlins and **1.56× faster** than Mutago in wall time (**173 ms** per tested mutant vs **260 ms** and **313 ms**).
-- On the tiny matched fixture, all three finished within ~8%.
-
-To reproduce on your machine:
-
-```bash
 bash benchmarks/install-tools.sh
-bash benchmarks/run.sh
+bash benchmarks/preflight.sh
+bash benchmarks/run.sh                # Tracks A, B, D, E
+bash benchmarks/devloop-compare.sh    # Track C (cross-tool dev loop)
 ```
 
-See [`benchmarks/results.md`](../benchmarks/results.md) for full outcome breakdowns and caveats.
+See [`benchmarks/results.md`](../benchmarks/results.md) for all 147 measurements, full status breakdowns, and methodology caveats, and [`benchmarks/devloop-results.md`](../benchmarks/devloop-results.md) for the standalone `gomutants` dev-loop harness.
 
 ---
 
@@ -69,12 +101,10 @@ Both tools ran Gremlins's 5 default operators (`ARITHMETIC_BASE`, `CONDITIONALS_
 ¹ At `--timeout-coefficient=50` (4.95 s at coef=20, but 14/20 mutants timed out).
 ² At `--timeout-coefficient=20`.
 ³ Locally built `gremlins dev` (released v0.6.0 produces zero mutants on Go 1.26.x).
-⁴ `./tsdb/{chunkenc,index,chunks,record}`; Gremlins accepts one target at a time, so its row sums 4 per-subpackage invocations.
+⁴ `./tsdb/{chunkenc,index,chunks,record}`; Gremlins v0.6.0 accepted one target at a time, so its row sums 4 per-subpackage invocations.
 ⁵ Go 1.26.3 steady-state median after Go build cache warmed (sequential 1.25.7 median was 1272 s with cold Go build cache).
 
 ### Warm-Cache Reruns (Full Out-of-the-Box Workload)
-
-Unchanged-tree reruns with `--cache` enabled (Gremlins has no persistent verdict cache). Editing a package's source or tests invalidates that package's cached verdicts.
 
 | Target | Cold OOB (single run) | Warm rerun (3× mean) | Speedup |
 |---|---:|---:|---:|
@@ -84,10 +114,3 @@ Unchanged-tree reruns with `--cache` enabled (Gremlins has no persistent verdict
 | `szhekpisov/diffyml` | 642 s | **2.9 s** | **~225×** |
 | `prometheus/model/labels` | 342.4 s | **2.8 s** | **~120×** |
 | `prometheus` tsdb-4 | 2768 s (~46 min) | **19.0 s** | **~145×** |
-
-### Key Takeaways & Caveats
-
-- **Setup amortization drives cold ordering:** On tiny packages (`testdata/simple`, `uuid`), gomutants's one-time coverage, baseline, and per-test map setup is noticeable. On medium single-package targets (`cobra`, `diffyml`, `model/labels`), per-test routing and reusing compiled test binaries make gomutants **1.55–1.78× faster** cold.
-- **Adaptive per-mutant timeouts prevent contention cliffs:** On fast suites under 10-worker contention, Gremlins's fixed `--timeout-coefficient=20` timed out 26% (`uuid`), 31% (`diffyml`), and 70% (`testdata/simple`) of mutants, plus 196 mutants on `tsdb-4`. gomutants's per-test adaptive deadlines eliminated nearly all of those false timeouts.
-- **Go 1.25.7 vs 1.26.3:** Identical mutant discovery and wall times within run noise on `uuid` (+0.2%) and `cobra` (+0.5%); a real +7.3% slowdown on regex-heavy `prometheus/model/labels` (89.8 s → 96.4 s) with identical mutant outcomes. Gremlins v0.6.0 fails/produces zero mutants under Go 1.26.x.
-- **Methodology limits:** Cold OOB runs on large targets (`cobra`, `diffyml`, `model/labels`, `tsdb-4`) were single runs (6–46 min each) and include cold Go build-cache noise; matched cold runs were 3-run medians (or Hyperfine 3+1 on `uuid` and `testdata/simple`). `NOT COVERED` counts also differ between tools because gomutants tracks per-test coverage whereas Gremlins uses package-level filtering.
