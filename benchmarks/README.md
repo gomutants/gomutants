@@ -1,86 +1,80 @@
-# Performance benchmarks
+# Performance Benchmarks
 
-Compares the current gomutants checkout with pinned versions of its closest
-buildable performance competitors:
+Reproducible, multi-track benchmark harnesses comparing `gomutants` against all **7 active Go mutation-testing competitors**:
 
-- [Gremlins v0.6.0](https://github.com/go-gremlins/gremlins/releases/tag/v0.6.0)
-- [Mutago v2.8.1](https://github.com/quality-gates/mutago/releases/tag/v2.8.1)
+| Tool | Pinned Version | Notes |
+|---|---|---|
+| **gomutants** | Repo `HEAD` | Rebuilt fresh from source before every run |
+| **Gremlins** | `github.com/go-gremlins/gremlins@v0.8.0` | Runs with `--test-selection --map-workers` |
+| **Mutago** | `github.com/quality-gates/mutago/v2@v2.10.46` | Runs with `--coverage --per-test` (`skip_without_test: false` in matched/scaling/dev-loop) |
+| **Gooze** | `gooze.dev/pkg/gooze@v1.8.0` | Runs with `--workspace overlay --go-cache shared -p $WORKERS --no-update-check` |
+| **Ooze** | `github.com/gtramontina/ooze@v0.2.0` | Injected `//go:build mutation` test with `ooze.Parallel()` + `go test -parallel $WORKERS` |
+| **go-mutesting (Avito)** | `github.com/avito-tech/go-mutesting@9ce5f731e321` | Sequential (`W=1`; no native `--workers` flag) |
+| **gomu** | `github.com/sivchari/gomu@v0.3.0` | Runs with `--workers $WORKERS --fail-on-gate=false` (no CLI mutator filter flag) |
+| **turango** | `github.com/jh125486/turango@0c9184696f89` | Runs with `-mutate=. -mutatescope=impact -mutateparallel=$WORKERS` |
 
-Gooze v1.0.1 is not timed because the audited tag does not compile.
+## Harness Components
+
+- **`benchmarks/install-tools.sh`** — installs all pinned competitor binaries into `benchmarks/bin/`, pre-fetches `ooze@v0.2.0` + transitive dependencies into `benchmarks/out/ooze-seed/`, and clones pinned external targets (`google/uuid v1.6.0`, `spf13/cobra v1.10.2`) into `benchmarks/out/repos/`.
+- **`benchmarks/preflight.sh`** — runs isolated default + `matched-core` smoke tests across all 8 tools, verifies clean working trees, and emits `benchmarks/out/preflight.json`.
+- **`benchmarks/adapters/*.sh`** — uniform per-tool adapters (`adapter_available`, `adapter_version`, `adapter_supports`, `adapter_effective_workers`, `adapter_prepare`, `adapter_cmd`, `adapter_parse`).
+- **`benchmarks/run.sh`** — drives **Track A** (Cold Matched), **Track B** (Cold Defaults), **Track D** (Concurrency Scaling `W = 1, 2, 4, 10`), and **Track E** (Peak RSS, CPU, and Default-Timeout Sensitivity).
+- **`benchmarks/devloop-compare.sh`** — drives **Track C** (Cross-Tool Developer Loop: PR Diff, Warm Cache unchanged, Warm Cache 1-file edit, and Single-Mutant Verification).
+- **`benchmarks/devloop.sh`** — fast `gomutants`-only 4-mode inner-loop regression harness (`benchmarks/devloop-results.md`).
+- **`benchmarks/summarize.py`** — aggregates `preflight.json` + all `*.record.json` files, checks status-count invariants, flags matched-mode count divergences and high timeout rates, and emits [`results.md`](results.md), `out/results.json`, and `out/results.csv`.
 
 ## Prerequisites
 
-Install the pinned competitor binaries:
-
 ```bash
+# Install pinned competitors + pre-fetch ooze deps + clone uuid & cobra:
 bash benchmarks/install-tools.sh
+
+# Verify every tool builds, runs cleanly, and leaves a clean tree:
+bash benchmarks/preflight.sh
 ```
 
-Install `hyperfine` and `jq` with your system package manager. The harness also
-needs the Go 1.25.7 toolchain; with Go toolchain auto-download enabled, the
-first run obtains it automatically.
+Requires `go`, `git`, `hyperfine`, `jq`, and `python3` (stdlib only).
 
 ## Running
 
-From the repository root:
-
 ```bash
+# Full multi-track comparison (Tracks A, B, D, E):
 bash benchmarks/run.sh
 
-# Re-render results.md from existing JSON without rerunning hyperfine:
+# Cross-tool developer-loop comparison (Track C):
+bash benchmarks/devloop-compare.sh
+
+# Re-render results.md / results.json / results.csv without re-running:
 bash benchmarks/run.sh --summarize-only
 ```
 
-The harness prefers binaries in `benchmarks/bin/`, then falls back to `PATH`.
-Paths and measurement settings can be overridden explicitly:
+### Common Selectors
 
 ```bash
-GREMLINS=/path/to/gremlins \
-MUTAGO=/path/to/mutago \
-GO_TOOLCHAIN=go1.25.7 \
-WORKERS=10 RUNS=3 TIMEOUT_COEF=50 \
+# Offline mode (skips external uuid & cobra repos):
+SKIP_EXTERNAL=1 bash benchmarks/run.sh
+SKIP_EXTERNAL=1 bash benchmarks/devloop-compare.sh
+
+# Subset of tools, tracks, targets, or repetitions:
+TOOLS=gomutants,gremlins,mutago,gooze \
+TRACKS=cold-matched,scaling \
+TARGETS=small,mutator \
+WORKERS=10 RUNS=3 TIMEOUT_COEF=15 MAX_RUN_SEC=900 \
 bash benchmarks/run.sh
 ```
 
-The script always rebuilds `bin/gomutants`, copies the benchmark targets into a
-temporary isolated module, verifies its baseline tests, warms each command, and
-then measures three runs with Hyperfine. Results are written to
-[`results.md`](results.md); raw Hyperfine JSON, final reports, and warm-up logs
-land in `benchmarks/out/` (gitignored).
+## Benchmark Tracks & Targets
 
-## Scenarios
-
-| Scenario | Target | Purpose |
+| Track | What It Measures | Targets |
 |---|---|---|
-| `small-defaults` | `./testdata/simple` | Product-facing fixed overhead with each tool's default mutator catalog. Workloads deliberately differ. |
-| `small-matched` | `./testdata/simple` | Tiny-input engine comparison using four exactly shared operator semantics. |
-| `mutator-matched` | `./internal/mutator` | Medium engine comparison where one-time setup can amortize across more mutants. |
+| **A — Cold Matched** | Pure engine throughput (`cache=off`): tight 4-op (`matched4`), universal arithmetic+comparison (`matched-core`), and 14-op Ooze parity (`ooze14`) | `small`, `mutator`, `uuid` |
+| **B — Cold Defaults** | Out-of-the-box wait time with each tool's default catalog and strongest native flags (`cache=off`) | `small`, `mutator`, `uuid`, `multipkg`, `cobra` |
+| **C — Dev Loop** | PR commit diff (`1-line edit`), warm unchanged cache, warm 1-file edit cache, and single-mutant verification | `mutator`, `cobra` |
+| **D — Scaling** | Worker sweep `W = 1, 2, 4, 10` (plus sequential `W=1` parity for `go-mutesting`) | `mutator` |
+| **E — Resources & Timeouts** | Peak RSS (MiB) & User/Sys CPU via `/usr/bin/time`, plus default timeout vs. relaxed `coef=15` contention test | `mutator`, `small` |
 
-The matched set contains arithmetic replacement, conditional boundary,
-conditional negation, and unary-negative inversion. Gremlins' fifth default
-operator, `INCREMENT_DECREMENT`, is excluded because Mutago does not implement
-the same `++`/`--` transformation.
+## Isolation & Disk Safety
 
-Mutago runs with `--coverage --per-test`, its strongest native execution mode.
-Gomutants uses its default per-test routing, with its persistent result cache
-disabled, and Gremlins uses its package-coverage workflow. All tools receive 10
-workers and a timeout coefficient of 50.
-
-## Why isolated Go 1.25 fixtures?
-
-The main module now requires Go 1.26.10. Pinned Gremlins v0.6.0 panics while
-executing these targets with Go 1.26.x, so directly benchmarking the live module
-would fail before any useful timing. Copying the exact source and tests into a
-temporary `go 1.25.7` module lets all three binaries execute the same target
-under one compatible toolchain. The source tree is never modified.
-
-## Reading the metrics
-
-- Wall clock is the user-visible wait. Compare it with reported mutant counts;
-  a lower time can represent less work.
-- Time per tested mutant divides wall time by KILLED + LIVED/escaped. It excludes
-  uncovered, non-viable, timed-out, errored, and skipped mutants.
-- Mutago combines compile failures, execution errors, and timeouts into one
-  `errored` count, so its timeout total cannot be reported separately.
-- Absolute timings depend on machine load, temperature, and build-cache state.
-  Re-run under quiet conditions before publishing the numbers.
+- Every tool runs inside its own isolated temporary git copy (`benchmarks/out/run-work.*`) with a sibling `TMPDIR` (outside the git root so repo-copying tools like `Ooze` and `Gremlins` never recurse into temp directories).
+- `GOCACHE` is isolated under `benchmarks/out/.gocache` and auto-pruned when exceeding 1.5 GiB (and before each `cobra` tool), preventing multi-thousand-mutant runs from exhausting host disk space.
+- `gomu v0.3.0` is skipped on `spf13/cobra` in Track C by default because it triggered macOS host OOM reboots on `command.go` (override with `ALLOW_UNSAFE_GOMU_COBRA=1`).

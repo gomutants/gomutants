@@ -42,3 +42,6 @@ go.work.sum
 # Claude Code
 CLAUDE.md
 .claude/
+
+# Local planning notes
+ROADMAP.md
