@@ -1616,8 +1616,8 @@ func TestRegistryEnabledMutators(t *testing.T) {
 	reg := mutator.NewRegistry()
 
 	all := reg.Mutators()
-	if len(all) != 28 {
-		t.Fatalf("expected 28 mutators, got %d", len(all))
+	if len(all) != 34 {
+		t.Fatalf("expected 34 mutators, got %d", len(all))
 	}
 
 	only := reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil)
@@ -1626,8 +1626,8 @@ func TestRegistryEnabledMutators(t *testing.T) {
 	}
 
 	disabled := reg.EnabledMutators(nil, []string{"ARITHMETIC_BASE", "BRANCH_IF"})
-	if len(disabled) != 26 {
-		t.Fatalf("expected 26 after disabling 2, got %d", len(disabled))
+	if len(disabled) != 32 {
+		t.Fatalf("expected 32 after disabling 2, got %d", len(disabled))
 	}
 }
 
@@ -1642,7 +1642,10 @@ func TestOffsetsMatchSource(t *testing.T) {
 	// at least one candidate and this test exercises its offset computation.
 	src := `package p
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+)
 
 func f(a, b int) int {
 	if a > 0 {
@@ -1723,6 +1726,21 @@ func g(a int) (bool, error) {
 		return true, errRich
 	}
 	return a < 0, nil
+}
+
+// Go-idiomatic constructs — GoroutineRemove, DeferRemove, SelectCaseRemove,
+// SelectDefaultRemove, ContextNil, ErrorGuard.
+func idiomatic(ctx context.Context, ch chan int, work func(context.Context) error) error {
+	defer func() {}()
+	go func() { _ = work(ctx) }()
+	select {
+	case <-ch:
+	default:
+	}
+	if err := work(context.Background()); err != nil {
+		return err
+	}
+	return nil
 }
 `
 	fset, file, srcBytes := parse(t, src)
@@ -2860,8 +2878,8 @@ func TestReturnZeroEquivalenceCorpus(t *testing.T) {
 func TestRegistryEnabledMutatorsNoFilter(t *testing.T) {
 	reg := mutator.NewRegistry()
 	all := reg.EnabledMutators(nil, nil)
-	if len(all) != 28 {
-		t.Errorf("expected 28, got %d", len(all))
+	if len(all) != 34 {
+		t.Errorf("expected 34, got %d", len(all))
 	}
 }
 

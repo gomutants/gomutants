@@ -214,6 +214,29 @@ func TestMainFunctionEntryPoint(t *testing.T) {
 	if !strings.Contains(errBuf.String(), "gomutants: --quiet and --verbose") {
 		t.Errorf("main(bad flag) stderr = %q", errBuf.String())
 	}
+
+	// Signal context must stay live until main() returns (kills DEFER_REMOVE
+	// on `defer stop()` in main, since stop() cancels ctx immediately).
+	origResolve := resolvePackagesFunc
+	t.Cleanup(func() { resolvePackagesFunc = origResolve })
+	resolveCalled := false
+	resolvePackagesFunc = func(ctx context.Context, _ string, _ []string, _ string) ([]discover.Package, error) {
+		resolveCalled = true
+		if ctx.Err() != nil {
+			t.Errorf("main() passed already-cancelled ctx to run(): %v", ctx.Err())
+		}
+		return nil, errors.New("stop after ctx check")
+	}
+	errBuf.Reset()
+	exitCode = -1
+	os.Args = []string{"gomutants", "--config", filepath.Join(t.TempDir(), "none.yml"), "--cache=off", "."}
+	main()
+	if !resolveCalled {
+		t.Errorf("main() exited before resolvePackagesFunc (stderr=%q)", errBuf.String())
+	}
+	if exitCode != exitCodeRuntimeError {
+		t.Errorf("main(ctx check) exitCode = %d, want %d", exitCode, exitCodeRuntimeError)
+	}
 }
 
 func TestInfoFlagAndExitError(t *testing.T) {
@@ -271,7 +294,10 @@ func TestIntegrationScopePaths(t *testing.T) {
 
 	t.Run("closure succeeds", func(t *testing.T) {
 		var gotTargets []string
-		integrationClosureFunc = func(_ context.Context, _ string, targets []string, _, _ string) ([]string, []string, string, error) {
+		integrationClosureFunc = func(ctx context.Context, _ string, targets []string, _, _ string) ([]string, []string, string, error) {
+			if ctx == nil {
+				t.Error("integrationClosureFunc received nil context")
+			}
 			gotTargets = targets
 			return []string{"m/a", "m/app"}, []string{"/m/a", "/m/app"}, "m/a,m/b", nil
 		}
@@ -292,7 +318,10 @@ func TestIntegrationScopePaths(t *testing.T) {
 		integrationClosureFunc = func(context.Context, string, []string, string, string) ([]string, []string, string, error) {
 			return nil, nil, "", errors.New("closure boom")
 		}
-		resolvePackagesFunc = func(context.Context, string, []string, string) ([]discover.Package, error) {
+		resolvePackagesFunc = func(ctx context.Context, _ string, _ []string, _ string) ([]discover.Package, error) {
+			if ctx == nil {
+				t.Error("resolvePackagesFunc received nil context")
+			}
 			return []discover.Package{{ImportPath: "m/all", Dir: "/m/all"}}, nil
 		}
 		var errBuf bytes.Buffer
@@ -690,6 +719,25 @@ func TestMainRunOrchestrationCachedAndEndPaths(t *testing.T) {
 	}
 	if !strings.Contains(h.outBuf.String(), "Cache:") {
 		t.Errorf("expected applyCache hit info in stdout, got %q", h.outBuf.String())
+	}
+
+	// Integration run forwards non-nil ctx into resolveCoverageScope (kills CONTEXT_NIL on main.go).
+	h.reset()
+	origClosure := integrationClosureFunc
+	t.Cleanup(func() { integrationClosureFunc = origClosure })
+	closureCtxSeen := false
+	integrationClosureFunc = func(ctx context.Context, _ string, targets []string, _, _ string) ([]string, []string, string, error) {
+		if ctx == nil {
+			t.Error("integrationClosureFunc received nil context from run()")
+		}
+		closureCtxSeen = true
+		return targets, []string{h.dir}, strings.Join(targets, ","), nil
+	}
+	if err := run(context.Background(), h.baseArgs("--integration")); err != nil {
+		t.Errorf("integration run err = %v", err)
+	}
+	if !closureCtxSeen {
+		t.Error("expected integrationClosureFunc to be called under --integration")
 	}
 
 	// checkThresholds failure path (--threshold-mcover=100 on 0% covered)

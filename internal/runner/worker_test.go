@@ -955,6 +955,13 @@ func TestClassifyTestOutcome(t *testing.T) {
 		// the host failure it is.
 		{"runtime fatal error is not vetoed as a panic", anyErr, false, nil,
 			"fatal error: out of memory\n\ngoroutine 1 [running]:\n", mutator.StatusInfraError},
+		// Concurrency mutations (GOROUTINE_REMOVE, DEFER_REMOVE, SELECT_*_REMOVE)
+		// can trigger Go runtime deadlock or mutex-unlock fatal aborts; those are
+		// genuine test kills, never host infrastructure errors.
+		{"all goroutines asleep deadlock => killed", anyErr, false, nil,
+			"fatal error: all goroutines are asleep - deadlock!\n\ngoroutine 1 [chan receive]:\n", mutator.StatusKilled},
+		{"sync unlock of unlocked mutex => killed", anyErr, false, nil,
+			"fatal error: sync: unlock of unlocked mutex\n\ngoroutine 1 [running]:\n", mutator.StatusKilled},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

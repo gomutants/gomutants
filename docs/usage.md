@@ -308,7 +308,7 @@ RETURN_TRUE                 Force a boolean return true           return x > 0 -
 RETURN_ZERO                 Return the zero value instead         return count -> return 0
 ```
 
-### Mutator catalog (28 total)
+### Mutator catalog (34 total)
 
 **Token-level (17):**
 
@@ -360,6 +360,22 @@ Each return slot is claimed by at most one mutator based on the declared signatu
 | `RETURN_FALSE` | Force a boolean return false | `return x > 0` -> `return false` |
 
 Tip: `RETURN_ZERO` on bare formatting helpers (`return fmt.Sprintf(...)`) can be dropped with `--exclude-calls 'fmt.Sprintf'` rather than asserting exact wording.
+
+**Go-idiomatic (6):**
+
+| Type | Description | Example |
+|---|---|---|
+| `GOROUTINE_REMOVE` | Drop `go` keyword to run synchronously | `go f()` -> `f()` |
+| `DEFER_REMOVE` | Drop `defer` keyword to run immediately | `defer f()` -> `f()` |
+| `SELECT_CASE_REMOVE` | Remove a `select` case clause | `select { case <-a: f(); case <-b: g() }` -> `select { case <-b: g() }` |
+| `SELECT_DEFAULT_REMOVE` | Remove the `select` default clause | `select { case <-a: f(); default: g() }` -> `select { case <-a: f() }` |
+| `CONTEXT_NIL` | Replace `context.Context` argument with `nil` | `f(ctx)` -> `f(nil)`, `f(context.Background())` -> `f(nil)` |
+| `ERROR_GUARD` | Force an error nil-check constant | `if err != nil` -> `if false`, `if err == nil` -> `if true` |
+
+Notes:
+- `DEFER_REMOVE` skips zero-argument `.Unlock()` and `.RUnlock()` calls (e.g. `defer mu.Unlock()`), whose eager execution is unobservable in non-racy unit tests.
+- `SELECT_CASE_REMOVE` and `SELECT_DEFAULT_REMOVE` skip single-clause `select` statements so they never produce an unconditional `select {}` deadlock.
+- `CONTEXT_NIL` and `ERROR_GUARD` use single-file lexical scope tracking (handling aliased `"context"` imports and shadowed variables/types) without full-module type loading.
 
 ### Mutant statuses
 

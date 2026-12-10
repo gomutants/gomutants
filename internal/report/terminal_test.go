@@ -888,6 +888,13 @@ func TestStartHeartbeatSecondCallIsNoOp(t *testing.T) {
 	if term.hbStop != firstStop {
 		t.Error("second StartHeartbeat reassigned hbStop — would orphan first goroutine")
 	}
+	// hbDone must stay open while the heartbeat goroutine is running
+	// (kills DEFER_REMOVE on `defer close(done)` in heartbeatLoop).
+	select {
+	case <-term.hbDone:
+		t.Fatal("hbDone closed before StopHeartbeat was called")
+	case <-time.After(15 * time.Millisecond):
+	}
 	term.StopHeartbeat()
 }
 

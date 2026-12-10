@@ -28,6 +28,8 @@ func FuzzMutatorsKeepSourceParseable(f *testing.F) {
 		"package p\nfunc f() (float64, bool, string) { return 1.5e2, true, \"s\" }\n",
 		"package p\nconst c = 0x1F + 0o7 + 0b1 + 1_000 + 'a'\n",
 		"package p\nfunc f[T ~int | ~uint](x T) T { return -x }\n",
+		"package p\nimport \"context\"\nfunc f(ctx context.Context, ch chan int, fn func(context.Context) error) error { defer func() {}(); go fn(ctx); select { case <-ch: ; default: }; if err := fn(context.Background()); err != nil { return err }; return nil }\n",
+		"package p\nfunc f(a, b chan int) { select{case<-a:f(a,b);case<-b:f(a,b)/*c*/;default:f(a,b);} }\n",
 	} {
 		f.Add([]byte(src))
 	}

@@ -72,6 +72,12 @@ const (
 	ReturnZero               MutationType = "RETURN_ZERO"
 	ReturnTrue               MutationType = "RETURN_TRUE"
 	ReturnFalse              MutationType = "RETURN_FALSE"
+	GoroutineRemove          MutationType = "GOROUTINE_REMOVE"
+	DeferRemove              MutationType = "DEFER_REMOVE"
+	SelectCaseRemove         MutationType = "SELECT_CASE_REMOVE"
+	SelectDefaultRemove      MutationType = "SELECT_DEFAULT_REMOVE"
+	ContextNil               MutationType = "CONTEXT_NIL"
+	ErrorGuard               MutationType = "ERROR_GUARD"
 )
 
 type MutantCandidate struct {

@@ -1,0 +1,66 @@
+package mutator
+
+import (
+	"go/ast"
+	"go/token"
+)
+
+var singleContextCtors = map[string]bool{
+	"Background":    true,
+	"TODO":          true,
+	"WithValue":     true,
+	"WithoutCancel": true,
+}
+
+var pairContextCtors = map[string]bool{
+	"WithCancel":        true,
+	"WithCancelCause":   true,
+	"WithDeadline":      true,
+	"WithDeadlineCause": true,
+	"WithTimeout":       true,
+	"WithTimeoutCause":  true,
+}
+
+type contextNil struct{}
+
+func (m *contextNil) Type() MutationType { return ContextNil }
+
+// Discover replaces context.Context call arguments (scoped variables or direct
+// context constructor calls) with nil.
+func (m *contextNil) Discover(fset *token.FileSet, file *ast.File, src []byte) []MutantCandidate {
+	ctxPkg := contextImportName(file)
+	var out []MutantCandidate
+	inspectScoped(file, ctxPkg, nil, func(n ast.Node, s *varScope) {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return
+		}
+		for _, arg := range call.Args {
+			if isContextExpr(arg, s, ctxPkg) {
+				out = append(out, spanCandidate(fset, src, ContextNil, arg.Pos(), arg.End(), "nil"))
+			}
+		}
+	})
+	return out
+}
+
+func isContextExpr(expr ast.Expr, s *varScope, ctxPkg string) bool {
+	if isContextCall(expr, ctxPkg, singleContextCtors) {
+		return true
+	}
+	id, ok := ast.Unparen(expr).(*ast.Ident)
+	return ok && s.lookup(id.Name) == varContext
+}
+
+func isContextCall(expr ast.Expr, ctxPkg string, ctors map[string]bool) bool {
+	call, ok := ast.Unparen(expr).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == ctxPkg && ctors[sel.Sel.Name]
+}
