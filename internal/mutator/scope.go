@@ -51,15 +51,7 @@ type scopeFrame struct {
 // while subsequent statements (and if-conditions) see the new bindings.
 func inspectScoped(file *ast.File, ctxPkg string, declared map[string]ast.Expr, visit func(ast.Node, *varScope)) {
 	cur := &varScope{}
-	// Seed package-level vars up front because package-scope declarations are
-	// visible in any order.
-	for _, decl := range file.Decls {
-		if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
-			for _, spec := range gd.Specs {
-				bindValueSpec(cur, spec.(*ast.ValueSpec), ctxPkg, declared)
-			}
-		}
-	}
+	seedPackageVars(cur, file, ctxPkg, declared)
 
 	var stack []scopeFrame
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -67,35 +59,55 @@ func inspectScoped(file *ast.File, ctxPkg string, declared map[string]ast.Expr, 
 			top := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
 			cur = top.scope
-			switch node := top.node.(type) {
-			case *ast.ValueSpec:
-				bindValueSpec(cur, node, ctxPkg, declared)
-			case *ast.AssignStmt:
-				if node.Tok == token.DEFINE {
-					bindShortDecl(cur, node, ctxPkg)
-				}
-			}
+			bindOnExit(cur, top.node, ctxPkg, declared)
 		} else {
 			stack = append(stack, scopeFrame{scope: cur, node: n})
 			if opensScope(n) {
 				cur = &varScope{parent: cur}
 			}
-			switch node := n.(type) {
-			case *ast.FuncDecl:
-				bindFields(cur, node.Recv, ctxPkg, declared)
-				bindFuncType(cur, node.Type, ctxPkg, declared)
-			case *ast.FuncLit:
-				bindFuncType(cur, node.Type, ctxPkg, declared)
-			case *ast.RangeStmt:
-				if node.Tok == token.DEFINE {
-					bindIdentExpr(cur, node.Key, varUnknown)
-					bindIdentExpr(cur, node.Value, varUnknown)
-				}
-			}
+			bindOnEnter(cur, n, ctxPkg, declared)
 			visit(n, cur)
 		}
 		return true
 	})
+}
+
+// seedPackageVars binds package-level var declarations up front because they
+// are visible across the file in any order.
+func seedPackageVars(cur *varScope, file *ast.File, ctxPkg string, declared map[string]ast.Expr) {
+	for _, decl := range file.Decls {
+		if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+			for _, spec := range gd.Specs {
+				bindValueSpec(cur, spec.(*ast.ValueSpec), ctxPkg, declared)
+			}
+		}
+	}
+}
+
+func bindOnEnter(s *varScope, n ast.Node, ctxPkg string, declared map[string]ast.Expr) {
+	switch node := n.(type) {
+	case *ast.FuncDecl:
+		bindFields(s, node.Recv, ctxPkg, declared)
+		bindFuncType(s, node.Type, ctxPkg, declared)
+	case *ast.FuncLit:
+		bindFuncType(s, node.Type, ctxPkg, declared)
+	case *ast.RangeStmt:
+		if node.Tok == token.DEFINE {
+			bindIdentExpr(s, node.Key, varUnknown)
+			bindIdentExpr(s, node.Value, varUnknown)
+		}
+	}
+}
+
+func bindOnExit(s *varScope, n ast.Node, ctxPkg string, declared map[string]ast.Expr) {
+	switch node := n.(type) {
+	case *ast.ValueSpec:
+		bindValueSpec(s, node, ctxPkg, declared)
+	case *ast.AssignStmt:
+		if node.Tok == token.DEFINE {
+			bindShortDecl(s, node, ctxPkg)
+		}
+	}
 }
 
 func opensScope(n ast.Node) bool {
