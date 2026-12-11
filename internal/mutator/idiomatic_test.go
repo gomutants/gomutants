@@ -167,15 +167,18 @@ func f(a chan int) {
 `
 	caseCs := assertReplacements(t, mutator.SelectCaseRemove, src, []replacementCase{{"case <-a:", ""}})
 	defCs := assertReplacements(t, mutator.SelectDefaultRemove, src, []replacementCase{{"default:", ""}})
-	// Empty clauses have no body coverage block; both fall back to the `select` line (line 4).
-	if caseCs[0].Pos.Line != 4 || defCs[0].Pos.Line != 4 {
-		t.Errorf("empty-clause lines = (%d, %d), want (4, 4)", caseCs[0].Pos.Line, defCs[0].Pos.Line)
+	// Empty clauses get a zero-width cmd/cover block at Colon+1.
+	if caseCs[0].Pos.Line != 5 || caseCs[0].Pos.Column != 11 {
+		t.Errorf("empty case pos = %d:%d, want 5:11", caseCs[0].Pos.Line, caseCs[0].Pos.Column)
+	}
+	if defCs[0].Pos.Line != 6 || defCs[0].Pos.Column != 10 {
+		t.Errorf("empty default pos = %d:%d, want 6:10", defCs[0].Pos.Line, defCs[0].Pos.Column)
 	}
 	applyAllAndParse(t, mutator.SelectCaseRemove, src)
 	applyAllAndParse(t, mutator.SelectDefaultRemove, src)
 }
 
-func TestSelectLeadingEmptyStmtSkipsToBodyLine(t *testing.T) {
+func TestSelectExplicitSemicolonUsesFirstBodyStmt(t *testing.T) {
 	src := `package p
 
 func f(a chan int, g func()) {
@@ -191,14 +194,14 @@ func f(a chan int, g func()) {
 	caseCs := assertReplacements(t, mutator.SelectCaseRemove, src, []replacementCase{
 		{"case <-a:\n\t\t;\n\t\tg()", ""},
 	})
-	if caseCs[0].Pos.Line != 7 {
-		t.Errorf("SELECT_CASE_REMOVE line = %d, want 7 (first non-empty body stmt)", caseCs[0].Pos.Line)
+	if caseCs[0].Pos.Line != 6 || caseCs[0].Pos.Column != 3 {
+		t.Errorf("SELECT_CASE_REMOVE pos = %d:%d, want 6:3 (first body stmt semicolon)", caseCs[0].Pos.Line, caseCs[0].Pos.Column)
 	}
 	defCs := assertReplacements(t, mutator.SelectDefaultRemove, src, []replacementCase{
 		{"default:\n\t\t;", ""},
 	})
-	if defCs[0].Pos.Line != 4 {
-		t.Errorf("SELECT_DEFAULT_REMOVE line = %d, want 4 (select line for empty-only body)", defCs[0].Pos.Line)
+	if defCs[0].Pos.Line != 9 || defCs[0].Pos.Column != 3 {
+		t.Errorf("SELECT_DEFAULT_REMOVE pos = %d:%d, want 9:3 (explicit semicolon stmt)", defCs[0].Pos.Line, defCs[0].Pos.Column)
 	}
 	applyAllAndParse(t, mutator.SelectCaseRemove, src)
 	applyAllAndParse(t, mutator.SelectDefaultRemove, src)

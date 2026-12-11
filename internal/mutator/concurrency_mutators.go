@@ -115,7 +115,7 @@ func appendSelectClauses(
 		}
 		start := fset.Position(cc.Pos())
 		end := clauseEnd(src, fset.Position(cc.End()).Offset, rbrace)
-		pos := fset.Position(clauseReportPos(sel, cc))
+		pos := fset.Position(clauseReportPos(cc))
 		out = append(out, MutantCandidate{
 			Type:        typ,
 			Pos:         Position{Filename: pos.Filename, Line: pos.Line, Column: pos.Column, Offset: pos.Offset},
@@ -183,19 +183,17 @@ func orphansLabel(cc *ast.CommClause, funcRefs map[string]int) bool {
 	return false
 }
 
-// clauseReportPos returns a position inside a Go coverage block for cc:
-// the first non-empty body statement when present (matching cmd/cover's
-// per-clause block), or the enclosing `select` keyword for empty clauses
-// (which have no clause body block of their own). Reporting on cc.Pos()
-// instead would sit outside every coverage block, misclassifying uncovered
-// clauses as covered and bypassing per-test routing.
-func clauseReportPos(sel *ast.SelectStmt, cc *ast.CommClause) token.Pos {
-	for _, s := range cc.Body {
-		if _, empty := s.(*ast.EmptyStmt); !empty {
-			return s.Pos()
-		}
+// clauseReportPos returns a position inside cmd/cover's coverage block for cc:
+// the first body statement when present (including explicit empty statements,
+// which cmd/cover instruments at the semicolon), or cc.Colon+1 for empty
+// clauses (which cmd/cover instruments with a zero-width block at Colon+1).
+// Reporting on cc.Pos() instead would sit outside every coverage block,
+// misclassifying uncovered clauses as covered and bypassing per-test routing.
+func clauseReportPos(cc *ast.CommClause) token.Pos {
+	if len(cc.Body) > 0 {
+		return cc.Body[0].Pos()
 	}
-	return sel.Select
+	return cc.Colon + 1
 }
 
 // clauseEnd returns end advanced past an explicit `;` terminating a select

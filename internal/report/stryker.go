@@ -110,7 +110,14 @@ func buildStrykerReport(mutants []mutator.Mutant, projectDir, frameworkVersion s
 			indexCache[m.File] = idx
 		}
 
+		// Prefer StartOffset over m.Line/m.Col so mutators whose coverage
+		// position differs from the edited span (e.g. SELECT_*_REMOVE) report
+		// the exact replaced source range. Fall back to m.Line/m.Col when
+		// StartOffset is zero-valued.
 		startLine, startCol := m.Line, m.Col
+		if m.StartOffset != 0 {
+			startLine, startCol = idx.lineCol(m.StartOffset)
+		}
 		endLine, endCol := idx.lineCol(m.EndOffset)
 		// Some mutators don't populate EndOffset (zero-valued) and a stale
 		// offset can resolve before start; in either case fall back to the
