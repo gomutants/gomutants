@@ -3,6 +3,8 @@ package report
 import (
 	"encoding/json"
 	"errors"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"slices"
@@ -485,5 +487,75 @@ func TestWriteStryker_UsesStableID(t *testing.T) {
 	}
 	if got.ID == "7" {
 		t.Errorf("ID fell back to the sequential Mutant.ID")
+	}
+}
+
+func TestWriteStryker_UsesStartOffsetForSelectClauses(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "sel.go")
+	const src = `package p
+
+func example(a, b <-chan int) int {
+	var n int
+	select {
+	case <-a:
+	case v := <-b:
+		n = v
+	default:
+	}
+	return n
+}
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, srcPath, src, 0)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	reg := mutator.NewRegistry()
+	var mutants []mutator.Mutant
+	for _, m := range reg.EnabledMutators([]string{"SELECT_CASE_REMOVE", "SELECT_DEFAULT_REMOVE"}, nil) {
+		for _, c := range m.Discover(fset, file, []byte(src)) {
+			mutants = append(mutants, mutator.Mutant{
+				ID:          len(mutants) + 1,
+				StableID:    string(c.Type),
+				Type:        c.Type,
+				File:        srcPath,
+				RelFile:     "sel.go",
+				Line:        c.Pos.Line,
+				Col:         c.Pos.Column,
+				Original:    c.Original,
+				Replacement: c.Replacement,
+				StartOffset: c.StartOffset,
+				EndOffset:   c.EndOffset,
+				Status:      mutator.StatusKilled,
+			})
+		}
+	}
+
+	data, err := EncodeStryker(mutants, dir, "0.1.0")
+	if err != nil {
+		t.Fatalf("EncodeStryker: %v", err)
+	}
+	var got strykerReport
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	gotMutants := got.Files["sel.go"].Mutants
+	want := []strykerLocation{
+		{Start: strykerPosition{Line: 6, Column: 2}, End: strykerPosition{Line: 6, Column: 11}}, // case <-a:
+		{Start: strykerPosition{Line: 7, Column: 2}, End: strykerPosition{Line: 8, Column: 8}},  // case v := <-b:\n\t\tn = v
+		{Start: strykerPosition{Line: 9, Column: 2}, End: strykerPosition{Line: 9, Column: 10}}, // default:
+	}
+	if len(gotMutants) != len(want) {
+		t.Fatalf("got %d mutants, want %d", len(gotMutants), len(want))
+	}
+	for i, w := range want {
+		if gotMutants[i].Location != w {
+			t.Errorf("mutant %d (%s): location = %+v, want %+v", i, gotMutants[i].MutatorName, gotMutants[i].Location, w)
+		}
 	}
 }

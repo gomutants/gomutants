@@ -162,7 +162,10 @@ func TestPipelineResolvePackagesAndCoverageScope(t *testing.T) {
 	if !slices.Equal(mr.coveragePatterns, []string{"./pkg"}) || !slices.Equal(mr.rDirs, []string{"/a"}) || mr.coverPkgEff != "./..." {
 		t.Errorf("non-integration scope = (%v, %v, %q)", mr.coveragePatterns, mr.rDirs, mr.coverPkgEff)
 	}
-	integrationClosureFunc = func(context.Context, string, []string, string, string) ([]string, []string, string, error) {
+	integrationClosureFunc = func(ctx context.Context, _ string, _ []string, _, _ string) ([]string, []string, string, error) {
+		if ctx == nil {
+			t.Error("integrationClosureFunc received nil context")
+		}
 		return []string{"m/app"}, []string{"/app"}, "m/lib", nil
 	}
 	mr.cfg.Integration = true
@@ -1082,10 +1085,16 @@ func TestPipelineRunMutantsTTYAndDefaultTCE(t *testing.T) {
 		// Wait briefly so the heartbeat paints its immediate 0s frame; no onResult so
 		// StopHeartbeat at line 705 (not OnResult) is what clears the heartbeat line.
 		time.Sleep(15 * time.Millisecond)
+		if strings.Contains(ttyOut.String(), "\r\033[K") {
+			t.Errorf("heartbeat was stopped before pool ran (DEFER_REMOVE): %q", ttyOut.String())
+		}
 		mutants[0].Status = mutator.StatusLived
 		_ = onResult
 	}
-	runTCEFunc = func(_ context.Context, _ tceRunConfig, mutants []mutator.Mutant, onResult func(mutator.Mutant)) int {
+	runTCEFunc = func(ctx context.Context, _ tceRunConfig, mutants []mutator.Mutant, onResult func(mutator.Mutant)) int {
+		if ctx == nil {
+			t.Error("runTCEFunc received nil context")
+		}
 		mutants[0].Status = mutator.StatusEquivalent
 		onResult(mutants[0])
 		return 1

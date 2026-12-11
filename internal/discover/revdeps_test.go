@@ -171,20 +171,22 @@ func TestDirsFor(t *testing.T) {
 // stubResolvePackages swaps resolvePackagesFn for the duration of a test,
 // capturing the arguments it was called with and returning canned packages.
 func stubResolvePackages(t *testing.T, pkgs []Package, retErr error) *struct {
+	ctx      context.Context
 	dir      string
 	patterns []string
 	tags     string
 } {
 	t.Helper()
 	captured := &struct {
+		ctx      context.Context
 		dir      string
 		patterns []string
 		tags     string
 	}{}
 	orig := resolvePackagesFn
 	t.Cleanup(func() { resolvePackagesFn = orig })
-	resolvePackagesFn = func(_ context.Context, dir string, patterns []string, tags string) ([]Package, error) {
-		captured.dir, captured.patterns, captured.tags = dir, patterns, tags
+	resolvePackagesFn = func(ctx context.Context, dir string, patterns []string, tags string) ([]Package, error) {
+		captured.ctx, captured.dir, captured.patterns, captured.tags = ctx, dir, patterns, tags
 		return pkgs, retErr
 	}
 	return captured
@@ -227,6 +229,9 @@ func TestIntegrationClosure(t *testing.T) {
 	// The closure must enumerate the whole module and forward the tags.
 	if !reflect.DeepEqual(captured.patterns, []string{"testmod/..."}) {
 		t.Errorf("go list patterns = %v, want [testmod/...]", captured.patterns)
+	}
+	if captured.ctx == nil {
+		t.Error("IntegrationClosure forwarded nil context to ResolvePackages")
 	}
 	if captured.dir != "/m" || captured.tags != "tag1" {
 		t.Errorf("go list dir/tags = %q/%q, want /m/tag1", captured.dir, captured.tags)

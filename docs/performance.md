@@ -85,7 +85,7 @@ See [`benchmarks/results.md`](../benchmarks/results.md) for all 147 measurements
 
 A broader cold + warm-cache study measured `gomutants v0.2.2` against `gremlins v0.6.0` across six targets (10 workers, `GOTOOLCHAIN=go1.25.7` unless noted, `--cache=off` for cold rows).
 
-> **Note:** At `v0.2.2`, gomutants had 16 default operators (now 28) and re-ran `go test -coverprofile` on every warm run. Coverage-profile memoization has since been implemented (see [`how-it-works.md`](how-it-works.md#incremental-cache)), making unchanged warm reruns faster than the `v0.2.2` numbers below.
+> **Note:** At `v0.2.2`, gomutants had 16 default operators (now 34) and re-ran `go test -coverprofile` on every warm run. Coverage-profile memoization has since been implemented (see [`how-it-works.md`](how-it-works.md#incremental-cache)), making unchanged warm reruns faster than the `v0.2.2` numbers below.
 
 ### Cold Engine Comparison (Matched 5 Operators)
 

@@ -78,6 +78,12 @@ func NewRegistry() *Registry {
 		register(&returnValue{typ: ReturnZero, owns: ownsOther, replacement: zeroValueExpr}, "Return the zero value instead", "return count -> return 0"),
 		register(&returnValue{typ: ReturnTrue, owns: ownsBool, replacement: fixed("true")}, "Force a boolean return true", "return x > 0 -> return true"),
 		register(&returnValue{typ: ReturnFalse, owns: ownsBool, replacement: fixed("false")}, "Force a boolean return false", "return x > 0 -> return false"),
+		register(dropKeyword(GoroutineRemove, goKeyword), "Drop go keyword to run synchronously", "go f() -> f()"),
+		register(dropKeyword(DeferRemove, deferKeyword), "Drop defer keyword to run immediately", "defer f() -> f()"),
+		register(selectClauseRemove(SelectCaseRemove, false), "Remove a select case clause", "select { case <-a: f(); case <-b: g() } -> select { case <-b: g() }"),
+		register(selectClauseRemove(SelectDefaultRemove, true), "Remove the select default clause", "select { case <-a: f(); default: g() } -> select { case <-a: f() }"),
+		register(&contextNil{}, "Replace context argument with nil", "f(ctx) -> f(nil)"),
+		register(&errorGuard{}, "Force an error nil-check constant", "if err == nil -> if true, if err != nil { ... } else -> if false"),
 	}
 	return newRegistry(registrations)
 }

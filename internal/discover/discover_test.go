@@ -1174,6 +1174,87 @@ func TestFilterByCoverageMarksPositionInCount0Block(t *testing.T) {
 	}
 }
 
+func TestFilterByCoverageSelectClauses(t *testing.T) {
+	const src = `package p
+
+func partial(ch <-chan int) int {
+	select {
+	case v := <-ch:
+		return v
+	default:
+		return 0
+	}
+}
+
+func untested(ch <-chan int) int {
+	select {
+	case v := <-ch:
+		return v
+	default:
+		return 0
+	}
+}
+
+func emptyClauses(a, b <-chan int) int {
+	var n int
+	select {
+	case <-a:
+	case v := <-b:
+		n = v
+	default:
+	}
+	return n
+}
+`
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sel.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reg := mutator.NewRegistry()
+	res := Discover(
+		token.NewFileSet(),
+		[]Package{{Dir: dir, ImportPath: "mod/pkg", GoFiles: []string{"sel.go"}}},
+		reg.EnabledMutators([]string{"SELECT_CASE_REMOVE", "SELECT_DEFAULT_REMOVE"}, nil),
+		dir,
+		nil,
+	)
+	// Mirrors go test -coverprofile: non-empty clauses have blocks on their
+	// body lines (not on `case`/`default` keywords), while empty clauses get a
+	// zero-width block at Colon+1 on the header line.
+	profile := loadProfile(t, "mode: set\n"+
+		"mod/pkg/sel.go:4.2,4.9 1 1\n"+
+		"mod/pkg/sel.go:6.3,6.11 1 0\n"+
+		"mod/pkg/sel.go:8.3,8.11 1 1\n"+
+		"mod/pkg/sel.go:13.2,13.9 1 0\n"+
+		"mod/pkg/sel.go:15.3,15.11 1 0\n"+
+		"mod/pkg/sel.go:17.3,17.11 1 0\n"+
+		"mod/pkg/sel.go:22.2,23.9 2 1\n"+
+		"mod/pkg/sel.go:24.11,24.11 0 0\n"+
+		"mod/pkg/sel.go:26.3,26.8 1 1\n"+
+		"mod/pkg/sel.go:27.10,27.10 0 0\n"+
+		"mod/pkg/sel.go:29.2,29.10 1 1\n")
+
+	FilterByCoverage(res.Mutants, profile)
+
+	if len(res.Mutants) != 7 {
+		t.Fatalf("got %d select mutants, want 7", len(res.Mutants))
+	}
+	want := []mutator.MutantStatus{
+		mutator.StatusNotCovered, // partial case (line 6, count 0)
+		mutator.StatusPending,    // partial default (line 8, count 1)
+		mutator.StatusNotCovered, // untested case (line 15, count 0)
+		mutator.StatusNotCovered, // untested default (line 17, count 0)
+		mutator.StatusNotCovered, // empty case (line 24 col 11, count 0)
+		mutator.StatusPending,    // covered case (line 26, count 1)
+		mutator.StatusNotCovered, // empty default (line 27 col 10, count 0)
+	}
+	for i, w := range want {
+		if res.Mutants[i].Status != w {
+			t.Errorf("mutant %d (%s line %d col %d): status=%v, want %v", i, res.Mutants[i].Type, res.Mutants[i].Line, res.Mutants[i].Col, res.Mutants[i].Status, w)
+		}
+	}
+}
+
 func loadProfile(t *testing.T, content string) *coverage.Profile {
 	t.Helper()
 	dir := t.TempDir()

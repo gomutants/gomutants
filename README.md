@@ -37,7 +37,7 @@ The targeted rerun bypasses the cached verdict, runs only the covering tests, an
 - **Run only relevant tests:** Per-test coverage routing targets covering tests per mutant; `--integration` extends routing across importing packages.
 - **Verify one fix directly:** Stable mutant IDs (`file:func:TYPE#n`) and unique prefixes let you retest a single survivor with `--run-mutant-id`.
 - **Keep completed work:** Package-scoped content-addressed cache tracks sources, local deps, `//go:embed` inputs, and tests, with mid-run checkpoints so interrupted runs resume cleanly.
-- **28 mutators + sensible defaults:** 17 token-level, 7 block-level, and 4 return-value mutators (`gomutants --list-mutators`), stdlib logging excluded automatically via `--exclude-calls`, adaptive per-mutant timeouts, and process-group memory caps.
+- **34 mutators + sensible defaults:** 17 token-level, 7 block-level, 4 return-value, and 6 Go-idiomatic mutators (`gomutants --list-mutators`), stdlib logging excluded automatically via `--exclude-calls`, adaptive per-mutant timeouts, and process-group memory caps.
 - **Conservative outcomes:** Compile errors (`NOT VIABLE`), host/OOM faults (`INFRA ERROR`), and opt-in compiler-proven equivalent mutants (`--detect-equivalent`) never inflate efficacy or poison the cache.
 - **Actionable reports:** Terminal diffs, gremlins-compatible JSON, Stryker v2 JSON, self-contained HTML (`--html-output`), GitHub PR annotations, and a [Claude Code plugin](plugin/README.md).
 
@@ -124,7 +124,7 @@ gomutants --threshold-efficacy 80 -q ./...              # CI gate (exit 10 below
 gomutants --html-output mutation-report.html ./...      # self-contained HTML report
 gomutants --stryker-output stryker-report.json ./...    # Stryker Dashboard / elements v2 JSON
 gomutants --dry-run ./...                               # list mutants without running tests
-gomutants --list-mutators                               # inspect all 28 registered mutators
+gomutants --list-mutators                               # inspect all 34 registered mutators
 gomutants --exclude-files 'vendor/,_gen\.go$' ./...     # skip generated / vendored files
 gomutants --exclude-calls '*.Debug,*.Infof' ./...       # extend stdlib-logging exclusions
 gomutants --changed-since main --test-flags '-short' ./... # faster pre-push on property suites
@@ -140,7 +140,7 @@ gomutants focuses on the end-to-end development loop with predictable memory and
 
 | Tool | Mutators | Isolation | Parallelism | Test Selection | Diff Scope¹ | Single Mutant | Persistent Cache | Timeout Policy | Memory Cap | Extras |
 |---|---:|---|---|---|---|---|---|---|---|---|
-| **gomutants** | 28 | `-overlay` | workers (`NumCPU`) | per-test (default) + `--integration` | lines (`--changed-since`) | yes (+ cache) | pkg-sound (+ deps/embed, cov, checkpoints) | adaptive per-test | 2 GiB proc-group (default, Unix) | TCE, Stryker/HTML, GitHub annot., Claude plugin |
+| **gomutants** | 34 | `-overlay` | workers (`NumCPU`) | per-test (default) + `--integration` | lines (`--changed-since`) | yes (+ cache) | pkg-sound (+ deps/embed, cov, checkpoints) | adaptive per-test | 2 GiB proc-group (default, Unix) | TCE, Stryker/HTML, GitHub annot., Claude plugin |
 | [Mutago 2.10.46](https://github.com/quality-gates/mutago) | 33 | `-overlay` | workers (`NumCPU`) | opt-in (`--per-test`) | lines (`--git-diff-lines`) | `--run-mutant-id` | no | fixed 10s / opt-in suite coef | no | `--baseline`, agentic JSON, GitLab/HTML |
 | [Gremlins 0.8.0](https://github.com/go-gremlins/gremlins) | 5 (10) | `-overlay` | workers (`NumCPU`) | opt-in (`--test-selection`) | lines (`--diff`) | `--mutant` | no (cov/map only) | pkg coef + min/max | opt-in (Unix) | `--cross-package`, `//nomutant` |
 | [Gooze 1.8.0](https://github.com/gooze-dev/gooze) | 9 (12) | `-overlay` / `deep-copy` | opt-in (`-p`, def `1`) | full pkg (opt-in cov skip) | lines (`--diff`) | no | pkg-aware (+ interrupt resume) | fixed 120s (`--mutation-timeout`) | opt-in (Linux + disk) | sharding (`-s`), OCI, SARIF, `--arid`, TUI |
@@ -193,7 +193,7 @@ See [`benchmarks/results.md`](benchmarks/results.md), [`benchmarks/devloop-resul
 
 ## Documentation
 
-- [**Usage & Reference**](docs/usage.md) — all flags, 28 mutators, inline `// gomutants:disable*` directives, call-site exclusion, `--integration`, `--test-flags`, JSON schema & stable IDs, and report formats.
+- [**Usage & Reference**](docs/usage.md) — all flags, 34 mutators, inline `// gomutants:disable*` directives, call-site exclusion, `--integration`, `--test-flags`, JSON schema & stable IDs, and report formats.
 - [**How It Works**](docs/how-it-works.md) — pipeline phases, per-test routing & survivor re-checks, memory caps & `INFRA ERROR` classification, adaptive timeouts, cache invalidation, and TCE.
 - [**Configuration Reference**](.gomutants.yml.example) — every `.gomutants.yml` key with defaults and notes.
 - [**Performance & Benchmarks**](docs/performance.md) & [**Current Harness Results**](benchmarks/results.md) — cross-tool timings and methodology.

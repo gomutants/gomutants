@@ -392,9 +392,8 @@ func Load(path, goModule, toolVersion, buildTags, testFlags, goToolchain string)
 		GoToolchain:   goToolchain,
 	}
 	var c Cache
-	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, &c)
-	}
+	data, _ := os.ReadFile(path)
+	_ = json.Unmarshal(data, &c)
 	if c.SchemaVersion != SchemaVersion || c.GoModule != goModule || c.ToolVersion != toolVersion ||
 		c.BuildTags != buildTags || c.TestFlags != testFlags || c.GoToolchain != goToolchain {
 		return empty

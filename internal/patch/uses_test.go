@@ -190,6 +190,24 @@ func TestApplyMutantKeepsUses(t *testing.T) {
 			span: `strconv.Itoa(n)`, repl: `)`,
 			want: "package p\n\nimport \"strconv\"\n\nfunc L(n int) string { return ) }\n",
 		},
+		{
+			name: "error guard leaves if-init err unused",
+			src:  "package p\n\nimport \"errors\"\n\nfunc F(do func() error) error {\n\tif err := do(); err != nil { return errors.New(\"boom\") }\n\treturn nil\n}\n",
+			span: `err != nil`, repl: `false`,
+			want: "package p\n\nimport \"errors\"\n\nfunc F(do func() error) error {\n\tif err := do(); false { _ = err; return errors.New(\"boom\") }\n\treturn nil\n}\n",
+		},
+		{
+			name: "context nil leaves context import unused",
+			src:  "package p\n\nimport \"context\"\n\nfunc F(run func(any)) { run(context.Background()) }\n",
+			span: `context.Background()`, repl: `nil`,
+			want: "package p\n\nimport _ \"context\"\n\nfunc F(run func(any)) { run(nil) }\n",
+		},
+		{
+			name: "select default remove leaves import unused",
+			src:  "package p\n\nimport \"errors\"\n\nfunc F(ch chan int) error {\n\tselect {\n\tcase <-ch:\n\t\treturn nil\n\tdefault: return errors.New(\"empty\")\n\t}\n}\n",
+			span: `default: return errors.New("empty")`, repl: ``,
+			want: "package p\n\nimport _ \"errors\"\n\nfunc F(ch chan int) error {\n\tselect {\n\tcase <-ch:\n\t\treturn nil\n\t\n\t}\n}\n",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

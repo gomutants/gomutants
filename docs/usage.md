@@ -278,7 +278,7 @@ Patterns are anchored **globs** where `*` is the only wildcard (`log.Print` matc
 | `getLogger().Info(…)` | `_.Info` | `*.Info` (unnamed receiver) |
 | `println(…)` | `println` | `println` |
 
-- Suppresses the entire call expression — including `STATEMENT_REMOVE` on a bare `log.Printf(...)` and nested arguments.
+- Suppresses the entire call expression — including `STATEMENT_REMOVE` on a bare `log.Printf(...)`, `DEFER_REMOVE` / `GOROUTINE_REMOVE` on `defer` / `go` calls, and nested arguments.
 - `log.Fatal*`, `log.Panic*`, `slog.New`, `slog.SetDefault`, and `slog.With` are **not** excluded by default because they exit, panic, or mutate configuration.
 - Method-shaped globs like `*.Info` or `*.Error` are not defaults because they match domain methods and `err.Error()`.
 - Matching is purely syntactic (no type resolution): aliased imports match their alias, and a local variable named `log` matches `log.*`.
@@ -308,7 +308,7 @@ RETURN_TRUE                 Force a boolean return true           return x > 0 -
 RETURN_ZERO                 Return the zero value instead         return count -> return 0
 ```
 
-### Mutator catalog (28 total)
+### Mutator catalog (34 total)
 
 **Token-level (17):**
 
@@ -360,6 +360,24 @@ Each return slot is claimed by at most one mutator based on the declared signatu
 | `RETURN_FALSE` | Force a boolean return false | `return x > 0` -> `return false` |
 
 Tip: `RETURN_ZERO` on bare formatting helpers (`return fmt.Sprintf(...)`) can be dropped with `--exclude-calls 'fmt.Sprintf'` rather than asserting exact wording.
+
+**Go-idiomatic (6):**
+
+| Type | Description | Example |
+|---|---|---|
+| `GOROUTINE_REMOVE` | Drop `go` keyword to run synchronously | `go f()` -> `f()` |
+| `DEFER_REMOVE` | Drop `defer` keyword to run immediately | `defer f()` -> `f()` |
+| `SELECT_CASE_REMOVE` | Remove a `select` case clause | `select { case <-a: f(); case <-b: g() }` -> `select { case <-b: g() }` |
+| `SELECT_DEFAULT_REMOVE` | Remove the `select` default clause | `select { case <-a: f(); default: g() }` -> `select { case <-a: f() }` |
+| `CONTEXT_NIL` | Replace `context.Context` argument with `nil` | `f(ctx)` -> `f(nil)`, `f(context.Background())` -> `f(nil)` |
+| `ERROR_GUARD` | Force an error nil-check constant | `if err == nil` -> `if true`, `if err != nil { ... } else` -> `if false` |
+
+Notes:
+- `DEFER_REMOVE` skips zero-argument `.Unlock()` and `.RUnlock()` calls (including `defer func() { mu.Unlock() }()`), whose eager execution is unobservable in non-racy unit tests.
+- `SELECT_CASE_REMOVE` and `SELECT_DEFAULT_REMOVE` skip single-clause `select` statements (avoiding unconditional `select {}` deadlocks) and clauses holding the sole reference to an outer label (avoiding unused-label compile errors).
+- `CONTEXT_NIL` and `ERROR_GUARD` use single-file lexical scope tracking (handling aliased `"context"` imports and shadowed variables/types) without full-module type loading.
+- `CONTEXT_NIL` skips the parent argument of stdlib `context` functions (`WithCancel`, `WithTimeout`, `WithValue`, `WithoutCancel`, `AfterFunc`, `Cause`, etc.) that unconditionally panic on `nil`.
+- `ERROR_GUARD` skips bare `if err != nil { ... }` without an `else` branch (when the operand is not a call) because `BRANCH_IF` already produces an identical mutation; it still mutates `if err == nil`, `if err != nil { ... } else { ... }`, and `if x.Err() != nil`.
 
 ### Mutant statuses
 

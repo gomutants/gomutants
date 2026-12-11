@@ -214,16 +214,17 @@ func matchCallSpan(spans []callSpan, m mutator.Mutant) (string, bool) {
 }
 
 // buildCallSpans collects the disjoint spans of every matching call in one
-// file. A matched call's subtree is not descended into so nested calls stay
-// covered by the outermost matching call.
+// file, extending to the enclosing `defer` or `go` statement when the deferred
+// or spawned call itself matches. A matched subtree is not descended into so
+// nested calls stay covered by the outermost matching call.
 func buildCallSpans(fset *token.FileSet, pf *ParsedFile, ce *CallExcluder) []callSpan {
 	if pf == nil {
 		return nil
 	}
 	var spans []callSpan
 	ast.Inspect(pf.File, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
+		call := callExprOf(n)
+		if call == nil {
 			return true
 		}
 		selector := renderCallSelector(call.Fun)
@@ -231,13 +232,25 @@ func buildCallSpans(fset *token.FileSet, pf *ParsedFile, ce *CallExcluder) []cal
 			return true
 		}
 		spans = append(spans, callSpan{
-			start:    fset.Position(call.Pos()).Offset,
-			end:      fset.Position(call.End()).Offset,
+			start:    fset.Position(n.Pos()).Offset,
+			end:      fset.Position(n.End()).Offset,
 			selector: selector,
 		})
 		return false
 	})
 	return spans
+}
+
+func callExprOf(n ast.Node) *ast.CallExpr {
+	switch stmt := n.(type) {
+	case *ast.CallExpr:
+		return stmt
+	case *ast.DeferStmt:
+		return stmt.Call
+	case *ast.GoStmt:
+		return stmt.Call
+	}
+	return nil
 }
 
 // renderCallSelector renders a call's function expression as a dotted

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -3302,7 +3303,22 @@ func TestWriteReportsRecheckHint(t *testing.T) {
 // ttyBuffer captures output while reporting itself as a character device,
 // so report.NewTerminal draws the live progress bar as it would on a real
 // terminal.
-type ttyBuffer struct{ bytes.Buffer }
+type ttyBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *ttyBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *ttyBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func (*ttyBuffer) Stat() (os.FileInfo, error) { return charDeviceInfo{}, nil }
 

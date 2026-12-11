@@ -522,3 +522,36 @@ func TestGlobToRegexp(t *testing.T) {
 		}
 	}
 }
+
+func TestFilterByCallsSuppressesDeferAndGoStatements(t *testing.T) {
+	const src = `package p
+
+type span struct{}
+func (span) End() {}
+func wrap(func()) {}
+
+func f(s span) {
+	defer s.End()
+	go s.End()
+	defer wrap(s.End)
+	go wrap(s.End)
+}
+`
+	res, fset := discoverFixture(t, src)
+	kept, suppressed := FilterByCalls(fset, res.Mutants, res.Files, mustExcluder(t, "*.End"))
+	if len(suppressed) != 2 {
+		t.Fatalf("suppressed = %d, want 2 (defer s.End() and go s.End())", len(suppressed))
+	}
+	for _, s := range suppressed {
+		if s.Reason != "exclude-calls: s.End" {
+			t.Errorf("Reason = %q, want exclude-calls: s.End", s.Reason)
+		}
+		if s.Mutant.Type != mutator.DeferRemove && s.Mutant.Type != mutator.GoroutineRemove {
+			t.Errorf("unexpected suppressed type %s", s.Mutant.Type)
+		}
+	}
+	// Non-matching outer calls (defer wrap(...), go wrap(...)) must remain kept.
+	if len(kept) != 2 {
+		t.Fatalf("kept = %d, want 2 (defer wrap and go wrap)", len(kept))
+	}
+}

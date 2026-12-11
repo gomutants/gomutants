@@ -371,3 +371,41 @@ func TestIntegrationMutantsKeepUsesCompiling(t *testing.T) {
 		t.Errorf("no mutant %s in the report", id)
 	}
 }
+
+func TestIntegrationIdiomatic(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	outPath := filepath.Join(t.TempDir(), "report.json")
+	if err := run(context.Background(), []string{
+		"-w", "4", "--cache=off",
+		"--only", "GOROUTINE_REMOVE,DEFER_REMOVE,SELECT_CASE_REMOVE,SELECT_DEFAULT_REMOVE,CONTEXT_NIL,ERROR_GUARD",
+		"-o", outPath,
+		"./testdata/idiomatic/",
+	}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+
+	r := loadReport(t, outPath)
+	seen := make(map[string]string)
+	for _, f := range r.Files {
+		for _, m := range f.Mutations {
+			seen[m.Type] = m.Status
+			if m.Status != "KILLED" {
+				t.Errorf("%s (%s: %q -> %q) = %s, want KILLED", m.ID, m.Type, m.Original, m.Replacement, m.Status)
+			}
+		}
+	}
+	for _, typ := range []string{
+		"GOROUTINE_REMOVE",
+		"DEFER_REMOVE",
+		"SELECT_CASE_REMOVE",
+		"SELECT_DEFAULT_REMOVE",
+		"CONTEXT_NIL",
+		"ERROR_GUARD",
+	} {
+		if _, ok := seen[typ]; !ok {
+			t.Errorf("expected at least one %s mutant in report", typ)
+		}
+	}
+}

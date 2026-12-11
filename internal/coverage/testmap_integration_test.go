@@ -1249,6 +1249,11 @@ func TestRunGroupTimesOut(t *testing.T) {
 	if took := time.Since(start); took > 10*time.Second {
 		t.Errorf("runGroup took %s, want it cut off near its 300ms timeout", took)
 	}
+	// A passing group under a non-zero timeout must complete before cancel runs
+	// (kills DEFER_REMOVE on `defer cancel()` inside runGroup).
+	if got := runGroup(context.Background(), cp, []string{"TestBreak", "TestMin"}, 5*time.Second); got != groupPassed {
+		t.Errorf("runGroup with non-zero timeout = %v, want groupPassed", got)
+	}
 }
 
 // flagModule's TestMain refuses to run without the custom -need flag, and
