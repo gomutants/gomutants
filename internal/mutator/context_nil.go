@@ -21,12 +21,28 @@ var pairContextCtors = map[string]bool{
 	"WithTimeoutCause":  true,
 }
 
+// nilPanickingContextCalls lists stdlib context functions whose first argument
+// unconditionally panics when nil (inflating efficacy without testing behavior).
+var nilPanickingContextCalls = map[string]bool{
+	"AfterFunc":         true,
+	"Cause":             true,
+	"WithCancel":        true,
+	"WithCancelCause":   true,
+	"WithDeadline":      true,
+	"WithDeadlineCause": true,
+	"WithTimeout":       true,
+	"WithTimeoutCause":  true,
+	"WithValue":         true,
+	"WithoutCancel":     true,
+}
+
 type contextNil struct{}
 
 func (m *contextNil) Type() MutationType { return ContextNil }
 
 // Discover replaces context.Context call arguments (scoped variables or direct
-// context constructor calls) with nil.
+// context constructor calls) with nil, skipping the first argument of stdlib
+// context functions that unconditionally panic on a nil parent.
 func (m *contextNil) Discover(fset *token.FileSet, file *ast.File, src []byte) []MutantCandidate {
 	var out []MutantCandidate
 	if ctxPkg := contextImportName(file); ctxPkg != "" {
@@ -35,7 +51,11 @@ func (m *contextNil) Discover(fset *token.FileSet, file *ast.File, src []byte) [
 			if !ok {
 				return
 			}
-			for _, arg := range call.Args {
+			skipFirst := isContextCall(call, ctxPkg, nilPanickingContextCalls)
+			for i, arg := range call.Args {
+				if i == 0 && skipFirst {
+					continue
+				}
 				if isContextExpr(arg, s, ctxPkg) {
 					out = append(out, spanCandidate(fset, src, ContextNil, arg.Pos(), arg.End(), "nil"))
 				}

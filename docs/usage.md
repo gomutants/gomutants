@@ -373,9 +373,10 @@ Tip: `RETURN_ZERO` on bare formatting helpers (`return fmt.Sprintf(...)`) can be
 | `ERROR_GUARD` | Force an error nil-check constant | `if err == nil` -> `if true`, `if err != nil { ... } else` -> `if false` |
 
 Notes:
-- `DEFER_REMOVE` skips zero-argument `.Unlock()` and `.RUnlock()` calls (e.g. `defer mu.Unlock()`), whose eager execution is unobservable in non-racy unit tests.
-- `SELECT_CASE_REMOVE` and `SELECT_DEFAULT_REMOVE` skip single-clause `select` statements so they never produce an unconditional `select {}` deadlock.
+- `DEFER_REMOVE` skips zero-argument `.Unlock()` and `.RUnlock()` calls (including `defer func() { mu.Unlock() }()`), whose eager execution is unobservable in non-racy unit tests.
+- `SELECT_CASE_REMOVE` and `SELECT_DEFAULT_REMOVE` skip single-clause `select` statements (avoiding unconditional `select {}` deadlocks) and clauses holding the sole reference to an outer label (avoiding unused-label compile errors).
 - `CONTEXT_NIL` and `ERROR_GUARD` use single-file lexical scope tracking (handling aliased `"context"` imports and shadowed variables/types) without full-module type loading.
+- `CONTEXT_NIL` skips the parent argument of stdlib `context` functions (`WithCancel`, `WithTimeout`, `WithValue`, `WithoutCancel`, `AfterFunc`, `Cause`, etc.) that unconditionally panic on `nil`.
 - `ERROR_GUARD` skips bare `if err != nil { ... }` without an `else` branch (when the operand is not a call) because `BRANCH_IF` already produces an identical mutation; it still mutates `if err == nil`, `if err != nil { ... } else { ... }`, and `if x.Err() != nil`.
 
 ### Mutant statuses

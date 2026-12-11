@@ -77,12 +77,22 @@ body:
         - label: INVERT_LOGICAL
         - label: INVERT_LOOP_CTRL
         - label: REMOVE_SELF_ASSIGNMENTS
+        - label: REMOVE_LOGICAL_NOT
+        - label: ERRORF_WRAP
+        - label: INTEGER_INCREMENT / INTEGER_DECREMENT
+        - label: FLOAT_INCREMENT / FLOAT_DECREMENT
         - label: BRANCH_IF / BRANCH_ELSE / BRANCH_CASE
         - label: EXPRESSION_REMOVE
         - label: STATEMENT_REMOVE
+        - label: LOOP_CONDITION / RANGE_BREAK
         - label: RETURN_ERROR_NIL
         - label: RETURN_ZERO
         - label: RETURN_TRUE / RETURN_FALSE
+        - label: GOROUTINE_REMOVE
+        - label: DEFER_REMOVE
+        - label: SELECT_CASE_REMOVE / SELECT_DEFAULT_REMOVE
+        - label: CONTEXT_NIL
+        - label: ERROR_GUARD
 
   - type: checkboxes
     id: input-characteristics

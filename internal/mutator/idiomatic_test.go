@@ -65,11 +65,17 @@ func (*lock) Close()   {}
 type keyedLock struct{}
 func (*keyedLock) Unlock(int) {}
 
-func f(mu *lock, km *keyedLock, fn func()) {
+func f(mu *lock, km *keyedLock, ch chan int, fn func()) {
 	defer fn()
 	defer func() { fn() }()
 	defer mu.Unlock()
 	defer mu.RUnlock()
+	defer func() { mu.Unlock() }()
+	defer func() { mu.RUnlock() }()
+	defer func() {}()
+	defer func() { fn(); mu.Unlock() }()
+	defer func() { _ = mu }()
+	defer func() { <-ch }()
 	defer mu.Close()
 	defer km.Unlock(1)
 	defer Unlock()
@@ -84,9 +90,16 @@ func Unlock() {}
 		{"defer", ""},
 		{"defer", ""},
 		{"defer", ""},
+		{"defer", ""},
+		{"defer", ""},
+		{"defer", ""},
+		{"defer", ""},
 	})
-	if cs[0].Pos.Line != 12 || cs[1].Pos.Line != 13 || cs[2].Pos.Line != 16 || cs[3].Pos.Line != 17 || cs[4].Pos.Line != 18 {
-		t.Errorf("unexpected lines: %d, %d, %d, %d, %d", cs[0].Pos.Line, cs[1].Pos.Line, cs[2].Pos.Line, cs[3].Pos.Line, cs[4].Pos.Line)
+	wantLines := []int{12, 13, 18, 19, 20, 21, 22, 23, 24}
+	for i, want := range wantLines {
+		if cs[i].Pos.Line != want {
+			t.Errorf("cs[%d].Pos.Line = %d, want %d", i, cs[i].Pos.Line, want)
+		}
 	}
 	patched := applyAllAndParse(t, mutator.DeferRemove, src)
 	if !strings.Contains(patched[0], "\t fn()\n") {
@@ -250,6 +263,12 @@ func (s *svc) handle(ctx context.Context, n int, work func(context.Context)) (re
 	}
 	fn(ctx)
 
+	// Direct nil-panicking stdlib context calls skip arg 0 (parent),
+	// while non-first context arguments (e.g. WithValue value) still mutate.
+	_ = context.WithValue(ctx, "k", sub)
+	_ = context.AfterFunc(ctx, func() {})
+	_ = context.Cause(ctx)
+
 	// Already nil or non-context arguments must be skipped.
 	work(nil)
 	_ = pkgOther
@@ -265,17 +284,14 @@ func (s *svc) handle(ctx context.Context, n int, work func(context.Context)) (re
 		{"context.Background()", "nil"},
 		{"context.TODO()", "nil"},
 		{"context.WithValue(ctx, \"k\", \"v\")", "nil"},
-		{"ctx", "nil"},
 		{"context.WithoutCancel(ctx)", "nil"},
-		{"ctx", "nil"},
-		{"ctx", "nil"},
-		{"sub", "nil"},
 		{"sub", "nil"},
 		{"sub2", "nil"},
 		{"explicit", "nil"},
 		{"copied", "nil"},
 		{"inner", "nil"},
 		{"ctx", "nil"},
+		{"sub", "nil"}, // arg 2 of context.WithValue(ctx, "k", sub)
 	}
 	assertReplacements(t, mutator.ContextNil, src, want)
 	applyAllAndParse(t, mutator.ContextNil, src)
@@ -384,13 +400,14 @@ func TestContextNilCancelVarNotMutated(t *testing.T) {
 import "context"
 
 func f(ctx context.Context, run func(any)) {
-	_, cancel := context.WithDeadline(ctx, 0)
+	sub, cancel := context.WithDeadline(ctx, 0)
+	run(sub)
 	run(cancel)
 }
 `
-	// Only the `ctx` argument to WithDeadline is mutated, never `cancel`.
+	// Parent `ctx` to WithDeadline is skipped (panics on nil); `sub` is mutated, never `cancel`.
 	assertReplacements(t, mutator.ContextNil, src, []replacementCase{
-		{"ctx", "nil"},
+		{"sub", "nil"},
 	})
 }
 
@@ -456,9 +473,7 @@ func f(
 		{"local", "nil"}, // use(local) after local redecl
 		{"ctx", "nil"},   // children(ctx) in RangeStmt.X
 		{"ctx", "nil"},   // use(ctx) inside assignment-range (`=`)
-		{"ctx", "nil"},   // WithCancel(ctx)
 		{"sub", "nil"},   // use(sub) from var pair
-		{"ctx", "nil"},   // WithCancel(ctx) inside inner block
 	})
 	applyAllAndParse(t, mutator.ContextNil, src)
 }
@@ -668,6 +683,72 @@ func f(a, b, c chan int) {
 	requireCandidates(t, mutator.SelectDefaultRemove, src, 1)
 }
 
+func TestSelectOrphanLabelHandling(t *testing.T) {
+	src := `package p
+
+func soleRef(a, b chan int) {
+loop:
+	for {
+		select {
+		case <-a:
+			break loop
+		case <-b:
+			break
+		}
+	}
+}
+
+func sharedRef(a, b chan int) {
+loop:
+	for {
+		select {
+		case <-a:
+			break loop
+		case <-b:
+			break loop
+		}
+	}
+}
+
+func localLabelAndClosure(a chan int) {
+outer:
+	for {
+		select {
+		case <-a:
+		inner:
+			for {
+				break inner
+			}
+			fn := func() {
+			outer:
+				for {
+					select {
+					case <-a:
+						break outer
+					default:
+						return
+					}
+				}
+			}
+			fn()
+		default:
+			break outer
+		}
+	}
+}
+`
+	// soleRef: case <-a (sole break loop) skipped; case <-b (unlabelled break) kept -> 1.
+	// sharedRef: both cases share loop -> 2.
+	// localLabelAndClosure: outer case <-a (defines inner, closure's outer is isolated) kept;
+	// inner closure case <-a (sole break outer) skipped -> 1.
+	// Total SELECT_CASE_REMOVE: 4.
+	requireCandidates(t, mutator.SelectCaseRemove, src, 4)
+	// localLabelAndClosure: outer default (sole break outer) skipped; inner closure default kept -> 1.
+	requireCandidates(t, mutator.SelectDefaultRemove, src, 1)
+	applyAllAndParse(t, mutator.SelectCaseRemove, src)
+	applyAllAndParse(t, mutator.SelectDefaultRemove, src)
+}
+
 func TestScopeEdgeCasesForContextAndError(t *testing.T) {
 	// Exercises receiver binding, named result binding, range-key shadowing,
 	// multi-name var spec with 1 value, short decls with pair ctors of wrong
@@ -756,12 +837,9 @@ func (err *svc) method(
 
 func pair() (int, int) { return 0, 0 }
 `
-	// CONTEXT_NIL hits: resCtx, and the 3 ctx args to WithCancel.
+	// CONTEXT_NIL hits only resCtx (WithCancel parent args are skipped).
 	assertReplacements(t, mutator.ContextNil, src, []replacementCase{
 		{"resCtx", "nil"},
-		{"ctx", "nil"},
-		{"ctx", "nil"},
-		{"ctx", "nil"},
 	})
 	// ERROR_GUARD hits only `resErr == nil`.
 	assertReplacements(t, mutator.ErrorGuard, src, []replacementCase{
