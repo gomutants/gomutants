@@ -47,20 +47,32 @@ func (m *contextNil) Discover(fset *token.FileSet, file *ast.File, src []byte) [
 	var out []MutantCandidate
 	if ctxPkg := contextImportName(file); ctxPkg != "" {
 		inspectScoped(file, ctxPkg, nil, func(n ast.Node, s *varScope) {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return
-			}
-			skipFirst := isContextCall(call, ctxPkg, nilPanickingContextCalls)
-			for i, arg := range call.Args {
-				if i == 0 && skipFirst {
-					continue
-				}
-				if isContextExpr(arg, s, ctxPkg) {
-					out = append(out, spanCandidate(fset, src, ContextNil, arg.Pos(), arg.End(), "nil"))
-				}
-			}
+			out = appendContextNilCandidates(out, fset, src, n, s, ctxPkg)
 		})
+	}
+	return out
+}
+
+func appendContextNilCandidates(
+	out []MutantCandidate,
+	fset *token.FileSet,
+	src []byte,
+	n ast.Node,
+	s *varScope,
+	ctxPkg string,
+) []MutantCandidate {
+	call, ok := n.(*ast.CallExpr)
+	if !ok {
+		return out
+	}
+	skipFirst := isContextCall(call, ctxPkg, nilPanickingContextCalls)
+	for i, arg := range call.Args {
+		if i == 0 && skipFirst {
+			continue
+		}
+		if isContextExpr(arg, s, ctxPkg) {
+			out = append(out, spanCandidate(fset, src, ContextNil, arg.Pos(), arg.End(), "nil"))
+		}
 	}
 	return out
 }
