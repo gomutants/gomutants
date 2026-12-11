@@ -59,10 +59,11 @@ func inspectScoped(file *ast.File, ctxPkg string, declared map[string]ast.Expr, 
 			top := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
 			cur = top.scope
-			bindOnExit(cur, top.node, ctxPkg, declared)
+			bindOnExit(cur, top.node, topNode(stack), ctxPkg, declared)
 		} else {
+			parent := topNode(stack)
 			stack = append(stack, scopeFrame{scope: cur, node: n})
-			if opensScope(n) {
+			if opensScope(n, parent) {
 				cur = &varScope{parent: cur}
 			}
 			bindOnEnter(cur, n, ctxPkg, declared)
@@ -70,6 +71,13 @@ func inspectScoped(file *ast.File, ctxPkg string, declared map[string]ast.Expr, 
 		}
 		return true
 	})
+}
+
+func topNode(stack []scopeFrame) ast.Node {
+	if len(stack) == 0 {
+		return nil
+	}
+	return stack[len(stack)-1].node
 }
 
 // seedPackageVars binds package-level var declarations up front because they
@@ -91,15 +99,10 @@ func bindOnEnter(s *varScope, n ast.Node, ctxPkg string, declared map[string]ast
 		bindFuncType(s, node.Type, ctxPkg, declared)
 	case *ast.FuncLit:
 		bindFuncType(s, node.Type, ctxPkg, declared)
-	case *ast.RangeStmt:
-		if node.Tok == token.DEFINE {
-			bindIdentExpr(s, node.Key, varUnknown)
-			bindIdentExpr(s, node.Value, varUnknown)
-		}
 	}
 }
 
-func bindOnExit(s *varScope, n ast.Node, ctxPkg string, declared map[string]ast.Expr) {
+func bindOnExit(s *varScope, n, parent ast.Node, ctxPkg string, declared map[string]ast.Expr) {
 	switch node := n.(type) {
 	case *ast.ValueSpec:
 		bindValueSpec(s, node, ctxPkg, declared)
@@ -108,14 +111,32 @@ func bindOnExit(s *varScope, n ast.Node, ctxPkg string, declared map[string]ast.
 			bindShortDecl(s, node, ctxPkg)
 		}
 	}
+	// RangeStmt.X evaluates in the enclosing scope; bind Key/Value only after X exits.
+	if rng, ok := parent.(*ast.RangeStmt); ok && rng.Tok == token.DEFINE && n == rng.X {
+		bindIdentExpr(s, rng.Key, varUnknown)
+		bindIdentExpr(s, rng.Value, varUnknown)
+	}
 }
 
-func opensScope(n ast.Node) bool {
+// opensScope reports whether n starts a new lexical block. A function's body
+// *ast.BlockStmt shares the same block as its receiver/params/results so `:=`
+// redeclarations in the body preserve parameter kinds.
+func opensScope(n, parent ast.Node) bool {
 	switch n.(type) {
-	case *ast.FuncDecl, *ast.FuncLit, *ast.BlockStmt,
+	case *ast.FuncDecl, *ast.FuncLit,
 		*ast.IfStmt, *ast.ForStmt, *ast.RangeStmt,
 		*ast.SwitchStmt, *ast.TypeSwitchStmt,
 		*ast.CaseClause, *ast.CommClause:
+		return true
+	case *ast.BlockStmt:
+		return !isFuncNode(parent)
+	}
+	return false
+}
+
+func isFuncNode(n ast.Node) bool {
+	switch n.(type) {
+	case *ast.FuncDecl, *ast.FuncLit:
 		return true
 	}
 	return false
@@ -146,9 +167,14 @@ func bindValueSpec(s *varScope, vs *ast.ValueSpec, ctxPkg string, declared map[s
 		}
 		return
 	}
+	if isPairContextInit(len(vs.Names), vs.Values, ctxPkg) {
+		s.set(vs.Names[0].Name, varContext)
+		s.set(vs.Names[1].Name, varOther)
+		return
+	}
 	for i, name := range vs.Names {
 		kind := varUnknown
-		if i < len(vs.Values) {
+		if len(vs.Names) == len(vs.Values) {
 			kind = classifyExpr(vs.Values[i], s, ctxPkg)
 		}
 		s.set(name.Name, kind)
@@ -156,7 +182,7 @@ func bindValueSpec(s *varScope, vs *ast.ValueSpec, ctxPkg string, declared map[s
 }
 
 func bindShortDecl(s *varScope, stmt *ast.AssignStmt, ctxPkg string) {
-	if len(stmt.Lhs) == 2 && len(stmt.Rhs) == 1 && isContextCall(stmt.Rhs[0], ctxPkg, pairContextCtors) {
+	if isPairContextInit(len(stmt.Lhs), stmt.Rhs, ctxPkg) {
 		bindIdentExpr(s, stmt.Lhs[0], varContext)
 		bindIdentExpr(s, stmt.Lhs[1], varOther)
 		return
@@ -170,8 +196,15 @@ func bindShortDecl(s *varScope, stmt *ast.AssignStmt, ctxPkg string) {
 	}
 }
 
+func isPairContextInit(lhsLen int, rhs []ast.Expr, ctxPkg string) bool {
+	return lhsLen == 2 && len(rhs) == 1 && isContextCall(rhs[0], ctxPkg, pairContextCtors)
+}
+
+// bindIdentExpr binds expr in s unless s already holds a known kind for that
+// name: in Go, redeclaring a variable in the same block with `:=` cannot change
+// its type, so an existing known kind is preserved.
 func bindIdentExpr(s *varScope, expr ast.Expr, kind varKind) {
-	if id, ok := expr.(*ast.Ident); ok {
+	if id, ok := expr.(*ast.Ident); ok && s.vars[id.Name] == varUnknown {
 		s.set(id.Name, kind)
 	}
 }
@@ -201,17 +234,19 @@ func classifyExpr(expr ast.Expr, s *varScope, ctxPkg string) (kind varKind) {
 }
 
 // contextImportName returns the local identifier bound to the standard
-// "context" package in file, or "" when the file does not import it.
+// "context" package in file, or "" when the file does not bind one.
 func contextImportName(file *ast.File) string {
 	for _, imp := range file.Imports {
 		path, _ := strconv.Unquote(imp.Path.Value)
 		if path != "context" {
 			continue
 		}
-		if imp.Name != nil {
+		if imp.Name == nil {
+			return "context"
+		}
+		if imp.Name.Name != "_" && imp.Name.Name != "." {
 			return imp.Name.Name
 		}
-		return "context"
 	}
 	return ""
 }

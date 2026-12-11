@@ -112,14 +112,14 @@ func f(a, b chan int) int {
 		{"case v := <-a:\n\t\treturn v", ""},
 		{"case b <- 1:\n\t\treturn 1", ""},
 	})
-	if caseCs[0].Pos.Line != 5 || caseCs[1].Pos.Line != 7 {
-		t.Errorf("SELECT_CASE_REMOVE lines = %d, %d; want 5, 7", caseCs[0].Pos.Line, caseCs[1].Pos.Line)
+	if caseCs[0].Pos.Line != 6 || caseCs[1].Pos.Line != 8 {
+		t.Errorf("SELECT_CASE_REMOVE lines = %d, %d; want 6, 8", caseCs[0].Pos.Line, caseCs[1].Pos.Line)
 	}
 	defCs := assertReplacements(t, mutator.SelectDefaultRemove, src, []replacementCase{
 		{"default:\n\t\treturn 0", ""},
 	})
-	if defCs[0].Pos.Line != 9 {
-		t.Errorf("SELECT_DEFAULT_REMOVE line = %d, want 9", defCs[0].Pos.Line)
+	if defCs[0].Pos.Line != 10 {
+		t.Errorf("SELECT_DEFAULT_REMOVE line = %d, want 10", defCs[0].Pos.Line)
 	}
 	applyAllAndParse(t, mutator.SelectCaseRemove, src)
 	applyAllAndParse(t, mutator.SelectDefaultRemove, src)
@@ -152,8 +152,41 @@ func f(a chan int) {
 	}
 }
 `
-	assertReplacements(t, mutator.SelectCaseRemove, src, []replacementCase{{"case <-a:", ""}})
-	assertReplacements(t, mutator.SelectDefaultRemove, src, []replacementCase{{"default:", ""}})
+	caseCs := assertReplacements(t, mutator.SelectCaseRemove, src, []replacementCase{{"case <-a:", ""}})
+	defCs := assertReplacements(t, mutator.SelectDefaultRemove, src, []replacementCase{{"default:", ""}})
+	// Empty clauses have no body coverage block; both fall back to the `select` line (line 4).
+	if caseCs[0].Pos.Line != 4 || defCs[0].Pos.Line != 4 {
+		t.Errorf("empty-clause lines = (%d, %d), want (4, 4)", caseCs[0].Pos.Line, defCs[0].Pos.Line)
+	}
+	applyAllAndParse(t, mutator.SelectCaseRemove, src)
+	applyAllAndParse(t, mutator.SelectDefaultRemove, src)
+}
+
+func TestSelectLeadingEmptyStmtSkipsToBodyLine(t *testing.T) {
+	src := `package p
+
+func f(a chan int, g func()) {
+	select {
+	case <-a:
+		;
+		g()
+	default:
+		;
+	}
+}
+`
+	caseCs := assertReplacements(t, mutator.SelectCaseRemove, src, []replacementCase{
+		{"case <-a:\n\t\t;\n\t\tg()", ""},
+	})
+	if caseCs[0].Pos.Line != 7 {
+		t.Errorf("SELECT_CASE_REMOVE line = %d, want 7 (first non-empty body stmt)", caseCs[0].Pos.Line)
+	}
+	defCs := assertReplacements(t, mutator.SelectDefaultRemove, src, []replacementCase{
+		{"default:\n\t\t;", ""},
+	})
+	if defCs[0].Pos.Line != 4 {
+		t.Errorf("SELECT_DEFAULT_REMOVE line = %d, want 4 (select line for empty-only body)", defCs[0].Pos.Line)
+	}
 	applyAllAndParse(t, mutator.SelectCaseRemove, src)
 	applyAllAndParse(t, mutator.SelectDefaultRemove, src)
 }
@@ -270,6 +303,21 @@ func f(x Context) { _ = x }
 `
 	requireCandidates(t, mutator.ContextNil, dotImport, 0)
 
+	// Blank or dot import followed by an aliased import still binds the alias.
+	blankThenAlias := `package p
+import _ "context"
+import stdctx "context"
+func f(ctx stdctx.Context, use func(stdctx.Context)) { use(ctx) }
+`
+	assertReplacements(t, mutator.ContextNil, blankThenAlias, []replacementCase{{"ctx", "nil"}})
+
+	dotThenAlias := `package p
+import . "context"
+import stdctx "context"
+func f(ctx stdctx.Context, use func(stdctx.Context)) { use(ctx) }
+`
+	assertReplacements(t, mutator.ContextNil, dotThenAlias, []replacementCase{{"ctx", "nil"}})
+
 	// Aliased import + package var declared after function + lexical shadowing.
 	aliased := `package p
 
@@ -296,11 +344,12 @@ func f(ctx stdctx.Context, use func(any)) {
 	if ctx, ok := multi(); ok {
 		use(ctx)
 	}
-	// Shadow via explicit non-context var.
+	// Shadow via explicit non-context var in a bare block; outer ctx survives after.
 	{
 		var ctx int
 		use(ctx)
 	}
+	use(ctx)
 	// Shadow via untyped var without initializer (or multi-name var).
 	{
 		var ctx = 42
@@ -323,7 +372,8 @@ func getMaker() maker { return maker{} }
 		{"lateCtx", "nil"},
 		{"stdctx.Background()", "nil"},
 		{"ctx", "nil"}, // RHS of `ctx := fmt.Sprint(ctx)` sees outer ctx!
-		{"ctx", "nil"}, // after inner block exits
+		{"ctx", "nil"}, // after inner if-block exits
+		{"ctx", "nil"}, // after bare `{ var ctx int }` block exits
 	})
 	applyAllAndParse(t, mutator.ContextNil, aliased)
 }
@@ -344,6 +394,75 @@ func f(ctx context.Context, run func(any)) {
 	})
 }
 
+func TestContextNilRedeclarationRangeAndVarPair(t *testing.T) {
+	src := `package p
+
+import "context"
+
+func f(
+	ctx context.Context,
+	enrich func(context.Context) (context.Context, error),
+	children func(context.Context) []int,
+	use func(any),
+) {
+	// Redeclaring param ctx in function body preserves varContext.
+	ctx, err := enrich(ctx)
+	_ = err
+	use(ctx)
+
+	// Redeclaring param ctx inside a FuncLit body also preserves varContext.
+	fn := func(inner context.Context) {
+		inner, err := enrich(inner)
+		_ = err
+		use(inner)
+	}
+	fn(ctx)
+
+	// Redeclaring local ctx in the same block preserves varContext.
+	{
+		local := context.Background()
+		local, err := enrich(local)
+		_ = err
+		use(local)
+	}
+
+	// RangeStmt.X evaluates in the outer scope before Key/Value shadow it.
+	for _, ctx := range children(ctx) {
+		use(ctx)
+	}
+	// Plain assignment range (=, not :=) does not shadow outer ctx.
+	for _, ctx = range []context.Context{ctx} {
+		use(ctx)
+	}
+
+	// var-pair context constructor binds 1st name as varContext, 2nd as varOther.
+	var sub, cancel = context.WithCancel(ctx)
+	use(sub)
+	use(cancel)
+	{
+		// 2nd name of var-pair shadows outer ctx as varOther (CancelFunc).
+		var _, ctx = context.WithCancel(ctx)
+		use(ctx)
+	}
+}
+`
+	assertReplacements(t, mutator.ContextNil, src, []replacementCase{
+		{"ctx", "nil"},   // enrich(ctx)
+		{"ctx", "nil"},   // use(ctx) after redecl
+		{"inner", "nil"}, // enrich(inner)
+		{"inner", "nil"}, // use(inner) after redecl in FuncLit
+		{"ctx", "nil"},   // fn(ctx)
+		{"local", "nil"}, // enrich(local)
+		{"local", "nil"}, // use(local) after local redecl
+		{"ctx", "nil"},   // children(ctx) in RangeStmt.X
+		{"ctx", "nil"},   // use(ctx) inside assignment-range (`=`)
+		{"ctx", "nil"},   // WithCancel(ctx)
+		{"sub", "nil"},   // use(sub) from var pair
+		{"ctx", "nil"},   // WithCancel(ctx) inside inner block
+	})
+	applyAllAndParse(t, mutator.ContextNil, src)
+}
+
 func TestErrorGuard(t *testing.T) {
 	src := `package p
 
@@ -354,37 +473,65 @@ type result struct {
 	Error  *int
 }
 
-func f(e error, x *int, ctx context.Context, r result, do func() error) error {
+type argErr struct{}
+
+func (argErr) Err(int) *int { return nil }
+
+func f(e error, x *int, ctx context.Context, r result, a argErr, do func() error) error {
+	// Bare if err != nil (no else, non-call) is skipped (covered by BRANCH_IF).
 	if e != nil {
 		return e
+	}
+	// if err != nil with else IS mutated (distinct from BRANCH_IF).
+	if e != nil {
+		return e
+	} else {
+		_ = x
 	}
 	if nil == e {
 		return nil
 	}
 	if err := do(); err != nil {
 		return err
+	} else {
+		_ = err
 	}
 	if readErr := do(); readErr == nil {
 		return nil
 	}
 	if (r.runErr != nil) {
 		return r.runErr
+	} else {
+		_ = x
 	}
+	// Call operand (zero-arg .Err()) IS mutated even without else.
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	// Non-zero-arg .Err(arg) must be skipped even with else.
+	if a.Err(1) != nil {
+		return nil
+	} else {
+		_ = x
 	}
 	// Non-error nil checks must be skipped.
 	if x != nil {
 		return nil
+	} else {
+		_ = x
 	}
-	if r.Error != nil {
+	if r.Error == nil {
 		return nil
 	}
 	if nil != nil {
 		return nil
+	} else {
+		_ = x
 	}
 	if e != nil && x != nil {
 		return e
+	} else {
+		_ = x
 	}
 	if true {
 		return nil
@@ -404,25 +551,31 @@ func f(e error, x *int, ctx context.Context, r result, do func() error) error {
 }
 
 func TestErrorGuardShadowingAndNamedTypes(t *testing.T) {
-	// Parameter named `err` with explicit non-error type must NOT match,
-	// while an inner if-init shadowing `err` with an untyped call MUST match.
+	// Parameter named `err` with explicit non-error type must NOT match (even
+	// after a `:=` redeclaration in the same scope), while an inner if-init
+	// shadowing `err` with an untyped call MUST match.
 	src := `package p
 
-func f(err *int, do func() error) {
-	if err != nil {
+func f(err *int, m map[string]*int, do func() error) {
+	if err == nil {
 		_ = err
 	}
-	if err := do(); err != nil {
+	err, ok := m["k"]
+	_ = ok
+	if err == nil {
+		_ = err
+	}
+	if err := do(); err == nil {
 		_ = err
 	}
 	// Explicit error variable shadows outer non-error x.
 	var x *int
-	if x != nil {
+	if x == nil {
 		_ = x
 	}
 	{
 		var x error
-		if x != nil {
+		if x == nil {
 			_ = x
 		}
 	}
@@ -431,7 +584,7 @@ func f(err *int, do func() error) {
 		_ = do
 	}
 	// Call expression with non-Err method must be skipped.
-	if getPtr() != nil {
+	if getPtr() == nil {
 		_ = do
 	}
 	// Non-nil comparison (a != b) must be skipped.
@@ -444,8 +597,8 @@ func f(err *int, do func() error) {
 func getPtr() *int { return nil }
 `
 	assertReplacements(t, mutator.ErrorGuard, src, []replacementCase{
-		{"err != nil", "false"},
-		{"x != nil", "false"},
+		{"err == nil", "true"},
+		{"x == nil", "true"},
 	})
 
 	// File shadowing predeclared `error` type: `e error` is not predeclared error.
@@ -454,7 +607,7 @@ func getPtr() *int { return nil }
 type error *int
 
 func f(e error) {
-	if e != nil {
+	if e == nil {
 		_ = e
 	}
 }
@@ -467,13 +620,13 @@ func TestErrorGuardPropagatesScopedErrorCopy(t *testing.T) {
 
 func f(cause error) {
 	copied := cause
-	if copied != nil {
+	if copied == nil {
 		_ = copied
 	}
 }
 `
 	assertReplacements(t, mutator.ErrorGuard, src, []replacementCase{
-		{"copied != nil", "false"},
+		{"copied == nil", "true"},
 	})
 }
 
@@ -483,17 +636,17 @@ func TestErrorGuardIfInitShadowsOuterErrorWithContext(t *testing.T) {
 import "context"
 
 func f(e error, parent context.Context) {
-	if e, cancel := context.WithCancel(parent); e != nil {
+	if e, cancel := context.WithCancel(parent); e == nil {
 		defer cancel()
 	}
 	// Outside if-scope, e is error again.
-	if e != nil {
+	if e == nil {
 		_ = e
 	}
 }
 `
 	assertReplacements(t, mutator.ErrorGuard, src, []replacementCase{
-		{"e != nil", "false"},
+		{"e == nil", "true"},
 	})
 }
 
@@ -539,13 +692,13 @@ func (err *svc) method(
 	run func(any),
 ) (resCtx context.Context, resErr error) {
 	// Receiver named err is *svc (not error) -> skipped by ERROR_GUARD.
-	if err != nil {
+	if err == nil {
 		_ = err
 	}
 	// Named result resCtx is context.Context -> mutated by CONTEXT_NIL.
 	run(resCtx)
 	// Named result resErr is error -> mutated by ERROR_GUARD.
-	if resErr != nil {
+	if resErr == nil {
 		_ = resErr
 	}
 	// Wrong selector package or type name -> skipped by CONTEXT_NIL.
@@ -578,19 +731,24 @@ func (err *svc) method(
 	}
 
 	// Non-error predeclared ident type (any) must not match ERROR_GUARD.
-	if otherVal != nil {
+	if otherVal == nil {
 		_ = otherVal
 	}
-	// Non-equality op against nil (parses cleanly) -> skipped by ERROR_GUARD.
+	// Non-equality op against nil with else (parses cleanly) -> skipped by ERROR_GUARD.
 	if resErr > nil {
 		_ = resErr
+	} else {
+		_ = resErr
 	}
-	// Selector call whose method is not Err -> skipped by ERROR_GUARD.
-	if ctx.Value("k") != nil {
+	// Selector calls whose method is not Err (both 1-arg and 0-arg) -> skipped by ERROR_GUARD.
+	if ctx.Value("k") == nil {
+		_ = ctx
+	}
+	if ctx.Done() == nil {
 		_ = ctx
 	}
 	// IndexExpr compared to nil -> falls through isErrorExpr switch to return false.
-	if xs[0] != nil {
+	if xs[0] == nil {
 		_ = xs
 	}
 	return resCtx, resErr
@@ -605,8 +763,8 @@ func pair() (int, int) { return 0, 0 }
 		{"ctx", "nil"},
 		{"ctx", "nil"},
 	})
-	// ERROR_GUARD hits only `resErr != nil`.
+	// ERROR_GUARD hits only `resErr == nil`.
 	assertReplacements(t, mutator.ErrorGuard, src, []replacementCase{
-		{"resErr != nil", "false"},
+		{"resErr == nil", "true"},
 	})
 }

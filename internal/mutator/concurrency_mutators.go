@@ -72,9 +72,10 @@ func selectClauseRemove(typ MutationType, wantDefault bool) Mutator {
 					}
 					start := fset.Position(cc.Pos())
 					end := clauseEnd(src, fset.Position(cc.End()).Offset, rbrace)
+					pos := fset.Position(clauseReportPos(sel, cc))
 					out = append(out, MutantCandidate{
 						Type:        typ,
-						Pos:         Position{Filename: start.Filename, Line: start.Line, Column: start.Column, Offset: start.Offset},
+						Pos:         Position{Filename: pos.Filename, Line: pos.Line, Column: pos.Column, Offset: pos.Offset},
 						Original:    string(src[start.Offset:end]),
 						Replacement: "",
 						StartOffset: start.Offset,
@@ -86,6 +87,21 @@ func selectClauseRemove(typ MutationType, wantDefault bool) Mutator {
 			return out
 		},
 	}
+}
+
+// clauseReportPos returns a position inside a Go coverage block for cc:
+// the first non-empty body statement when present (matching cmd/cover's
+// per-clause block), or the enclosing `select` keyword for empty clauses
+// (which have no clause body block of their own). Reporting on cc.Pos()
+// instead would sit outside every coverage block, misclassifying uncovered
+// clauses as covered and bypassing per-test routing.
+func clauseReportPos(sel *ast.SelectStmt, cc *ast.CommClause) token.Pos {
+	for _, s := range cc.Body {
+		if _, empty := s.(*ast.EmptyStmt); !empty {
+			return s.Pos()
+		}
+	}
+	return sel.Select
 }
 
 // clauseEnd returns end advanced past an explicit `;` terminating a select

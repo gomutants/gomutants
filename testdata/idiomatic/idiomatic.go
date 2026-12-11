@@ -43,10 +43,10 @@ func PropagateCtx(ctx context.Context, check func(context.Context) error) error 
 
 // CheckErr returns "ok" when err is nil and "fail" otherwise.
 func CheckErr(err error) string {
-	if err != nil {
-		return "fail"
+	if err == nil {
+		return "ok"
 	}
-	return "ok"
+	return "fail"
 }
 
 var ErrBoom = errors.New("boom")

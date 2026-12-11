@@ -1737,10 +1737,10 @@ func idiomatic(ctx context.Context, ch chan int, work func(context.Context) erro
 	case <-ch:
 	default:
 	}
-	if err := work(context.Background()); err != nil {
-		return err
+	if err := work(context.Background()); err == nil {
+		return nil
 	}
-	return nil
+	return context.Canceled
 }
 `
 	fset, file, srcBytes := parse(t, src)

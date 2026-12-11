@@ -28,19 +28,20 @@ func (m *contextNil) Type() MutationType { return ContextNil }
 // Discover replaces context.Context call arguments (scoped variables or direct
 // context constructor calls) with nil.
 func (m *contextNil) Discover(fset *token.FileSet, file *ast.File, src []byte) []MutantCandidate {
-	ctxPkg := contextImportName(file)
 	var out []MutantCandidate
-	inspectScoped(file, ctxPkg, nil, func(n ast.Node, s *varScope) {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return
-		}
-		for _, arg := range call.Args {
-			if isContextExpr(arg, s, ctxPkg) {
-				out = append(out, spanCandidate(fset, src, ContextNil, arg.Pos(), arg.End(), "nil"))
+	if ctxPkg := contextImportName(file); ctxPkg != "" {
+		inspectScoped(file, ctxPkg, nil, func(n ast.Node, s *varScope) {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return
 			}
-		}
-	})
+			for _, arg := range call.Args {
+				if isContextExpr(arg, s, ctxPkg) {
+					out = append(out, spanCandidate(fset, src, ContextNil, arg.Pos(), arg.End(), "nil"))
+				}
+			}
+		})
+	}
 	return out
 }
 

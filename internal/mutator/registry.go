@@ -83,7 +83,7 @@ func NewRegistry() *Registry {
 		register(selectClauseRemove(SelectCaseRemove, false), "Remove a select case clause", "select { case <-a: f(); case <-b: g() } -> select { case <-b: g() }"),
 		register(selectClauseRemove(SelectDefaultRemove, true), "Remove the select default clause", "select { case <-a: f(); default: g() } -> select { case <-a: f() }"),
 		register(&contextNil{}, "Replace context argument with nil", "f(ctx) -> f(nil)"),
-		register(&errorGuard{}, "Force an error nil-check constant", "if err != nil -> if false"),
+		register(&errorGuard{}, "Force an error nil-check constant", "if err == nil -> if true, if err != nil { ... } else -> if false"),
 	}
 	return newRegistry(registrations)
 }
