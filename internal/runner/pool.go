@@ -165,6 +165,38 @@ func (p *Pool) createWorkers(mon *rssMonitor) []*Worker {
 // newWorkerFunc is the constructor used by createWorkers; swappable for tests.
 var newWorkerFunc = NewWorker
 
+// headTailBuffer retains the first limit bytes and last limit bytes written to
+// it, replacing any middle bytes with an omission marker. Used by
+// MeasureBaseline so verbose passing output cannot balloon memory or push a
+// failing test's report off the end of the capture.
+type headTailBuffer struct {
+	limit   int
+	head    []byte
+	tail    []byte
+	omitted int
+}
+
+func (b *headTailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	take := min(len(p), b.limit-len(b.head))
+	b.head = append(b.head, p[:take]...)
+	p = p[take:]
+
+	b.tail = append(b.tail, p...)
+	drop := max(0, len(b.tail)-b.limit)
+	b.omitted += drop
+	copy(b.tail, b.tail[drop:])
+	b.tail = b.tail[:len(b.tail)-drop]
+	return n, nil
+}
+
+func (b *headTailBuffer) String() string {
+	if b.omitted == 0 {
+		return string(b.head) + string(b.tail)
+	}
+	return fmt.Sprintf("%s\n[... %d bytes of output omitted ...]\n%s", b.head, b.omitted, b.tail)
+}
+
 // MeasureBaseline runs the test suite once to determine baseline duration.
 // testFlags land after packages so unrecognized test-binary flags don't demote
 // package names to positional arguments (issue #75).
@@ -179,12 +211,13 @@ func MeasureBaseline(ctx context.Context, projectDir string, packages []string, 
 	cmd.Dir = projectDir
 	proctree.Bound(cmd)
 
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	output := &headTailBuffer{limit: maxCapturedOutput}
+	cmd.Stdout = output
+	cmd.Stderr = output
 
 	start := time.Now()
 	if err := cmd.Run(); err != nil {
-		return 0, fmt.Errorf("baseline test failed: %w\n%s", err, stderr.String())
+		return 0, fmt.Errorf("baseline test failed: %w\n%s", err, output.String())
 	}
 	return time.Since(start), nil
 }

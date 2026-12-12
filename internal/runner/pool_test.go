@@ -774,14 +774,165 @@ func TestMeasureBaselineFailure(t *testing.T) {
 	if d != 0 {
 		t.Errorf("expected zero duration on error, got %v", d)
 	}
-	// Error must wrap stderr. Kills STATEMENT_REMOVE on `cmd.Stderr = &stderr`.
+	// Error must include `go test` diagnostics; stderr-only coverage is pinned
+	// by TestMeasureBaselineFailureShowsBuildError.
 	msg := err.Error()
 	if !strings.Contains(msg, "definitely/nonexistent/pkg/zzz") && !strings.Contains(msg, "no required module") && !strings.Contains(msg, "cannot find") {
-		t.Errorf("error should include stderr content, got: %q", msg)
+		t.Errorf("error should include go test output, got: %q", msg)
 	}
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) {
 		t.Errorf("error should wrap *exec.ExitError, got: %v", err)
+	}
+}
+
+// TestMeasureBaselineFailureShowsFailingTest is a regression test for issue #155.
+// `go test` writes failing test reports (`--- FAIL:`, `file:line`, and failure
+// messages) to stdout, so MeasureBaseline must capture stdout alongside stderr.
+// Also kills STATEMENT_REMOVE on `cmd.Stdout = output`.
+func TestMeasureBaselineFailureShowsFailingTest(t *testing.T) {
+	dir := t.TempDir()
+	failingTest := "package testmod\n\nimport \"testing\"\n\nfunc TestBrokenBaseline(t *testing.T) {\n\tt.Fatal(\"unique baseline failure detail\")\n}\n"
+	for name, content := range map[string]string{
+		"go.mod":      "module testmod\n\ngo 1.26\n",
+		"add.go":      "package testmod\n\nfunc Add(a, b int) int {\n\treturn a + b\n}\n",
+		"add_test.go": failingTest,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	d, err := MeasureBaseline(context.Background(), dir, []string{"testmod"}, "", nil)
+	if err == nil {
+		t.Fatal("expected error for failing baseline test")
+	}
+	if d != 0 {
+		t.Errorf("expected zero duration on error, got %v", d)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Errorf("error should wrap *exec.ExitError, got: %v", err)
+	}
+
+	msg := err.Error()
+	for _, want := range []string{
+		"--- FAIL: TestBrokenBaseline",
+		"add_test.go:",
+		"unique baseline failure detail",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("baseline error missing %q; got:\n%s", want, msg)
+		}
+	}
+}
+
+// TestMeasureBaselineFailureShowsBuildError verifies compiler diagnostics
+// written only to stderr reach the baseline error. Kills STATEMENT_REMOVE on
+// `cmd.Stderr = output`.
+func TestMeasureBaselineFailureShowsBuildError(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"go.mod":      "module testmod\n\ngo 1.26\n",
+		"add.go":      "package testmod\n\nfunc Add(a, b int) int {\n\treturn undefinedBaselineSymbol\n}\n",
+		"add_test.go": "package testmod\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {}\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	d, err := MeasureBaseline(context.Background(), dir, []string{"testmod"}, "", nil)
+	if err == nil {
+		t.Fatal("expected error for build failure")
+	}
+	if d != 0 {
+		t.Errorf("expected zero duration on error, got %v", d)
+	}
+	if !strings.Contains(err.Error(), "undefinedBaselineSymbol") {
+		t.Errorf("baseline error should include compiler diagnostic from stderr; got:\n%s", err)
+	}
+}
+
+func TestHeadTailBuffer(t *testing.T) {
+	tests := []struct {
+		name   string
+		limit  int
+		writes []string
+		want   string
+	}{
+		{
+			name:   "empty",
+			limit:  4,
+			writes: nil,
+			want:   "",
+		},
+		{
+			name:   "fits in head",
+			limit:  4,
+			writes: []string{"ab", "c"},
+			want:   "abc",
+		},
+		{
+			name:   "exact head limit",
+			limit:  4,
+			writes: []string{"ab", "cd"},
+			want:   "abcd",
+		},
+		{
+			name:   "fills head and partial tail",
+			limit:  4,
+			writes: []string{"ab", "cde", "f"},
+			want:   "abcdef",
+		},
+		{
+			name:   "exact head plus tail limit has no omission",
+			limit:  4,
+			writes: []string{"abcd", "efgh"},
+			want:   "abcdefgh",
+		},
+		{
+			name:   "one byte over limit omits one byte",
+			limit:  4,
+			writes: []string{"abcd", "efgh", "i"},
+			want:   "abcd\n[... 1 bytes of output omitted ...]\nfghi",
+		},
+		{
+			name:   "multiple overflow writes accumulate omitted count",
+			limit:  4,
+			writes: []string{"ab", "cdef", "gh", "ij", "klm"},
+			want:   "abcd\n[... 5 bytes of output omitted ...]\njklm",
+		},
+		{
+			name:   "single write larger than twice limit",
+			limit:  3,
+			writes: []string{"0123456789"},
+			want:   "012\n[... 4 bytes of output omitted ...]\n789",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := &headTailBuffer{limit: tt.limit}
+			for _, w := range tt.writes {
+				n, err := b.Write([]byte(w))
+				if err != nil {
+					t.Fatalf("Write(%q) unexpected error: %v", w, err)
+				}
+				if n != len(w) {
+					t.Fatalf("Write(%q) = %d, want %d", w, n, len(w))
+				}
+			}
+			if got := b.String(); got != tt.want {
+				t.Errorf("String() = %q, want %q", got, tt.want)
+			}
+			if len(b.head) > tt.limit {
+				t.Errorf("len(head) = %d exceeds limit %d", len(b.head), tt.limit)
+			}
+			if len(b.tail) > tt.limit {
+				t.Errorf("len(tail) = %d exceeds limit %d", len(b.tail), tt.limit)
+			}
+		})
 	}
 }
 
