@@ -168,11 +168,14 @@ var newWorkerFunc = NewWorker
 // headTailBuffer retains the first limit bytes and last limit bytes written to
 // it, replacing any middle bytes with an omission marker. Used by
 // MeasureBaseline so verbose passing output cannot balloon memory or push a
-// failing test's report off the end of the capture.
+// failing test's report off the end of the capture. Not safe for concurrent
+// writes; MeasureBaseline relies on os/exec sharing one pipe when Stdout and
+// Stderr point to the same *headTailBuffer.
 type headTailBuffer struct {
 	limit   int
 	head    []byte
 	tail    []byte
+	tailPos int // next overwrite index in tail once len(tail) == limit
 	omitted int
 }
 
@@ -182,11 +185,18 @@ func (b *headTailBuffer) Write(p []byte) (int, error) {
 	b.head = append(b.head, p[:take]...)
 	p = p[take:]
 
-	b.tail = append(b.tail, p...)
-	drop := max(0, len(b.tail)-b.limit)
-	b.omitted += drop
-	copy(b.tail, b.tail[drop:])
-	b.tail = b.tail[:len(b.tail)-drop]
+	fill := min(len(p), b.limit-len(b.tail))
+	b.tail = append(b.tail, p[:fill]...)
+	p = p[fill:]
+	if len(p) == 0 {
+		return n, nil
+	}
+
+	b.omitted += len(p)
+	p = p[max(0, len(p)-b.limit):]
+	first := copy(b.tail[b.tailPos:], p)
+	copy(b.tail, p[first:])
+	b.tailPos = (b.tailPos + len(p)) % b.limit
 	return n, nil
 }
 
@@ -194,7 +204,8 @@ func (b *headTailBuffer) String() string {
 	if b.omitted == 0 {
 		return string(b.head) + string(b.tail)
 	}
-	return fmt.Sprintf("%s\n[... %d bytes of output omitted ...]\n%s", b.head, b.omitted, b.tail)
+	return fmt.Sprintf("%s\n[... %d bytes of output omitted ...]\n%s%s",
+		b.head, b.omitted, b.tail[b.tailPos:], b.tail[:b.tailPos])
 }
 
 // MeasureBaseline runs the test suite once to determine baseline duration.

@@ -913,26 +913,31 @@ func TestHeadTailBuffer(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			b := &headTailBuffer{limit: tt.limit}
-			for _, w := range tt.writes {
-				n, err := b.Write([]byte(w))
-				if err != nil {
-					t.Fatalf("Write(%q) unexpected error: %v", w, err)
-				}
-				if n != len(w) {
-					t.Fatalf("Write(%q) = %d, want %d", w, n, len(w))
-				}
-			}
-			if got := b.String(); got != tt.want {
-				t.Errorf("String() = %q, want %q", got, tt.want)
-			}
-			if len(b.head) > tt.limit {
-				t.Errorf("len(head) = %d exceeds limit %d", len(b.head), tt.limit)
-			}
-			if len(b.tail) > tt.limit {
-				t.Errorf("len(tail) = %d exceeds limit %d", len(b.tail), tt.limit)
-			}
+			assertHeadTailBuffer(t, tt.limit, tt.writes, tt.want)
 		})
+	}
+}
+
+func assertHeadTailBuffer(t *testing.T, limit int, writes []string, want string) {
+	t.Helper()
+	b := &headTailBuffer{limit: limit}
+	for _, w := range writes {
+		n, err := b.Write([]byte(w))
+		if err != nil {
+			t.Fatalf("Write(%q) unexpected error: %v", w, err)
+		}
+		if n != len(w) {
+			t.Fatalf("Write(%q) = %d, want %d", w, n, len(w))
+		}
+	}
+	if got := b.String(); got != want {
+		t.Errorf("String() = %q, want %q", got, want)
+	}
+	if len(b.head) > limit {
+		t.Errorf("len(head) = %d exceeds limit %d", len(b.head), limit)
+	}
+	if len(b.tail) > limit {
+		t.Errorf("len(tail) = %d exceeds limit %d", len(b.tail), limit)
 	}
 }
 
