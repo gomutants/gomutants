@@ -357,16 +357,16 @@ func classifyUnmatchedEntries(
 			diff.Resolved = append(diff.Resolved, e)
 			continue
 		}
+		if opts.PartialScope {
+			diff.Preserved = append(diff.Preserved, e)
+			continue
+		}
 		if !opts.InScopeFiles[p.file] {
-			if !opts.PartialScope && opts.FileExists != nil && !opts.FileExists(p.file) {
+			if opts.FileExists != nil && !opts.FileExists(p.file) {
 				diff.Resolved = append(diff.Resolved, e)
 			} else {
 				diff.Preserved = append(diff.Preserved, e)
 			}
-			continue
-		}
-		if opts.PartialScope {
-			diff.Preserved = append(diff.Preserved, e)
 			continue
 		}
 		// If the exact ID still exists in discovery (now KILLED, EQUIVALENT,

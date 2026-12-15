@@ -547,35 +547,44 @@ func TestCompareBaselineChurnRenamedFunctionAndReceiver(t *testing.T) {
 	if len(diff.Matched) != 3 {
 		t.Fatalf("Matched = %+v, want 3 (Existing + 2 renamed)", diff.Matched)
 	}
-	for _, id := range []string{"p.go:(*T).Run:ARITHMETIC_BASE#1", "p.go:newHelper:CONDITIONALS_BOUNDARY#1"} {
+	assertMatchedIDs(t, diff, "p.go:(*T).Run:ARITHMETIC_BASE#1", "p.go:newHelper:CONDITIONALS_BOUNDARY#1")
+	assertMutantIDs(t, diff.New, []string{"p.go::RETURN_FALSE#1", "p.go:Existing:RETURN_TRUE#1"})
+	assertNoneResolved(t, diff.Resolved, "p.go:oldHelper:CONDITIONALS_BOUNDARY#1", "p.go:(T).Run:ARITHMETIC_BASE#1")
+
+	wantChurn := []BaselineChurnMatch{
+		{OldID: "p.go:(T).Run:ARITHMETIC_BASE#1", NewID: "p.go:(*T).Run:ARITHMETIC_BASE#1", Reason: "function-renamed"},
+		{OldID: "p.go:oldHelper:CONDITIONALS_BOUNDARY#1", NewID: "p.go:newHelper:CONDITIONALS_BOUNDARY#1", Reason: "function-renamed"},
+	}
+	if !slices.Equal(diff.ChurnMatches, wantChurn) {
+		t.Errorf("ChurnMatches = %+v, want %+v", diff.ChurnMatches, wantChurn)
+	}
+}
+
+func assertMatchedIDs(t *testing.T, diff *BaselineDiff, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
 		if !diff.MatchedIDs[id] {
 			t.Errorf("MatchedIDs missing %s", id)
 		}
 	}
-	// Package-level RETURN_FALSE#1 and Existing:RETURN_TRUE#1 must both remain New.
-	wantNew := []string{"p.go::RETURN_FALSE#1", "p.go:Existing:RETURN_TRUE#1"}
-	gotNew := make([]string, len(diff.New))
-	for i, m := range diff.New {
-		gotNew[i] = m.StableID
+}
+
+func assertMutantIDs(t *testing.T, got []mutator.Mutant, want []string) {
+	t.Helper()
+	ids := make([]string, len(got))
+	for i, m := range got {
+		ids[i] = m.StableID
 	}
-	if !slices.Equal(gotNew, wantNew) {
-		t.Errorf("New = %v, want %v", gotNew, wantNew)
+	if !slices.Equal(ids, want) {
+		t.Errorf("mutant IDs = %v, want %v", ids, want)
 	}
-	// Matched renamed orphans must NOT appear in Resolved.
-	for _, r := range diff.Resolved {
-		if r.ID == "p.go:oldHelper:CONDITIONALS_BOUNDARY#1" || r.ID == "p.go:(T).Run:ARITHMETIC_BASE#1" {
+}
+
+func assertNoneResolved(t *testing.T, resolved []BaselineEntry, forbidden ...string) {
+	t.Helper()
+	for _, r := range resolved {
+		if slices.Contains(forbidden, r.ID) {
 			t.Errorf("matched orphan %s leaked into Resolved", r.ID)
-		}
-	}
-	if len(diff.ChurnMatches) != 2 {
-		t.Fatalf("ChurnMatches = %+v, want 2", diff.ChurnMatches)
-	}
-	if diff.ChurnMatches[0].NewID != "p.go:(*T).Run:ARITHMETIC_BASE#1" || diff.ChurnMatches[1].NewID != "p.go:newHelper:CONDITIONALS_BOUNDARY#1" {
-		t.Errorf("ChurnMatches not sorted by NewID: %+v", diff.ChurnMatches)
-	}
-	for _, cm := range diff.ChurnMatches {
-		if cm.Reason != "function-renamed" {
-			t.Errorf("Reason = %q, want function-renamed", cm.Reason)
 		}
 	}
 }
@@ -620,96 +629,80 @@ func TestCompareBaselineChurnNeverHijacksKilledOrStillPresentFunc(t *testing.T) 
 	}
 }
 
-func TestCompareBaselineChurnAmbiguousFailsSafelyAsNew(t *testing.T) {
-	t.Run("two orphaned funcs with identical signature", func(t *testing.T) {
-		b := &Baseline{
-			SchemaVersion: BaselineSchemaVersion,
-			Entries: []BaselineEntry{
+func TestCompareBaselineChurnAmbiguousRenameFailsSafelyAsNew(t *testing.T) {
+	cases := []struct {
+		name      string
+		entries   []BaselineEntry
+		mutants   []mutator.Mutant
+		wantChurn int
+		wantNew   int
+	}{
+		{
+			name: "two orphaned funcs with identical signature",
+			entries: []BaselineEntry{
 				{ID: "p.go:OldA:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
 				{ID: "p.go:OldB:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
 			},
-		}
-		mutants := []mutator.Mutant{
-			makeMutant("p.go:NewA:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
-		}
-		diff := CompareBaseline(b, mutants, BaselineOptions{
-			Path:         "b.json",
-			InScopeFiles: map[string]bool{"p.go": true},
-		})
-		if len(diff.ChurnMatches) != 0 || len(diff.New) != 1 {
-			t.Errorf("ambiguous orphans should fail safely as new: churn=%+v new=%+v", diff.ChurnMatches, diff.New)
-		}
-	})
-
-	t.Run("one orphan with two matching new funcs", func(t *testing.T) {
-		b := &Baseline{
-			SchemaVersion: BaselineSchemaVersion,
-			Entries: []BaselineEntry{
-				{ID: "p.go:OldA:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
+			mutants:   []mutator.Mutant{makeMutant("p.go:NewA:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-")},
+			wantChurn: 0,
+			wantNew:   1,
+		},
+		{
+			name:    "one orphan with two matching new funcs",
+			entries: []BaselineEntry{{ID: "p.go:OldA:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"}},
+			mutants: []mutator.Mutant{
+				makeMutant("p.go:NewA:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
+				makeMutant("p.go:NewB:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
 			},
-		}
-		mutants := []mutator.Mutant{
-			makeMutant("p.go:NewA:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
-			makeMutant("p.go:NewB:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
-		}
-		diff := CompareBaseline(b, mutants, BaselineOptions{
-			Path:         "b.json",
-			InScopeFiles: map[string]bool{"p.go": true},
-		})
-		if len(diff.ChurnMatches) != 0 || len(diff.New) != 2 {
-			t.Errorf("ambiguous survivors should fail safely as new: churn=%+v new=%+v", diff.ChurnMatches, diff.New)
-		}
-	})
-
-	t.Run("split function conflicts on old->new bijection while valid sibling still matches", func(t *testing.T) {
-		// OldA splits into {NewA, NewB} (rejected); OldC -> NewC is a clean
-		// bijection (must still match, killing continue->break in candidate loop).
-		b := &Baseline{
-			SchemaVersion: BaselineSchemaVersion,
-			Entries: []BaselineEntry{
+			wantChurn: 0,
+			wantNew:   2,
+		},
+		{
+			name: "split function conflicts on old->new bijection while valid sibling still matches",
+			entries: []BaselineEntry{
 				{ID: "p.go:OldA:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
 				{ID: "p.go:OldA:CONDITIONALS_BOUNDARY#1", Original: "<", Replacement: "<="},
 				{ID: "p.go:OldC:RETURN_ZERO#1", Original: "x", Replacement: "0"},
 			},
-		}
-		mutants := []mutator.Mutant{
-			makeMutant("p.go:NewA:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
-			makeMutant("p.go:NewB:CONDITIONALS_BOUNDARY#1", mutator.StatusLived, "<", "<="),
-			makeMutant("p.go:NewC:RETURN_ZERO#1", mutator.StatusLived, "x", "0"),
-		}
-		diff := CompareBaseline(b, mutants, BaselineOptions{
-			Path:         "b.json",
-			InScopeFiles: map[string]bool{"p.go": true},
-		})
-		if len(diff.ChurnMatches) != 1 || diff.ChurnMatches[0].NewID != "p.go:NewC:RETURN_ZERO#1" || len(diff.New) != 2 {
-			t.Errorf("split conflict: churn=%+v new=%+v, want 1 churn (NewC) and 2 new", diff.ChurnMatches, diff.New)
-		}
-	})
-
-	t.Run("merged functions conflict on new->old bijection", func(t *testing.T) {
-		// Two distinct old functions OldA and OldB both map into a single NewA ->
-		// len(newToOld[NewA]) == 2 -> rejected as ambiguous!
-		b := &Baseline{
-			SchemaVersion: BaselineSchemaVersion,
-			Entries: []BaselineEntry{
+			mutants: []mutator.Mutant{
+				makeMutant("p.go:NewA:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
+				makeMutant("p.go:NewB:CONDITIONALS_BOUNDARY#1", mutator.StatusLived, "<", "<="),
+				makeMutant("p.go:NewC:RETURN_ZERO#1", mutator.StatusLived, "x", "0"),
+			},
+			wantChurn: 1,
+			wantNew:   2,
+		},
+		{
+			name: "merged functions conflict on new->old bijection",
+			entries: []BaselineEntry{
 				{ID: "p.go:OldA:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
 				{ID: "p.go:OldB:CONDITIONALS_BOUNDARY#1", Original: "<", Replacement: "<="},
 			},
-		}
-		mutants := []mutator.Mutant{
-			makeMutant("p.go:NewA:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
-			makeMutant("p.go:NewA:CONDITIONALS_BOUNDARY#1", mutator.StatusLived, "<", "<="),
-		}
-		diff := CompareBaseline(b, mutants, BaselineOptions{
-			Path:         "b.json",
-			InScopeFiles: map[string]bool{"p.go": true},
-		})
-		if len(diff.ChurnMatches) != 0 || len(diff.New) != 2 {
-			t.Errorf("merge conflict should fail safely as new: churn=%+v new=%+v", diff.ChurnMatches, diff.New)
-		}
-	})
+			mutants: []mutator.Mutant{
+				makeMutant("p.go:NewA:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
+				makeMutant("p.go:NewA:CONDITIONALS_BOUNDARY#1", mutator.StatusLived, "<", "<="),
+			},
+			wantChurn: 0,
+			wantNew:   2,
+		},
+	}
 
-	t.Run("ambiguous init shift with two orphans and one survivor", func(t *testing.T) {
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &Baseline{SchemaVersion: BaselineSchemaVersion, Entries: tc.entries}
+			diff := CompareBaseline(b, tc.mutants, BaselineOptions{
+				Path:         "b.json",
+				InScopeFiles: map[string]bool{"p.go": true},
+			})
+			if len(diff.ChurnMatches) != tc.wantChurn || len(diff.New) != tc.wantNew {
+				t.Errorf("got churn=%d new=%d, want %d/%d", len(diff.ChurnMatches), len(diff.New), tc.wantChurn, tc.wantNew)
+			}
+		})
+	}
+}
+
+func TestCompareBaselineChurnAmbiguousInitShiftFailsSafelyAsNew(t *testing.T) {
+	t.Run("two orphans and one survivor", func(t *testing.T) {
 		// len(oIdxs)==2 with len(sIdxs)==1 pins len(oIdxs) != 1 independently of len(sIdxs).
 		b := &Baseline{
 			SchemaVersion: BaselineSchemaVersion,
