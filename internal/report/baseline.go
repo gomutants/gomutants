@@ -116,38 +116,35 @@ type parsedStableID struct {
 	ordinal    int
 }
 
+// cutLastByte splits s around the last occurrence of sep.
+func cutLastByte(s string, sep byte) (before, after string) {
+	idx := strings.LastIndexByte(s, sep)
+	if idx < 0 {
+		return "", ""
+	}
+	return s[:idx], s[idx+1:]
+}
+
 // parseStableID splits a StableID from the right so paths containing colons
 // still parse cleanly. Returns false on any malformed ID.
 func parseStableID(id string) (parsedStableID, bool) {
-	hashIdx := strings.LastIndexByte(id, '#')
-	if hashIdx <= 0 || hashIdx == len(id)-1 {
-		return parsedStableID{}, false
-	}
-	ordStr := id[hashIdx+1:]
-	if ordStr[0] < '1' || ordStr[0] > '9' {
+	prefix, ordStr := cutLastByte(id, '#')
+	if ordStr == "" || ordStr[0] < '1' {
 		return parsedStableID{}, false
 	}
 	ord, err := strconv.Atoi(ordStr)
-	if err != nil || ord <= 0 {
+	if err != nil {
 		return parsedStableID{}, false
 	}
-
-	prefix := id[:hashIdx]
-	typeColon := strings.LastIndexByte(prefix, ':')
-	if typeColon <= 0 || typeColon == len(prefix)-1 {
+	fileAndAnchor, typ := cutLastByte(prefix, ':')
+	if typ == "" {
 		return parsedStableID{}, false
 	}
-	typ := prefix[typeColon+1:]
-
-	fileAndAnchor := prefix[:typeColon]
-	anchorColon := strings.LastIndexByte(fileAndAnchor, ':')
-	if anchorColon <= 0 {
+	file, anchor := cutLastByte(fileAndAnchor, ':')
+	if file == "" {
 		return parsedStableID{}, false
 	}
-	file := fileAndAnchor[:anchorColon]
-	anchor := fileAndAnchor[anchorColon+1:]
 	baseAnchor, _, _ := strings.Cut(anchor, "~")
-
 	return parsedStableID{
 		file:       file,
 		anchor:     anchor,
@@ -193,10 +190,7 @@ func LoadBaseline(path, goModule string) (*Baseline, error) {
 // and git-friendly indented JSON formatting.
 func SaveBaseline(b *Baseline, path string) error {
 	normalized := normalizeBaseline(b)
-	data, err := json.MarshalIndent(normalized, "", "  ")
-	if err != nil {
-		return err
-	}
+	data, _ := json.MarshalIndent(normalized, "", "  ")
 	data = append(data, '\n')
 
 	dir := filepath.Dir(path)
@@ -235,21 +229,16 @@ func normalizeBaseline(b *Baseline) Baseline {
 		return out
 	}
 	out.GoModule = b.GoModule
-	if len(b.Entries) == 0 {
-		return out
-	}
 	entries := slices.Clone(b.Entries)
 	slices.SortFunc(entries, func(a, b BaselineEntry) int {
 		return cmp.Compare(a.ID, b.ID)
 	})
-	dedup := make([]BaselineEntry, 0, len(entries))
 	for _, e := range entries {
-		if len(dedup) > 0 && dedup[len(dedup)-1].ID == e.ID {
+		if len(out.Entries) > 0 && out.Entries[len(out.Entries)-1].ID == e.ID {
 			continue
 		}
-		dedup = append(dedup, e)
+		out.Entries = append(out.Entries, e)
 	}
-	out.Entries = dedup
 	return out
 }
 
@@ -257,9 +246,7 @@ func normalizeBaseline(b *Baseline) Baseline {
 func BaselineEqual(a, b *Baseline) bool {
 	na := normalizeBaseline(a)
 	nb := normalizeBaseline(b)
-	return na.SchemaVersion == nb.SchemaVersion &&
-		na.GoModule == nb.GoModule &&
-		slices.Equal(na.Entries, nb.Entries)
+	return na.GoModule == nb.GoModule && slices.Equal(na.Entries, nb.Entries)
 }
 
 type fileAnchor struct {
@@ -287,51 +274,82 @@ func CompareBaseline(b *Baseline, mutants []mutator.Mutant, opts BaselineOptions
 	if b != nil {
 		entries = b.Entries
 	}
-
 	diff := &BaselineDiff{
 		Path:       opts.Path,
 		Total:      len(entries),
 		MatchedIDs: make(map[string]bool),
 	}
 
-	entryByID := make(map[string]int, len(entries))
-	baselineAnchors := make(map[fileAnchor]bool, len(entries))
-	for i, e := range entries {
-		entryByID[e.ID] = i
-		if p, ok := parseStableID(e.ID); ok && p.anchor != "" {
-			baselineAnchors[fileAnchor{file: p.file, anchor: p.anchor}] = true
-		}
+	entryByID, baselineAnchors := indexBaselineEntries(entries)
+	consumed := make([]bool, len(entries))
+	allDiscoveredIDs, discoveredAnchors, unmatched := matchExactSurvivors(mutants, entryByID, consumed, diff)
+	orphans := classifyUnmatchedEntries(entries, consumed, allDiscoveredIDs, opts, diff)
+
+	// Phase 2: conservative ID-churn fallback. Under PartialScope,
+	// classifyUnmatchedEntries preserves all unmatched entries so orphans is
+	// always empty and Phase 2 performs no fallback matching.
+	orphans, unmatched = matchRepeatedDeclShift(orphans, unmatched, diff)
+	orphans, unmatched = matchRenamedFunc(orphans, unmatched, discoveredAnchors, baselineAnchors, diff)
+
+	for _, s := range unmatched {
+		diff.New = append(diff.New, s.mutant)
+	}
+	for _, o := range orphans {
+		diff.Resolved = append(diff.Resolved, o.entry)
 	}
 
-	allDiscoveredIDs := make(map[string]bool, len(mutants))
-	discoveredAnchors := make(map[fileAnchor]bool, len(mutants))
-	var unmatchedSurvivors []indexedMutant
-	consumedEntries := make([]bool, len(entries))
+	sortDiff(diff)
+	return diff
+}
 
-	// Phase 1: exact StableID match on LIVED mutants.
+func indexBaselineEntries(entries []BaselineEntry) (map[string]int, map[fileAnchor]bool) {
+	entryByID := make(map[string]int, len(entries))
+	anchors := make(map[fileAnchor]bool, len(entries))
+	for i, e := range entries {
+		entryByID[e.ID] = i
+		p, _ := parseStableID(e.ID)
+		anchors[fileAnchor{file: p.file, anchor: p.anchor}] = true
+	}
+	return entryByID, anchors
+}
+
+func matchExactSurvivors(
+	mutants []mutator.Mutant,
+	entryByID map[string]int,
+	consumed []bool,
+	diff *BaselineDiff,
+) (map[string]bool, map[fileAnchor]bool, []indexedMutant) {
+	allIDs := make(map[string]bool, len(mutants))
+	anchors := make(map[fileAnchor]bool, len(mutants))
+	var unmatched []indexedMutant
 	for _, m := range mutants {
-		allDiscoveredIDs[m.StableID] = true
-		p, ok := parseStableID(m.StableID)
-		if ok && p.anchor != "" {
-			discoveredAnchors[fileAnchor{file: p.file, anchor: p.anchor}] = true
-		}
+		allIDs[m.StableID] = true
+		p, _ := parseStableID(m.StableID)
+		anchors[fileAnchor{file: p.file, anchor: p.anchor}] = true
 		if m.Status != mutator.StatusLived {
 			continue
 		}
 		if idx, found := entryByID[m.StableID]; found {
-			consumedEntries[idx] = true
+			consumed[idx] = true
 			diff.Matched = append(diff.Matched, m)
 			diff.MatchedIDs[m.StableID] = true
 			continue
 		}
-		unmatchedSurvivors = append(unmatchedSurvivors, indexedMutant{mutant: m, parsed: p})
+		unmatched = append(unmatched, indexedMutant{mutant: m, parsed: p})
 	}
+	return allIDs, anchors, unmatched
+}
 
-	// Classify unmatched baseline entries into Preserved, Resolved, or orphan
-	// candidates for Phase-2 fallback.
+func classifyUnmatchedEntries(
+	entries []BaselineEntry,
+	consumed []bool,
+	allDiscoveredIDs map[string]bool,
+	opts BaselineOptions,
+	diff *BaselineDiff,
+) []indexedEntry {
 	var orphans []indexedEntry
 	for i, e := range entries {
-		if consumedEntries[i] {
+		if consumed[i] {
 			continue
 		}
 		p, ok := parseStableID(e.ID)
@@ -359,22 +377,7 @@ func CompareBaseline(b *Baseline, mutants []mutator.Mutant, opts BaselineOptions
 		}
 		orphans = append(orphans, indexedEntry{entry: e, parsed: p})
 	}
-
-	// Phase 2: conservative ID-churn fallback (full-scope runs only).
-	if !opts.PartialScope && len(unmatchedSurvivors) > 0 && len(orphans) > 0 {
-		orphans, unmatchedSurvivors = matchRepeatedDeclShift(orphans, unmatchedSurvivors, diff)
-		orphans, unmatchedSurvivors = matchRenamedFunc(orphans, unmatchedSurvivors, discoveredAnchors, baselineAnchors, diff)
-	}
-
-	for _, s := range unmatchedSurvivors {
-		diff.New = append(diff.New, s.mutant)
-	}
-	for _, o := range orphans {
-		diff.Resolved = append(diff.Resolved, o.entry)
-	}
-
-	sortDiff(diff)
-	return diff
+	return orphans
 }
 
 type repeatShiftKey struct {
@@ -392,9 +395,6 @@ type repeatShiftKey struct {
 func matchRepeatedDeclShift(orphans []indexedEntry, survivors []indexedMutant, diff *BaselineDiff) ([]indexedEntry, []indexedMutant) {
 	orphanBuckets := make(map[repeatShiftKey][]int)
 	for i, o := range orphans {
-		if o.parsed.baseAnchor == "" {
-			continue
-		}
 		k := repeatShiftKey{
 			file:       o.parsed.file,
 			baseAnchor: o.parsed.baseAnchor,
@@ -408,9 +408,6 @@ func matchRepeatedDeclShift(orphans []indexedEntry, survivors []indexedMutant, d
 
 	survBuckets := make(map[repeatShiftKey][]int)
 	for i, s := range survivors {
-		if s.parsed.baseAnchor == "" {
-			continue
-		}
 		k := repeatShiftKey{
 			file:       s.parsed.file,
 			baseAnchor: s.parsed.baseAnchor,
@@ -431,9 +428,6 @@ func matchRepeatedDeclShift(orphans []indexedEntry, survivors []indexedMutant, d
 		}
 		o := orphans[oIdxs[0]]
 		s := survivors[sIdxs[0]]
-		if o.parsed.anchor == s.parsed.anchor {
-			continue
-		}
 		usedOrphan[oIdxs[0]] = true
 		usedSurv[sIdxs[0]] = true
 		diff.Matched = append(diff.Matched, s.mutant)
@@ -469,71 +463,12 @@ type renameCandidate struct {
 func matchRenamedFunc(
 	orphans []indexedEntry,
 	survivors []indexedMutant,
-	discoveredAnchors map[fileAnchor]bool,
-	baselineAnchors map[fileAnchor]bool,
+	discoveredAnchors, baselineAnchors map[fileAnchor]bool,
 	diff *BaselineDiff,
 ) ([]indexedEntry, []indexedMutant) {
-	orphanBuckets := make(map[renameKey][]int)
-	for i, o := range orphans {
-		if o.parsed.anchor == "" {
-			continue
-		}
-		if discoveredAnchors[fileAnchor{file: o.parsed.file, anchor: o.parsed.anchor}] {
-			continue
-		}
-		k := renameKey{
-			file:    o.parsed.file,
-			typ:     o.parsed.typ,
-			ordinal: o.parsed.ordinal,
-			orig:    o.entry.Original,
-			repl:    o.entry.Replacement,
-		}
-		orphanBuckets[k] = append(orphanBuckets[k], i)
-	}
-
-	survBuckets := make(map[renameKey][]int)
-	for i, s := range survivors {
-		if s.parsed.anchor == "" {
-			continue
-		}
-		if baselineAnchors[fileAnchor{file: s.parsed.file, anchor: s.parsed.anchor}] {
-			continue
-		}
-		k := renameKey{
-			file:    s.parsed.file,
-			typ:     s.parsed.typ,
-			ordinal: s.parsed.ordinal,
-			orig:    s.mutant.Original,
-			repl:    s.mutant.Replacement,
-		}
-		survBuckets[k] = append(survBuckets[k], i)
-	}
-
-	var candidates []renameCandidate
-	oldToNew := make(map[fileAnchor]map[string]bool)
-	newToOld := make(map[fileAnchor]map[string]bool)
-	for k, oIdxs := range orphanBuckets {
-		sIdxs := survBuckets[k]
-		if len(oIdxs) != 1 || len(sIdxs) != 1 {
-			continue
-		}
-		o := orphans[oIdxs[0]]
-		s := survivors[sIdxs[0]]
-		if o.parsed.anchor == s.parsed.anchor {
-			continue
-		}
-		candidates = append(candidates, renameCandidate{orphanIdx: oIdxs[0], survIdx: sIdxs[0]})
-		oldKey := fileAnchor{file: o.parsed.file, anchor: o.parsed.anchor}
-		newKey := fileAnchor{file: s.parsed.file, anchor: s.parsed.anchor}
-		if oldToNew[oldKey] == nil {
-			oldToNew[oldKey] = make(map[string]bool)
-		}
-		oldToNew[oldKey][s.parsed.anchor] = true
-		if newToOld[newKey] == nil {
-			newToOld[newKey] = make(map[string]bool)
-		}
-		newToOld[newKey][o.parsed.anchor] = true
-	}
+	orphanBuckets := bucketRenameOrphans(orphans, discoveredAnchors)
+	survBuckets := bucketRenameSurvivors(survivors, baselineAnchors)
+	candidates, oldToNew, newToOld := collectRenameCandidates(orphans, survivors, orphanBuckets, survBuckets)
 
 	usedOrphan := make([]bool, len(orphans))
 	usedSurv := make([]bool, len(survivors))
@@ -557,6 +492,71 @@ func matchRenamedFunc(
 		})
 	}
 	return compactEntries(orphans, usedOrphan), compactMutants(survivors, usedSurv)
+}
+
+func bucketRenameOrphans(orphans []indexedEntry, discoveredAnchors map[fileAnchor]bool) map[renameKey][]int {
+	buckets := make(map[renameKey][]int)
+	for i, o := range orphans {
+		if o.parsed.anchor == "" || discoveredAnchors[fileAnchor{file: o.parsed.file, anchor: o.parsed.anchor}] {
+			continue
+		}
+		k := renameKey{
+			file:    o.parsed.file,
+			typ:     o.parsed.typ,
+			ordinal: o.parsed.ordinal,
+			orig:    o.entry.Original,
+			repl:    o.entry.Replacement,
+		}
+		buckets[k] = append(buckets[k], i)
+	}
+	return buckets
+}
+
+func bucketRenameSurvivors(survivors []indexedMutant, baselineAnchors map[fileAnchor]bool) map[renameKey][]int {
+	buckets := make(map[renameKey][]int)
+	for i, s := range survivors {
+		if s.parsed.anchor == "" || baselineAnchors[fileAnchor{file: s.parsed.file, anchor: s.parsed.anchor}] {
+			continue
+		}
+		k := renameKey{
+			file:    s.parsed.file,
+			typ:     s.parsed.typ,
+			ordinal: s.parsed.ordinal,
+			orig:    s.mutant.Original,
+			repl:    s.mutant.Replacement,
+		}
+		buckets[k] = append(buckets[k], i)
+	}
+	return buckets
+}
+
+func collectRenameCandidates(
+	orphans []indexedEntry,
+	survivors []indexedMutant,
+	orphanBuckets, survBuckets map[renameKey][]int,
+) ([]renameCandidate, map[fileAnchor]map[string]bool, map[fileAnchor]map[string]bool) {
+	var candidates []renameCandidate
+	oldToNew := make(map[fileAnchor]map[string]bool)
+	newToOld := make(map[fileAnchor]map[string]bool)
+	for k, oIdxs := range orphanBuckets {
+		sIdxs := survBuckets[k]
+		if len(oIdxs) != 1 || len(sIdxs) != 1 {
+			continue
+		}
+		o := orphans[oIdxs[0]]
+		s := survivors[sIdxs[0]]
+		candidates = append(candidates, renameCandidate{orphanIdx: oIdxs[0], survIdx: sIdxs[0]})
+		addAnchorLink(oldToNew, fileAnchor{file: o.parsed.file, anchor: o.parsed.anchor}, s.parsed.anchor)
+		addAnchorLink(newToOld, fileAnchor{file: s.parsed.file, anchor: s.parsed.anchor}, o.parsed.anchor)
+	}
+	return candidates, oldToNew, newToOld
+}
+
+func addAnchorLink(m map[fileAnchor]map[string]bool, key fileAnchor, target string) {
+	if m[key] == nil {
+		m[key] = make(map[string]bool)
+	}
+	m[key][target] = true
 }
 
 func compactEntries(in []indexedEntry, used []bool) []indexedEntry {
@@ -593,10 +593,7 @@ func sortDiff(diff *BaselineDiff) {
 		return cmp.Compare(a.ID, b.ID)
 	})
 	slices.SortFunc(diff.ChurnMatches, func(a, b BaselineChurnMatch) int {
-		return cmp.Or(
-			cmp.Compare(a.NewID, b.NewID),
-			cmp.Compare(a.OldID, b.OldID),
-		)
+		return cmp.Compare(a.NewID, b.NewID)
 	})
 }
 

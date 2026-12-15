@@ -347,14 +347,14 @@ func TestLoadConfigBaselineValidationAndOverride(t *testing.T) {
 		t.Errorf("Baseline = %q, want empty after CLI --baseline=", cfg.Baseline)
 	}
 
-	// YAML baseline satisfies --baseline-update requirement.
-	opts, err = parseFlags([]string{"--config", yml, "--baseline-update"})
+	// YAML baseline satisfies --baseline-update (and --baseline-force) requirement.
+	opts, err = parseFlags([]string{"--config", yml, "--baseline-update", "--baseline-force"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg, _, err = loadConfig(opts)
 	if err != nil {
-		t.Fatalf("loadConfig YAML baseline + --baseline-update: %v", err)
+		t.Fatalf("loadConfig YAML baseline + --baseline-update --baseline-force: %v", err)
 	}
 	if cfg.Baseline != ".gomutants-baseline.json" {
 		t.Errorf("Baseline = %q, want .gomutants-baseline.json", cfg.Baseline)

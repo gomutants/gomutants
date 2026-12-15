@@ -506,12 +506,17 @@ func TestApplyBaseline(t *testing.T) {
 	}
 
 	diff := &BaselineDiff{
-		Path:       ".gomutants-baseline.json",
-		Total:      2,
-		Matched:    []mutator.Mutant{mutants[0]},
-		New:        []mutator.Mutant{mutants[1]},
-		Resolved:   []BaselineEntry{{ID: "a.go:F:RETURN_ZERO#1"}},
-		MatchedIDs: map[string]bool{"a.go:F:ARITHMETIC_BASE#1": true},
+		Path:     ".gomutants-baseline.json",
+		Total:    2,
+		Matched:  []mutator.Mutant{mutants[0]},
+		New:      []mutator.Mutant{mutants[1]},
+		Resolved: []BaselineEntry{{ID: "a.go:F:RETURN_ZERO#1"}},
+		// Include the KILLED mutant's ID in MatchedIDs to pin that ApplyBaseline
+		// only marks LIVED mutations as Baselined.
+		MatchedIDs: map[string]bool{
+			"a.go:F:ARITHMETIC_BASE#1": true,
+			"a.go:F:RETURN_ZERO#1":     true,
+		},
 	}
 	r.ApplyBaseline(diff)
 

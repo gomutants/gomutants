@@ -230,22 +230,8 @@ func loadConfig(opts *cliOptions) (config.Config, runFilters, error) {
 		return config.Config{}, runFilters{}, usageErrorf("--run-mutant-id cannot be used with --dry-run: a dry run tests nothing, so there is no verdict to report")
 	}
 
-	if opts.baselineForce && !opts.baselineUpdate {
-		return config.Config{}, runFilters{}, usageErrorf("--baseline-force requires --baseline-update")
-	}
-	if opts.baselineUpdate {
-		if cfg.Baseline == "" {
-			return config.Config{}, runFilters{}, usageErrorf("--baseline-update requires --baseline <path> (or baseline in config)")
-		}
-		if cfg.DryRun {
-			return config.Config{}, runFilters{}, usageErrorf("--baseline-update cannot be used with --dry-run: a dry run tests nothing")
-		}
-		if cfg.RunMutantID != "" {
-			return config.Config{}, runFilters{}, usageErrorf("--baseline-update cannot be used with --run-mutant-id: a single-mutant run cannot rewrite the baseline")
-		}
-		if cfg.ChangedSince != "" {
-			return config.Config{}, runFilters{}, usageErrorf("--baseline-update cannot be used with --changed-since: line-scoped runs cannot rewrite the baseline")
-		}
+	if err := validateBaselineFlags(&cfg, opts); err != nil {
+		return config.Config{}, runFilters{}, err
 	}
 
 	// Checked after merging so a value from .gomutants.yml is screened
@@ -278,4 +264,26 @@ func loadConfig(opts *cliOptions) (config.Config, runFilters, error) {
 	}
 
 	return cfg, runFilters{excluder: excluder, callExcluder: callExcluder, memCap: memCap}, nil
+}
+
+func validateBaselineFlags(cfg *config.Config, opts *cliOptions) error {
+	if opts.baselineForce && !opts.baselineUpdate {
+		return usageErrorf("--baseline-force requires --baseline-update")
+	}
+	if !opts.baselineUpdate {
+		return nil
+	}
+	if cfg.Baseline == "" {
+		return usageErrorf("--baseline-update requires --baseline <path> (or baseline in config)")
+	}
+	if cfg.DryRun {
+		return usageErrorf("--baseline-update cannot be used with --dry-run: a dry run tests nothing")
+	}
+	if cfg.RunMutantID != "" {
+		return usageErrorf("--baseline-update cannot be used with --run-mutant-id: a single-mutant run cannot rewrite the baseline")
+	}
+	if cfg.ChangedSince != "" {
+		return usageErrorf("--baseline-update cannot be used with --changed-since: line-scoped runs cannot rewrite the baseline")
+	}
+	return nil
 }

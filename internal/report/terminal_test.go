@@ -1042,8 +1042,8 @@ func TestBaselineNewSurvivorsFormattingTruncationAndQuiet(t *testing.T) {
 		t.Fatalf("expected no output for empty list, got %q", buf.String())
 	}
 
-	// 22 survivors -> 20 listed + "... and 2 more (see report.json)".
-	many := make([]mutator.Mutant, 22)
+	// 21 survivors -> 20 listed + "... and 1 more (see report.json)" (kills 0->1).
+	many := make([]mutator.Mutant, maxListedNewSurvivors+1)
 	for i := range many {
 		many[i] = mutator.Mutant{
 			StableID:    fmt.Sprintf("a.go:F:ARITHMETIC_BASE#%d", i+1),
@@ -1055,12 +1055,15 @@ func TestBaselineNewSurvivorsFormattingTruncationAndQuiet(t *testing.T) {
 			Replacement: "-",
 		}
 	}
-	// Clear Original/Replacement on entry 1 to cover the fallback format too.
+	// Cover all four Original/Replacement combinations (both, only Original,
+	// only Replacement, neither) to pin the OR condition.
 	many[1].Original, many[1].Replacement = "", ""
+	many[2].Original, many[2].Replacement = "x", ""
+	many[3].Original, many[3].Replacement = "", "y"
 
 	term.BaselineNewSurvivors(many, "report.json")
 	out := buf.String()
-	if !strings.Contains(out, "New surviving mutants (22):\n") {
+	if !strings.Contains(out, "New surviving mutants (21):\n") {
 		t.Errorf("missing header in:\n%s", out)
 	}
 	if !strings.Contains(out, "  a.go:1:5  + → -  (ARITHMETIC_BASE)  [a.go:F:ARITHMETIC_BASE#1]\n") {
@@ -1069,11 +1072,27 @@ func TestBaselineNewSurvivorsFormattingTruncationAndQuiet(t *testing.T) {
 	if !strings.Contains(out, "  a.go:2:5  (ARITHMETIC_BASE)  [a.go:F:ARITHMETIC_BASE#2]\n") {
 		t.Errorf("missing no-token fallback line in:\n%s", out)
 	}
-	if !strings.Contains(out, "  ... and 2 more (see report.json)\n") {
+	if !strings.Contains(out, "  a.go:3:5  x →   (ARITHMETIC_BASE)  [a.go:F:ARITHMETIC_BASE#3]\n") {
+		t.Errorf("missing only-Original line in:\n%s", out)
+	}
+	if !strings.Contains(out, "  a.go:4:5   → y  (ARITHMETIC_BASE)  [a.go:F:ARITHMETIC_BASE#4]\n") {
+		t.Errorf("missing only-Replacement line in:\n%s", out)
+	}
+	if !strings.Contains(out, "  ... and 1 more (see report.json)\n") {
 		t.Errorf("missing truncation line in:\n%s", out)
+	}
+	if !strings.HasSuffix(out, "\n\n") {
+		t.Errorf("expected trailing blank line, got:\n%q", out)
 	}
 	if strings.Contains(out, "ARITHMETIC_BASE#21") {
 		t.Errorf("entry past cap should not be printed:\n%s", out)
+	}
+
+	// Exactly at cap (20): no "... and N more" line (kills > -> >= and 0 -> -1).
+	buf.Reset()
+	term.BaselineNewSurvivors(many[:maxListedNewSurvivors], "report.json")
+	if strings.Contains(buf.String(), "... and") {
+		t.Errorf("exact cap should not truncate:\n%s", buf.String())
 	}
 
 	// Quiet mode suppresses output.
