@@ -337,6 +337,14 @@ func TestLoadBaselineValidationErrors(t *testing.T) {
 	}
 }
 
+func entry(id, orig, repl string) BaselineEntry {
+	return BaselineEntry{ID: id, Original: orig, Replacement: repl}
+}
+
+func testBaseline(mod string, entries ...BaselineEntry) *Baseline {
+	return &Baseline{SchemaVersion: BaselineSchemaVersion, GoModule: mod, Entries: entries}
+}
+
 func makeMutant(id string, status mutator.MutantStatus, orig, repl string) mutator.Mutant {
 	p, _ := parseStableID(id)
 	return mutator.Mutant{
@@ -359,20 +367,16 @@ func TestCompareBaselineExactNewResolvedPreservedAndSorted(t *testing.T) {
 	// Place malformed-id first so continue->break in classifyUnmatchedEntries drops
 	// all subsequent entries, and allow FileExists("")==true so skipping !ok would
 	// wrongly preserve it instead of resolving it.
-	b := &Baseline{
-		SchemaVersion: BaselineSchemaVersion,
-		GoModule:      "example.com/mod",
-		Entries: []BaselineEntry{
-			{ID: "malformed-id", Original: "?", Replacement: "!"},                 // invalid ID -> resolved
-			{ID: "z_other.go:H:BRANCH_IF#1", Original: "y", Replacement: "false"}, // out of scope, exists -> preserved
-			{ID: "a_other.go:H:BRANCH_IF#1", Original: "y", Replacement: "false"}, // out of scope, exists -> preserved
-			{ID: "deleted.go:Z:BRANCH_IF#1", Original: "z", Replacement: "true"},  // out of scope, deleted -> resolved
-			{ID: "a.go:Gone:BRANCH_IF#1", Original: "x", Replacement: "true"},     // deleted func -> resolved
-			{ID: "a.go:F:ARITHMETIC_BASE#2", Original: "-", Replacement: "+"},     // now KILLED -> resolved
-			{ID: "a.go:F:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},     // still LIVED -> matched
-			{ID: "a.go:A:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},     // still LIVED -> matched
-		},
-	}
+	b := testBaseline("example.com/mod",
+		entry("malformed-id", "?", "!"),
+		entry("z_other.go:H:BRANCH_IF#1", "y", "false"),
+		entry("a_other.go:H:BRANCH_IF#1", "y", "false"),
+		entry("deleted.go:Z:BRANCH_IF#1", "z", "true"),
+		entry("a.go:Gone:BRANCH_IF#1", "x", "true"),
+		entry("a.go:F:ARITHMETIC_BASE#2", "-", "+"),
+		entry("a.go:F:ARITHMETIC_BASE#1", "+", "-"),
+		entry("a.go:A:ARITHMETIC_BASE#1", "+", "-"),
+	)
 
 	mutants := []mutator.Mutant{
 		makeMutant("a.go:F:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
@@ -438,14 +442,11 @@ func TestCompareBaselineExactNewResolvedPreservedAndSorted(t *testing.T) {
 func TestCompareBaselinePartialScopeAndNilFileExists(t *testing.T) {
 	// Under --changed-since, untouched entries (both in-scope and out-of-scope
 	// even if FileExists returns false) are Preserved, never Resolved.
-	b := &Baseline{
-		SchemaVersion: BaselineSchemaVersion,
-		Entries: []BaselineEntry{
-			{ID: "a.go:OldFunc:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
-			{ID: "a.go:Keep:BRANCH_IF#1", Original: "ok", Replacement: "true"},
-			{ID: "other.go:H:BRANCH_IF#1", Original: "y", Replacement: "false"},
-		},
-	}
+	b := testBaseline("",
+		entry("a.go:OldFunc:ARITHMETIC_BASE#1", "+", "-"),
+		entry("a.go:Keep:BRANCH_IF#1", "ok", "true"),
+		entry("other.go:H:BRANCH_IF#1", "y", "false"),
+	)
 	mutants := []mutator.Mutant{
 		makeMutant("a.go:Keep:BRANCH_IF#1", mutator.StatusLived, "ok", "true"),
 		makeMutant("a.go:NewFunc:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
@@ -520,17 +521,14 @@ func TestCompareBaselineChurnRenamedFunctionAndReceiver(t *testing.T) {
 	// Include reverse-ordered renames, a skipped package-level entry (anchor==""),
 	// a still-present anchor, a baseline-existing anchor, and an unmatched bucket
 	// before the valid matches so continue->break and sortDiff(ChurnMatches) are pinned.
-	b := &Baseline{
-		SchemaVersion: BaselineSchemaVersion,
-		Entries: []BaselineEntry{
-			{ID: "p.go::RETURN_ZERO#1", Original: "v", Replacement: "0"},
-			{ID: "p.go:Existing:BRANCH_IF#1", Original: "ok", Replacement: "true"},
-			{ID: "p.go:StillHere:BRANCH_IF#1", Original: "a", Replacement: "false"},
-			{ID: "p.go:UnmatchedOld:RETURN_TRUE#1", Original: "b", Replacement: "true"},
-			{ID: "p.go:oldHelper:CONDITIONALS_BOUNDARY#1", Original: "<", Replacement: "<="},
-			{ID: "p.go:(T).Run:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
-		},
-	}
+	b := testBaseline("",
+		entry("p.go::RETURN_ZERO#1", "v", "0"),
+		entry("p.go:Existing:BRANCH_IF#1", "ok", "true"),
+		entry("p.go:StillHere:BRANCH_IF#1", "a", "false"),
+		entry("p.go:UnmatchedOld:RETURN_TRUE#1", "b", "true"),
+		entry("p.go:oldHelper:CONDITIONALS_BOUNDARY#1", "<", "<="),
+		entry("p.go:(T).Run:ARITHMETIC_BASE#1", "+", "-"),
+	)
 	mutants := []mutator.Mutant{
 		makeMutant("p.go::RETURN_FALSE#1", mutator.StatusLived, "b", "false"),
 		makeMutant("p.go:Existing:BRANCH_IF#1", mutator.StatusLived, "ok", "true"),

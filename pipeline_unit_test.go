@@ -1654,29 +1654,23 @@ func TestPipelineCheckBaselineUpdateMode(t *testing.T) {
 		t.Errorf("forced update: calls=%d len=%d out=%q", saveCalls, len(saved.Entries), out.String())
 	}
 
-	// 4. Ratchet with --baseline-force set but 0 new survivors prints plain "Baseline updated:" (not forced).
-	out.Reset()
+	// 4 & 5. Ratchet with 0 new survivors (both with and without --baseline-force)
+	// prints plain "Baseline updated:" (not forced).
 	mr.baselineDiff = &report.BaselineDiff{
 		Path:     "b.json",
 		Total:    2,
 		Matched:  []mutator.Mutant{surv1},
 		Resolved: []report.BaselineEntry{{ID: "a.go:Old:RETURN_ZERO#1"}},
 	}
-	if err := mr.checkThresholds(&report.Report{MutantsLived: 1}); err != nil {
-		t.Fatalf("force-with-0-new ratchet: %v", err)
-	}
-	if !strings.Contains(out.String(), "Baseline updated: b.json") {
-		t.Errorf("expected plain Baseline updated line, got %q", out.String())
-	}
-
-	// 5. Plain ratchet without --baseline-force saves and prints "Baseline updated:".
-	out.Reset()
-	mr.opts.baselineForce = false
-	if err := mr.checkThresholds(&report.Report{MutantsLived: 1}); err != nil {
-		t.Fatalf("plain ratchet: %v", err)
-	}
-	if !strings.Contains(out.String(), "Baseline updated: b.json") {
-		t.Errorf("expected plain Baseline updated line, got %q", out.String())
+	for _, force := range []bool{true, false} {
+		out.Reset()
+		mr.opts.baselineForce = force
+		if err := mr.checkThresholds(&report.Report{MutantsLived: 1}); err != nil {
+			t.Fatalf("ratchet (force=%v): %v", force, err)
+		}
+		if !strings.Contains(out.String(), "Baseline updated: b.json") {
+			t.Errorf("ratchet (force=%v): expected plain Baseline updated line, got %q", force, out.String())
+		}
 	}
 
 	// 6. Unchanged baseline skips saving.
