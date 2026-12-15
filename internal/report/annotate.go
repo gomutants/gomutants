@@ -10,15 +10,17 @@ import (
 )
 
 // WriteGitHubAnnotations writes one ::warning:: workflow command per LIVED
-// mutant in r to w. The format is consumed by GitHub Actions and surfaces
-// as inline annotations on the PR diff. See:
+// mutant in r to w, skipping mutants marked Baselined so legacy survivors do
+// not drown out new regressions under GitHub's annotation cap. The format is
+// consumed by GitHub Actions and surfaces as inline annotations on the PR diff.
+// See:
 // https://docs.github.com/en/actions/using-workflows/workflow-commands-for-github-actions
 func WriteGitHubAnnotations(w io.Writer, r *Report) error {
 	livedStatus := mutator.StatusLived.String()
 	bw := bufio.NewWriter(w)
 	for _, f := range r.Files {
 		for _, m := range f.Mutations {
-			if m.Status != livedStatus {
+			if m.Status != livedStatus || m.Baselined {
 				continue
 			}
 			fmt.Fprintf(

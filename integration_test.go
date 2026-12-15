@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gomutants/gomutants/internal/report"
@@ -407,5 +409,233 @@ func TestIntegrationIdiomatic(t *testing.T) {
 		if _, ok := seen[typ]; !ok {
 			t.Errorf("expected at least one %s mutant in report", typ)
 		}
+	}
+}
+
+func TestIntegrationBaselineLifecycle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	dir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	origOut, origErr := stdout, stderr
+	t.Cleanup(func() { stdout, stderr = origOut, origErr })
+
+	writeSrc := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeSrc("go.mod", "module example.com/baselinetest\n\ngo 1.24\n")
+	writeSrc("math.go", `package baselinetest
+
+var initVal int
+
+func init() {
+	initVal = 1 + 0
+}
+
+func Add(a, b int) int {
+	return a + b
+}
+`)
+	// Weak test: covers Add and initVal without checking exact values, so both
+	// ARITHMETIC_BASE mutants survive.
+	writeSrc("math_test.go", `package baselinetest
+
+import "testing"
+
+func TestAdd(t *testing.T) {
+	_ = Add(0, 0)
+	_ = initVal
+}
+`)
+
+	basePath := filepath.Join(dir, ".gomutants-baseline.json")
+	outPath := filepath.Join(dir, "report.json")
+
+	runCaptured := func(extra ...string) (string, string, error) {
+		var outBuf, errBuf bytes.Buffer
+		stdout, stderr = &outBuf, &errBuf
+		args := append([]string{"-w", "2", "--cache=off", "--only", "ARITHMETIC_BASE", "-o", outPath}, extra...)
+		args = append(args, "./...")
+		err := run(context.Background(), args)
+		return outBuf.String(), errBuf.String(), err
+	}
+
+	// 1. Bootstrap creates baseline with 2 survivors and exits 0.
+	if _, _, err := runCaptured("--baseline", basePath, "--baseline-update"); err != nil {
+		t.Fatalf("bootstrap --baseline-update: %v", err)
+	}
+	b, err := report.LoadBaseline(basePath, "example.com/baselinetest")
+	if err != nil {
+		t.Fatalf("LoadBaseline after bootstrap: %v", err)
+	}
+	if len(b.Entries) != 2 {
+		t.Fatalf("bootstrap entries = %+v, want 2", b.Entries)
+	}
+
+	// 2. Normal check with same survivors exits 0 and suppresses GitHub annotations.
+	outStr, _, err := runCaptured("--baseline", basePath, "--annotations=github")
+	if err != nil {
+		t.Fatalf("baselined check should pass: %v", err)
+	}
+	if strings.Contains(outStr, "::warning ") {
+		t.Errorf("baselined survivors should not emit GitHub annotations:\n%s", outStr)
+	}
+	r := loadReport(t, outPath)
+	if r.Baseline == nil || r.Baseline.Matched != 2 || r.Baseline.New != 0 {
+		t.Fatalf("report.Baseline = %+v, want matched=2 new=0", r.Baseline)
+	}
+
+	// 3. Introducing a new survivor fails check with exit 10, annotates only the
+	// new survivor, and --baseline-update refuses to overwrite without --baseline-force.
+	writeSrc("math.go", `package baselinetest
+
+var initVal int
+
+func init() {
+	initVal = 1 + 0
+}
+
+func Add(a, b int) int {
+	return a + b
+}
+
+func Sub(a, b int) int {
+	return a - b
+}
+`)
+	writeSrc("math_test.go", `package baselinetest
+
+import "testing"
+
+func TestMath(t *testing.T) {
+	_ = Add(0, 0)
+	_ = Sub(0, 0)
+	_ = initVal
+}
+`)
+
+	outStr, _, err = runCaptured("--baseline", basePath, "--annotations=github")
+	if gotCode := exitCodeForError(err); gotCode != exitCodeEfficacy {
+		t.Fatalf("new survivor exit code = %d (err=%v), want %d", gotCode, err, exitCodeEfficacy)
+	}
+	if strings.Count(outStr, "::warning ") != 1 {
+		t.Errorf("expected exactly 1 GitHub annotation for the new survivor, got:\n%s", outStr)
+	}
+
+	beforeBytes, err := os.ReadFile(basePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = runCaptured("--baseline", basePath, "--baseline-update")
+	if gotCode := exitCodeForError(err); gotCode != exitCodeEfficacy {
+		t.Fatalf("refused --baseline-update exit code = %d (err=%v), want %d", gotCode, err, exitCodeEfficacy)
+	}
+	afterRefuseBytes, err := os.ReadFile(basePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeBytes, afterRefuseBytes) {
+		t.Error("refused --baseline-update modified baseline file")
+	}
+
+	// 4. --baseline-update --baseline-force accepts the new survivor (3 entries).
+	if _, _, err := runCaptured("--baseline", basePath, "--baseline-update", "--baseline-force"); err != nil {
+		t.Fatalf("forced update: %v", err)
+	}
+	b, err = report.LoadBaseline(basePath, "example.com/baselinetest")
+	if err != nil || len(b.Entries) != 3 {
+		t.Fatalf("after forced update: len=%d err=%v", len(b.Entries), err)
+	}
+
+	// 5. Fixing Sub kills its mutant; --baseline-update ratchets baseline back to 2.
+	writeSrc("math_test.go", `package baselinetest
+
+import "testing"
+
+func TestMath(t *testing.T) {
+	_ = Add(0, 0)
+	if Sub(5, 3) != 2 {
+		t.Fatal("wrong sub")
+	}
+	_ = initVal
+}
+`)
+	if _, _, err := runCaptured("--baseline", basePath, "--baseline-update"); err != nil {
+		t.Fatalf("ratchet update: %v", err)
+	}
+	b, err = report.LoadBaseline(basePath, "example.com/baselinetest")
+	if err != nil || len(b.Entries) != 2 {
+		t.Fatalf("after ratchet: entries=%+v err=%v, want 2", b.Entries, err)
+	}
+
+	// 6. ID-churn fallback: rename Add -> Sum and insert an init() above the
+	// baselined init(). Check mode passes with churn warnings; --baseline-update
+	// refreshes the IDs in the baseline file.
+	writeSrc("math.go", `package baselinetest
+
+var initVal int
+
+func init() {}
+
+func init() {
+	initVal = 1 + 0
+}
+
+func Sum(a, b int) int {
+	return a + b
+}
+
+func Sub(a, b int) int {
+	return a - b
+}
+`)
+	writeSrc("math_test.go", `package baselinetest
+
+import "testing"
+
+func TestMath(t *testing.T) {
+	_ = Sum(0, 0)
+	if Sub(5, 3) != 2 {
+		t.Fatal("wrong sub")
+	}
+	_ = initVal
+}
+`)
+	_, errStr, err := runCaptured("--baseline", basePath)
+	if err != nil {
+		t.Fatalf("ID-churn check should pass: %v (stderr=%q)", err, errStr)
+	}
+	if !strings.Contains(errStr, "repeated-decl-shift") || !strings.Contains(errStr, "function-renamed") {
+		t.Errorf("expected both churn warnings on stderr, got:\n%s", errStr)
+	}
+
+	if _, _, err := runCaptured("--baseline", basePath, "--baseline-update"); err != nil {
+		t.Fatalf("ID-churn refresh update: %v", err)
+	}
+	b, err = report.LoadBaseline(basePath, "example.com/baselinetest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotIDs []string
+	for _, e := range b.Entries {
+		gotIDs = append(gotIDs, e.ID)
+	}
+	if !strings.Contains(strings.Join(gotIDs, ","), "math.go:Sum:ARITHMETIC_BASE#1") ||
+		!strings.Contains(strings.Join(gotIDs, ","), "math.go:init~2:ARITHMETIC_BASE#1") {
+		t.Errorf("refreshed baseline IDs = %v, want Sum and init~2", gotIDs)
 	}
 }

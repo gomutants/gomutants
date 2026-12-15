@@ -34,6 +34,8 @@ type runOptions struct {
 	annotations       string
 	thresholdEfficacy float64
 	thresholdMcover   float64
+	baselineUpdate    bool
+	baselineForce     bool
 }
 
 // parseConfigFlags binds every CLI flag directly onto cfg and o and parses
@@ -104,6 +106,9 @@ func parseConfigFlags(args []string, cfg *config.Config, o *cliOptions, out io.W
 	// position within the string matters.
 	fs.StringVar(&cfg.RunMutantID, "run-mutant-id", cfg.RunMutantID, "run only the mutant with this stable `id` (the id field of a JSON report entry; a unique prefix is accepted). Skips the incremental cache for that mutant so the verdict is always freshly measured")
 	fs.StringVar(&cfg.Cache, "cache", cfg.Cache, "path to incremental-analysis cache file; skips mutants whose source package and covering tests are byte-identical to the cached run. Default .gomutants-cache.json. Pass --cache=off to disable")
+	fs.StringVar(&cfg.Baseline, "baseline", cfg.Baseline, "path to committed baseline file of known surviving mutants; exit 10 only on new survivors absent from the baseline (empty disables)")
+	fs.BoolVar(&o.baselineUpdate, "baseline-update", false, "create or shrink (ratchet) the --baseline file; refuses to rewrite if new survivors exist unless --baseline-force is also passed")
+	fs.BoolVar(&o.baselineForce, "baseline-force", false, "with --baseline-update, allow overwriting the baseline even when new surviving mutants exist")
 	fs.StringVar(&o.annotations, "annotations", "", "emit annotations for surviving mutants (values: github)")
 	fs.StringVar(&o.strykerOutput, "stryker-output", "", "also write a Stryker mutation-testing-elements report at this path (HTML viewer / dashboard)")
 	fs.StringVar(&o.htmlOutput, "html-output", "", "also write a self-contained interactive HTML mutation report at this path (Stryker mutation-testing-elements viewer, no network deps)")
@@ -223,6 +228,24 @@ func loadConfig(opts *cliOptions) (config.Config, runFilters, error) {
 	// also a config-file key.
 	if cfg.RunMutantID != "" && cfg.DryRun {
 		return config.Config{}, runFilters{}, usageErrorf("--run-mutant-id cannot be used with --dry-run: a dry run tests nothing, so there is no verdict to report")
+	}
+
+	if opts.baselineForce && !opts.baselineUpdate {
+		return config.Config{}, runFilters{}, usageErrorf("--baseline-force requires --baseline-update")
+	}
+	if opts.baselineUpdate {
+		if cfg.Baseline == "" {
+			return config.Config{}, runFilters{}, usageErrorf("--baseline-update requires --baseline <path> (or baseline in config)")
+		}
+		if cfg.DryRun {
+			return config.Config{}, runFilters{}, usageErrorf("--baseline-update cannot be used with --dry-run: a dry run tests nothing")
+		}
+		if cfg.RunMutantID != "" {
+			return config.Config{}, runFilters{}, usageErrorf("--baseline-update cannot be used with --run-mutant-id: a single-mutant run cannot rewrite the baseline")
+		}
+		if cfg.ChangedSince != "" {
+			return config.Config{}, runFilters{}, usageErrorf("--baseline-update cannot be used with --changed-since: line-scoped runs cannot rewrite the baseline")
+		}
 	}
 
 	// Checked after merging so a value from .gomutants.yml is screened

@@ -164,3 +164,24 @@ func TestWriteGitHubAnnotations_EscapesNewlinesInOriginal(t *testing.T) {
 		t.Errorf("expected newline in Original to be encoded as %%0A, got: %q", buf.String())
 	}
 }
+
+func TestWriteGitHubAnnotations_SkipsBaselinedSurvivors(t *testing.T) {
+	r := &Report{
+		Files: []FileReport{{
+			FileName: "a.go",
+			Mutations: []MutationReport{
+				{ID: "a.go:F:ARITHMETIC_BASE#1", Type: "ARITHMETIC_BASE", Status: "LIVED", Line: 10, Column: 1, Original: "+", Replacement: "-", Baselined: true},
+				{ID: "a.go:F:BRANCH_IF#1", Type: "BRANCH_IF", Status: "LIVED", Line: 20, Column: 2, Original: "ok", Replacement: "true", Baselined: false},
+			},
+		}},
+	}
+	var buf bytes.Buffer
+	if err := WriteGitHubAnnotations(&buf, r); err != nil {
+		t.Fatalf("WriteGitHubAnnotations: %v", err)
+	}
+	got := strings.TrimRight(buf.String(), "\n")
+	want := "::warning file=a.go,line=20,col=2::Mutant LIVED — BRANCH_IF (ok → true)"
+	if got != want {
+		t.Errorf("annotations = %q, want %q", got, want)
+	}
+}

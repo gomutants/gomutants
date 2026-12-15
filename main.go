@@ -212,6 +212,8 @@ var (
 	getwdFunc              = os.Getwd
 	cacheLoadFunc          = cache.Load
 	cacheSaveFunc          = cache.Save
+	baselineLoadFunc       = report.LoadBaseline
+	baselineSaveFunc       = report.SaveBaseline
 	resolveCoverPkgFunc    = discover.ResolvePackages
 	resolveDepsFunc        = discover.ResolveDeps
 	goVersionFunc          = runGoVersion
@@ -318,6 +320,9 @@ func run(ctx context.Context, args []string) error {
 	// otherwise pass or fail on a partial measurement. Read here, so an
 	// interrupt while the reports are written doesn't fail a complete run.
 	interrupted := ctx.Err()
+	if interrupted == nil && mr.cfg.Baseline != "" {
+		mr.evaluateBaseline()
+	}
 
 	r, err := mr.writeReports()
 	if err != nil {

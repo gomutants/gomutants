@@ -1,0 +1,634 @@
+package report
+
+import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/gomutants/gomutants/internal/mutator"
+)
+
+// BaselineSchemaVersion is the on-disk schema version for committed baseline
+// files. Bump only on incompatible layout changes so teams never suffer
+// unexpected invalidation across routine gomutants upgrades.
+const BaselineSchemaVersion = 1
+
+// Baseline is a committed snapshot of known surviving mutants used by
+// `--baseline` / `--baseline-update` ratchet mode. It intentionally omits
+// line numbers, timestamps, and tool versions so routine edits and upgrades
+// produce minimal git diffs.
+type Baseline struct {
+	SchemaVersion int             `json:"schema_version"`
+	GoModule      string          `json:"go_module"`
+	Entries       []BaselineEntry `json:"entries"`
+}
+
+// BaselineEntry records one known surviving mutant by its function-anchored
+// StableID along with its original and replacement tokens for conservative
+// ID-churn fallback matching and readable diffs.
+type BaselineEntry struct {
+	ID          string `json:"id"`
+	Original    string `json:"original,omitempty"`
+	Replacement string `json:"replacement,omitempty"`
+}
+
+// BaselineChurnMatch records a conservative fallback match where an orphaned
+// baseline entry was paired with a surviving mutant whose StableID changed
+// due to a documented ID-churn event (repeated declaration shift or function
+// rename).
+type BaselineChurnMatch struct {
+	OldID  string `json:"old_id"`
+	NewID  string `json:"new_id"`
+	Reason string `json:"reason"`
+}
+
+// BaselineReport summarizes baseline comparison results inside the JSON report.
+type BaselineReport struct {
+	Path         string               `json:"path"`
+	Total        int                  `json:"total"`
+	Matched      int                  `json:"matched"`
+	New          int                  `json:"new"`
+	Resolved     int                  `json:"resolved"`
+	ChurnMatched int                  `json:"churn_matched,omitempty"`
+	ChurnMatches []BaselineChurnMatch `json:"churn_matches,omitempty"`
+}
+
+// BaselineOptions configures how CompareBaseline interprets run scope.
+type BaselineOptions struct {
+	Path string
+	// InScopeFiles holds the module-relative slash paths of production files
+	// resolved in this run. Baseline entries outside this set are either
+	// Preserved (if the file still exists) or Resolved (if deleted on disk).
+	InScopeFiles map[string]bool
+	// PartialScope is true when the run only tested a subset of lines or
+	// mutants within in-scope files (e.g. --changed-since or --run-mutant-id).
+	// Under PartialScope, untouched baseline entries are never marked Resolved
+	// and Phase-2 ID-churn fallback is disabled so unmatched survivors fail
+	// safely as new.
+	PartialScope bool
+	// FileExists reports whether a module-relative slash path still exists on
+	// disk. Used when !PartialScope to prune entries for deleted files outside
+	// InScopeFiles. When nil, out-of-scope entries are always Preserved.
+	FileExists func(relSlashPath string) bool
+}
+
+// BaselineDiff is the structured outcome of comparing a run's mutants against
+// a loaded Baseline.
+type BaselineDiff struct {
+	Path         string
+	Total        int
+	Matched      []mutator.Mutant
+	New          []mutator.Mutant
+	Resolved     []BaselineEntry
+	Preserved    []BaselineEntry
+	ChurnMatches []BaselineChurnMatch
+	MatchedIDs   map[string]bool
+}
+
+// ToReport converts diff into the JSON-serializable BaselineReport summary.
+func (d *BaselineDiff) ToReport() *BaselineReport {
+	if d == nil {
+		return nil
+	}
+	return &BaselineReport{
+		Path:         d.Path,
+		Total:        d.Total,
+		Matched:      len(d.Matched),
+		New:          len(d.New),
+		Resolved:     len(d.Resolved),
+		ChurnMatched: len(d.ChurnMatches),
+		ChurnMatches: slices.Clone(d.ChurnMatches),
+	}
+}
+
+// parsedStableID is the decomposed form of "<file>:<anchor>:<TYPE>#<ordinal>".
+type parsedStableID struct {
+	file       string
+	anchor     string
+	baseAnchor string
+	typ        string
+	ordinal    int
+}
+
+// parseStableID splits a StableID from the right so paths containing colons
+// still parse cleanly. Returns false on any malformed ID.
+func parseStableID(id string) (parsedStableID, bool) {
+	hashIdx := strings.LastIndexByte(id, '#')
+	if hashIdx <= 0 || hashIdx == len(id)-1 {
+		return parsedStableID{}, false
+	}
+	ordStr := id[hashIdx+1:]
+	if ordStr[0] < '1' || ordStr[0] > '9' {
+		return parsedStableID{}, false
+	}
+	ord, err := strconv.Atoi(ordStr)
+	if err != nil || ord <= 0 {
+		return parsedStableID{}, false
+	}
+
+	prefix := id[:hashIdx]
+	typeColon := strings.LastIndexByte(prefix, ':')
+	if typeColon <= 0 || typeColon == len(prefix)-1 {
+		return parsedStableID{}, false
+	}
+	typ := prefix[typeColon+1:]
+
+	fileAndAnchor := prefix[:typeColon]
+	anchorColon := strings.LastIndexByte(fileAndAnchor, ':')
+	if anchorColon <= 0 {
+		return parsedStableID{}, false
+	}
+	file := fileAndAnchor[:anchorColon]
+	anchor := fileAndAnchor[anchorColon+1:]
+	baseAnchor, _, _ := strings.Cut(anchor, "~")
+
+	return parsedStableID{
+		file:       file,
+		anchor:     anchor,
+		baseAnchor: baseAnchor,
+		typ:        typ,
+		ordinal:    ord,
+	}, true
+}
+
+// LoadBaseline reads and validates a baseline file from path. When goModule
+// and the file's go_module are both non-empty, they must match.
+func LoadBaseline(path, goModule string) (*Baseline, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading baseline %s: %w", path, err)
+	}
+	var b Baseline
+	if err := json.Unmarshal(data, &b); err != nil {
+		return nil, fmt.Errorf("parsing baseline %s: %w", path, err)
+	}
+	if b.SchemaVersion != BaselineSchemaVersion {
+		return nil, fmt.Errorf("baseline %s: unsupported schema_version %d (supported: %d)",
+			path, b.SchemaVersion, BaselineSchemaVersion)
+	}
+	if b.GoModule != "" && goModule != "" && b.GoModule != goModule {
+		return nil, fmt.Errorf("baseline %s belongs to module %q, current module is %q",
+			path, b.GoModule, goModule)
+	}
+	seen := make(map[string]bool, len(b.Entries))
+	for i, e := range b.Entries {
+		if _, ok := parseStableID(e.ID); !ok {
+			return nil, fmt.Errorf("baseline %s: entry %d has invalid mutant id %q", path, i, e.ID)
+		}
+		if seen[e.ID] {
+			return nil, fmt.Errorf("baseline %s: duplicate mutant id %q", path, e.ID)
+		}
+		seen[e.ID] = true
+	}
+	return &b, nil
+}
+
+// SaveBaseline writes b to path atomically with deterministic entry ordering
+// and git-friendly indented JSON formatting.
+func SaveBaseline(b *Baseline, path string) error {
+	normalized := normalizeBaseline(b)
+	data, err := json.MarshalIndent(normalized, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".gomutants-baseline-*.tmp")
+	if err != nil {
+		return err
+	}
+	return commitBaselineTempFile(tmp, data, path)
+}
+
+func commitBaselineTempFile(tmp *os.File, data []byte, dst string) error {
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+
+	// CreateTemp uses 0600; set 0644 since baseline files are committed to git.
+	chmodErr := tmp.Chmod(0o644)
+	_, writeErr := tmp.Write(data)
+	closeErr := tmp.Close()
+	if err := errors.Join(chmodErr, writeErr, closeErr); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, dst)
+}
+
+// normalizeBaseline returns a copy of b stamped with BaselineSchemaVersion and
+// sorted, deduplicated entries (never nil, so empty baselines serialize as []).
+func normalizeBaseline(b *Baseline) Baseline {
+	out := Baseline{
+		SchemaVersion: BaselineSchemaVersion,
+		Entries:       []BaselineEntry{},
+	}
+	if b == nil {
+		return out
+	}
+	out.GoModule = b.GoModule
+	if len(b.Entries) == 0 {
+		return out
+	}
+	entries := slices.Clone(b.Entries)
+	slices.SortFunc(entries, func(a, b BaselineEntry) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	dedup := make([]BaselineEntry, 0, len(entries))
+	for _, e := range entries {
+		if len(dedup) > 0 && dedup[len(dedup)-1].ID == e.ID {
+			continue
+		}
+		dedup = append(dedup, e)
+	}
+	out.Entries = dedup
+	return out
+}
+
+// BaselineEqual reports whether two baselines hold identical normalized state.
+func BaselineEqual(a, b *Baseline) bool {
+	na := normalizeBaseline(a)
+	nb := normalizeBaseline(b)
+	return na.SchemaVersion == nb.SchemaVersion &&
+		na.GoModule == nb.GoModule &&
+		slices.Equal(na.Entries, nb.Entries)
+}
+
+type fileAnchor struct {
+	file   string
+	anchor string
+}
+
+type indexedEntry struct {
+	entry  BaselineEntry
+	parsed parsedStableID
+}
+
+type indexedMutant struct {
+	mutant mutator.Mutant
+	parsed parsedStableID
+}
+
+// CompareBaseline matches LIVED mutants against b using two phases:
+//  1. Exact StableID match.
+//  2. Conservative ID-churn fallback (only when !opts.PartialScope) for
+//     repeated-declaration shifts (e.g. inserted func init()) and renamed
+//     functions/receivers. Any ambiguous match fails safely as New.
+func CompareBaseline(b *Baseline, mutants []mutator.Mutant, opts BaselineOptions) *BaselineDiff {
+	var entries []BaselineEntry
+	if b != nil {
+		entries = b.Entries
+	}
+
+	diff := &BaselineDiff{
+		Path:       opts.Path,
+		Total:      len(entries),
+		MatchedIDs: make(map[string]bool),
+	}
+
+	entryByID := make(map[string]int, len(entries))
+	baselineAnchors := make(map[fileAnchor]bool, len(entries))
+	for i, e := range entries {
+		entryByID[e.ID] = i
+		if p, ok := parseStableID(e.ID); ok && p.anchor != "" {
+			baselineAnchors[fileAnchor{file: p.file, anchor: p.anchor}] = true
+		}
+	}
+
+	allDiscoveredIDs := make(map[string]bool, len(mutants))
+	discoveredAnchors := make(map[fileAnchor]bool, len(mutants))
+	var unmatchedSurvivors []indexedMutant
+	consumedEntries := make([]bool, len(entries))
+
+	// Phase 1: exact StableID match on LIVED mutants.
+	for _, m := range mutants {
+		allDiscoveredIDs[m.StableID] = true
+		p, ok := parseStableID(m.StableID)
+		if ok && p.anchor != "" {
+			discoveredAnchors[fileAnchor{file: p.file, anchor: p.anchor}] = true
+		}
+		if m.Status != mutator.StatusLived {
+			continue
+		}
+		if idx, found := entryByID[m.StableID]; found {
+			consumedEntries[idx] = true
+			diff.Matched = append(diff.Matched, m)
+			diff.MatchedIDs[m.StableID] = true
+			continue
+		}
+		unmatchedSurvivors = append(unmatchedSurvivors, indexedMutant{mutant: m, parsed: p})
+	}
+
+	// Classify unmatched baseline entries into Preserved, Resolved, or orphan
+	// candidates for Phase-2 fallback.
+	var orphans []indexedEntry
+	for i, e := range entries {
+		if consumedEntries[i] {
+			continue
+		}
+		p, ok := parseStableID(e.ID)
+		if !ok {
+			diff.Resolved = append(diff.Resolved, e)
+			continue
+		}
+		if !opts.InScopeFiles[p.file] {
+			if !opts.PartialScope && opts.FileExists != nil && !opts.FileExists(p.file) {
+				diff.Resolved = append(diff.Resolved, e)
+			} else {
+				diff.Preserved = append(diff.Preserved, e)
+			}
+			continue
+		}
+		if opts.PartialScope {
+			diff.Preserved = append(diff.Preserved, e)
+			continue
+		}
+		// If the exact ID still exists in discovery (now KILLED, EQUIVALENT,
+		// NOT_COVERED, etc.), it did not churn — it was resolved.
+		if allDiscoveredIDs[e.ID] {
+			diff.Resolved = append(diff.Resolved, e)
+			continue
+		}
+		orphans = append(orphans, indexedEntry{entry: e, parsed: p})
+	}
+
+	// Phase 2: conservative ID-churn fallback (full-scope runs only).
+	if !opts.PartialScope && len(unmatchedSurvivors) > 0 && len(orphans) > 0 {
+		orphans, unmatchedSurvivors = matchRepeatedDeclShift(orphans, unmatchedSurvivors, diff)
+		orphans, unmatchedSurvivors = matchRenamedFunc(orphans, unmatchedSurvivors, discoveredAnchors, baselineAnchors, diff)
+	}
+
+	for _, s := range unmatchedSurvivors {
+		diff.New = append(diff.New, s.mutant)
+	}
+	for _, o := range orphans {
+		diff.Resolved = append(diff.Resolved, o.entry)
+	}
+
+	sortDiff(diff)
+	return diff
+}
+
+type repeatShiftKey struct {
+	file       string
+	baseAnchor string
+	typ        string
+	ordinal    int
+	orig       string
+	repl       string
+}
+
+// matchRepeatedDeclShift handles repeated declarations whose occurrence suffix
+// shifted (e.g. inserting a new func init() turns init -> init~2). Matches
+// strictly 1-to-1 per bucket; any ambiguity leaves survivors unmatched.
+func matchRepeatedDeclShift(orphans []indexedEntry, survivors []indexedMutant, diff *BaselineDiff) ([]indexedEntry, []indexedMutant) {
+	orphanBuckets := make(map[repeatShiftKey][]int)
+	for i, o := range orphans {
+		if o.parsed.baseAnchor == "" {
+			continue
+		}
+		k := repeatShiftKey{
+			file:       o.parsed.file,
+			baseAnchor: o.parsed.baseAnchor,
+			typ:        o.parsed.typ,
+			ordinal:    o.parsed.ordinal,
+			orig:       o.entry.Original,
+			repl:       o.entry.Replacement,
+		}
+		orphanBuckets[k] = append(orphanBuckets[k], i)
+	}
+
+	survBuckets := make(map[repeatShiftKey][]int)
+	for i, s := range survivors {
+		if s.parsed.baseAnchor == "" {
+			continue
+		}
+		k := repeatShiftKey{
+			file:       s.parsed.file,
+			baseAnchor: s.parsed.baseAnchor,
+			typ:        s.parsed.typ,
+			ordinal:    s.parsed.ordinal,
+			orig:       s.mutant.Original,
+			repl:       s.mutant.Replacement,
+		}
+		survBuckets[k] = append(survBuckets[k], i)
+	}
+
+	usedOrphan := make([]bool, len(orphans))
+	usedSurv := make([]bool, len(survivors))
+	for k, oIdxs := range orphanBuckets {
+		sIdxs := survBuckets[k]
+		if len(oIdxs) != 1 || len(sIdxs) != 1 {
+			continue
+		}
+		o := orphans[oIdxs[0]]
+		s := survivors[sIdxs[0]]
+		if o.parsed.anchor == s.parsed.anchor {
+			continue
+		}
+		usedOrphan[oIdxs[0]] = true
+		usedSurv[sIdxs[0]] = true
+		diff.Matched = append(diff.Matched, s.mutant)
+		diff.MatchedIDs[s.mutant.StableID] = true
+		diff.ChurnMatches = append(diff.ChurnMatches, BaselineChurnMatch{
+			OldID:  o.entry.ID,
+			NewID:  s.mutant.StableID,
+			Reason: "repeated-decl-shift",
+		})
+	}
+	return compactEntries(orphans, usedOrphan), compactMutants(survivors, usedSurv)
+}
+
+type renameKey struct {
+	file    string
+	typ     string
+	ordinal int
+	orig    string
+	repl    string
+}
+
+type renameCandidate struct {
+	orphanIdx int
+	survIdx   int
+}
+
+// matchRenamedFunc handles a renamed function or receiver type change within
+// the same file. Requires:
+//   - old anchor no longer appears anywhere in the file's discovered mutants;
+//   - new anchor did not exist in the loaded baseline for that file;
+//   - strict 1-to-1 match on (file, type, ordinal, original, replacement);
+//   - consistent per-file 1-to-1 mapping between old and new anchors.
+func matchRenamedFunc(
+	orphans []indexedEntry,
+	survivors []indexedMutant,
+	discoveredAnchors map[fileAnchor]bool,
+	baselineAnchors map[fileAnchor]bool,
+	diff *BaselineDiff,
+) ([]indexedEntry, []indexedMutant) {
+	orphanBuckets := make(map[renameKey][]int)
+	for i, o := range orphans {
+		if o.parsed.anchor == "" {
+			continue
+		}
+		if discoveredAnchors[fileAnchor{file: o.parsed.file, anchor: o.parsed.anchor}] {
+			continue
+		}
+		k := renameKey{
+			file:    o.parsed.file,
+			typ:     o.parsed.typ,
+			ordinal: o.parsed.ordinal,
+			orig:    o.entry.Original,
+			repl:    o.entry.Replacement,
+		}
+		orphanBuckets[k] = append(orphanBuckets[k], i)
+	}
+
+	survBuckets := make(map[renameKey][]int)
+	for i, s := range survivors {
+		if s.parsed.anchor == "" {
+			continue
+		}
+		if baselineAnchors[fileAnchor{file: s.parsed.file, anchor: s.parsed.anchor}] {
+			continue
+		}
+		k := renameKey{
+			file:    s.parsed.file,
+			typ:     s.parsed.typ,
+			ordinal: s.parsed.ordinal,
+			orig:    s.mutant.Original,
+			repl:    s.mutant.Replacement,
+		}
+		survBuckets[k] = append(survBuckets[k], i)
+	}
+
+	var candidates []renameCandidate
+	oldToNew := make(map[fileAnchor]map[string]bool)
+	newToOld := make(map[fileAnchor]map[string]bool)
+	for k, oIdxs := range orphanBuckets {
+		sIdxs := survBuckets[k]
+		if len(oIdxs) != 1 || len(sIdxs) != 1 {
+			continue
+		}
+		o := orphans[oIdxs[0]]
+		s := survivors[sIdxs[0]]
+		if o.parsed.anchor == s.parsed.anchor {
+			continue
+		}
+		candidates = append(candidates, renameCandidate{orphanIdx: oIdxs[0], survIdx: sIdxs[0]})
+		oldKey := fileAnchor{file: o.parsed.file, anchor: o.parsed.anchor}
+		newKey := fileAnchor{file: s.parsed.file, anchor: s.parsed.anchor}
+		if oldToNew[oldKey] == nil {
+			oldToNew[oldKey] = make(map[string]bool)
+		}
+		oldToNew[oldKey][s.parsed.anchor] = true
+		if newToOld[newKey] == nil {
+			newToOld[newKey] = make(map[string]bool)
+		}
+		newToOld[newKey][o.parsed.anchor] = true
+	}
+
+	usedOrphan := make([]bool, len(orphans))
+	usedSurv := make([]bool, len(survivors))
+	for _, c := range candidates {
+		o := orphans[c.orphanIdx]
+		s := survivors[c.survIdx]
+		oldKey := fileAnchor{file: o.parsed.file, anchor: o.parsed.anchor}
+		newKey := fileAnchor{file: s.parsed.file, anchor: s.parsed.anchor}
+		// Reject any anchor that maps to/from multiple distinct anchors.
+		if len(oldToNew[oldKey]) != 1 || len(newToOld[newKey]) != 1 {
+			continue
+		}
+		usedOrphan[c.orphanIdx] = true
+		usedSurv[c.survIdx] = true
+		diff.Matched = append(diff.Matched, s.mutant)
+		diff.MatchedIDs[s.mutant.StableID] = true
+		diff.ChurnMatches = append(diff.ChurnMatches, BaselineChurnMatch{
+			OldID:  o.entry.ID,
+			NewID:  s.mutant.StableID,
+			Reason: "function-renamed",
+		})
+	}
+	return compactEntries(orphans, usedOrphan), compactMutants(survivors, usedSurv)
+}
+
+func compactEntries(in []indexedEntry, used []bool) []indexedEntry {
+	out := make([]indexedEntry, 0, len(in))
+	for i, e := range in {
+		if !used[i] {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func compactMutants(in []indexedMutant, used []bool) []indexedMutant {
+	out := make([]indexedMutant, 0, len(in))
+	for i, m := range in {
+		if !used[i] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func sortDiff(diff *BaselineDiff) {
+	slices.SortFunc(diff.Matched, func(a, b mutator.Mutant) int {
+		return cmp.Compare(a.StableID, b.StableID)
+	})
+	slices.SortFunc(diff.New, func(a, b mutator.Mutant) int {
+		return cmp.Compare(a.StableID, b.StableID)
+	})
+	slices.SortFunc(diff.Resolved, func(a, b BaselineEntry) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	slices.SortFunc(diff.Preserved, func(a, b BaselineEntry) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	slices.SortFunc(diff.ChurnMatches, func(a, b BaselineChurnMatch) int {
+		return cmp.Or(
+			cmp.Compare(a.NewID, b.NewID),
+			cmp.Compare(a.OldID, b.OldID),
+		)
+	})
+}
+
+// BuildUpdatedBaseline constructs the next baseline state from diff. Matched
+// survivors are recorded under their current StableIDs (refreshing any churned
+// IDs), out-of-scope Preserved entries are retained, and New survivors are
+// included only when acceptNew is true (initial bootstrap or --baseline-force).
+func BuildUpdatedBaseline(goModule string, diff *BaselineDiff, acceptNew bool) *Baseline {
+	var entries []BaselineEntry
+	if diff != nil {
+		for _, m := range diff.Matched {
+			entries = append(entries, BaselineEntry{
+				ID:          m.StableID,
+				Original:    m.Original,
+				Replacement: m.Replacement,
+			})
+		}
+		entries = append(entries, diff.Preserved...)
+		if acceptNew {
+			for _, m := range diff.New {
+				entries = append(entries, BaselineEntry{
+					ID:          m.StableID,
+					Original:    m.Original,
+					Replacement: m.Replacement,
+				})
+			}
+		}
+	}
+	norm := normalizeBaseline(&Baseline{
+		SchemaVersion: BaselineSchemaVersion,
+		GoModule:      goModule,
+		Entries:       entries,
+	})
+	return &norm
+}

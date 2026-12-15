@@ -987,3 +987,100 @@ func TestBeginProgressResetsState(t *testing.T) {
 		t.Errorf("FinishProgress after BeginProgress = %q, want newline", got)
 	}
 }
+
+func TestSummaryAndRecheckHintWithBaseline(t *testing.T) {
+	var buf bytes.Buffer
+	term := NewTerminal(&buf, 0, false, false)
+
+	// Baseline with churn matches and 0 new survivors: Summary includes churn count,
+	// RecheckHint stays quiet because every survivor is baselined.
+	r := &Report{
+		MutantsKilled: 5,
+		MutantsLived:  2,
+		TestEfficacy:  71.43,
+		Baseline: &BaselineReport{
+			Path:         "b.json",
+			Total:        3,
+			Matched:      2,
+			New:          0,
+			Resolved:     1,
+			ChurnMatched: 1,
+		},
+	}
+	term.Summary(r)
+	if !strings.Contains(buf.String(), "  Baseline:     2 known (1 ID-churn), 0 new, 1 resolved\n") {
+		t.Errorf("Summary missing churn baseline line, got:\n%s", buf.String())
+	}
+	buf.Reset()
+	term.RecheckHint(r)
+	if buf.Len() != 0 {
+		t.Errorf("RecheckHint should not print when Baseline.New == 0, got:\n%s", buf.String())
+	}
+
+	// Baseline without churn and with 1 new survivor: plain Baseline line + RecheckHint prints.
+	r.Baseline.ChurnMatched = 0
+	r.Baseline.New = 1
+	buf.Reset()
+	term.Summary(r)
+	if !strings.Contains(buf.String(), "  Baseline:     2 known, 1 new, 1 resolved\n") {
+		t.Errorf("Summary missing plain baseline line, got:\n%s", buf.String())
+	}
+	buf.Reset()
+	term.RecheckHint(r)
+	if !strings.Contains(buf.String(), "--run-mutant-id") {
+		t.Errorf("RecheckHint should print when Baseline.New > 0, got:\n%s", buf.String())
+	}
+}
+
+func TestBaselineNewSurvivorsFormattingTruncationAndQuiet(t *testing.T) {
+	var buf bytes.Buffer
+	term := NewTerminal(&buf, 0, false, false)
+
+	// Empty list prints nothing.
+	term.BaselineNewSurvivors(nil, "report.json")
+	if buf.Len() != 0 {
+		t.Fatalf("expected no output for empty list, got %q", buf.String())
+	}
+
+	// 22 survivors -> 20 listed + "... and 2 more (see report.json)".
+	many := make([]mutator.Mutant, 22)
+	for i := range many {
+		many[i] = mutator.Mutant{
+			StableID:    fmt.Sprintf("a.go:F:ARITHMETIC_BASE#%d", i+1),
+			Type:        mutator.ArithmeticBase,
+			RelFile:     "a.go",
+			Line:        i + 1,
+			Col:         5,
+			Original:    "+",
+			Replacement: "-",
+		}
+	}
+	// Clear Original/Replacement on entry 1 to cover the fallback format too.
+	many[1].Original, many[1].Replacement = "", ""
+
+	term.BaselineNewSurvivors(many, "report.json")
+	out := buf.String()
+	if !strings.Contains(out, "New surviving mutants (22):\n") {
+		t.Errorf("missing header in:\n%s", out)
+	}
+	if !strings.Contains(out, "  a.go:1:5  + → -  (ARITHMETIC_BASE)  [a.go:F:ARITHMETIC_BASE#1]\n") {
+		t.Errorf("missing formatted mutant line in:\n%s", out)
+	}
+	if !strings.Contains(out, "  a.go:2:5  (ARITHMETIC_BASE)  [a.go:F:ARITHMETIC_BASE#2]\n") {
+		t.Errorf("missing no-token fallback line in:\n%s", out)
+	}
+	if !strings.Contains(out, "  ... and 2 more (see report.json)\n") {
+		t.Errorf("missing truncation line in:\n%s", out)
+	}
+	if strings.Contains(out, "ARITHMETIC_BASE#21") {
+		t.Errorf("entry past cap should not be printed:\n%s", out)
+	}
+
+	// Quiet mode suppresses output.
+	buf.Reset()
+	quietTerm := NewTerminal(&buf, 0, false, true)
+	quietTerm.BaselineNewSurvivors(many[:1], "report.json")
+	if buf.Len() != 0 {
+		t.Errorf("quiet mode should suppress BaselineNewSurvivors, got %q", buf.String())
+	}
+}

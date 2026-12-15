@@ -90,6 +90,11 @@ type Config struct {
 	// it, not just tests in its own package. Off by default; see flags.go
 	// for the -coverpkg conflict guard.
 	Integration bool `yaml:"integration"`
+	// Baseline is the path to a committed baseline file of known surviving
+	// mutants (ratchet mode). Empty disables baseline checking. Update and
+	// force flags are deliberately CLI-only so a committed config can never
+	// silently rewrite the baseline.
+	Baseline string `yaml:"baseline"`
 }
 
 // Built-in default values exposed as package-level constants so CLI flag

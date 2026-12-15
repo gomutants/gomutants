@@ -632,3 +632,19 @@ func TestDefaultMemoryCapValue(t *testing.T) {
 		t.Errorf("NoMemoryCap=%d, want -1", NoMemoryCap)
 	}
 }
+
+func TestLoadBaselineFieldAndRejectUpdateInYAML(t *testing.T) {
+	cfg, err := loadYAML(t, "baseline: .gomutants-baseline.json\n")
+	if err != nil {
+		t.Fatalf("Load baseline: %v", err)
+	}
+	if cfg.Baseline != ".gomutants-baseline.json" {
+		t.Errorf("Baseline = %q, want .gomutants-baseline.json", cfg.Baseline)
+	}
+	// baseline-update and baseline-force are CLI-only and must be rejected in YAML.
+	for _, key := range []string{"baseline-update: true\n", "baseline-force: true\n"} {
+		if _, err := loadYAML(t, key); err == nil {
+			t.Errorf("expected error for CLI-only YAML key %q", key)
+		}
+	}
+}

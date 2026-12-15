@@ -487,4 +487,44 @@ func TestGenerateEmitsIDEvenWhenEmpty(t *testing.T) {
 	if !strings.Contains(string(data), `"id":""`) {
 		t.Errorf("expected an empty id key to be present, got: %s", data)
 	}
+	if strings.Contains(string(data), `"baseline"`) || strings.Contains(string(data), `"baselined"`) {
+		t.Errorf("baseline fields should be omitted when inactive, got: %s", data)
+	}
+}
+
+func TestApplyBaseline(t *testing.T) {
+	mutants := []mutator.Mutant{
+		{ID: 1, StableID: "a.go:F:ARITHMETIC_BASE#1", Type: mutator.ArithmeticBase, RelFile: "a.go", Line: 1, Col: 1, Status: mutator.StatusLived},
+		{ID: 2, StableID: "a.go:F:BRANCH_IF#1", Type: mutator.BranchIf, RelFile: "a.go", Line: 2, Col: 1, Status: mutator.StatusLived},
+		{ID: 3, StableID: "a.go:F:RETURN_ZERO#1", Type: mutator.ReturnZero, RelFile: "a.go", Line: 3, Col: 1, Status: mutator.StatusKilled},
+	}
+	r := Generate(mutants, "mod", time.Second, 0, 0)
+	// nil diff is a no-op.
+	r.ApplyBaseline(nil)
+	if r.Baseline != nil {
+		t.Fatalf("ApplyBaseline(nil) set Baseline=%+v", r.Baseline)
+	}
+
+	diff := &BaselineDiff{
+		Path:       ".gomutants-baseline.json",
+		Total:      2,
+		Matched:    []mutator.Mutant{mutants[0]},
+		New:        []mutator.Mutant{mutants[1]},
+		Resolved:   []BaselineEntry{{ID: "a.go:F:RETURN_ZERO#1"}},
+		MatchedIDs: map[string]bool{"a.go:F:ARITHMETIC_BASE#1": true},
+	}
+	r.ApplyBaseline(diff)
+
+	if r.Baseline == nil || r.Baseline.Matched != 1 || r.Baseline.New != 1 || r.Baseline.Resolved != 1 {
+		t.Fatalf("r.Baseline = %+v", r.Baseline)
+	}
+	if !r.Files[0].Mutations[0].Baselined {
+		t.Error("matched LIVED mutation should have Baselined=true")
+	}
+	if r.Files[0].Mutations[1].Baselined {
+		t.Error("new LIVED mutation should have Baselined=false")
+	}
+	if r.Files[0].Mutations[2].Baselined {
+		t.Error("KILLED mutation should have Baselined=false")
+	}
 }
