@@ -188,9 +188,6 @@ func (b *headTailBuffer) Write(p []byte) (int, error) {
 	fill := min(len(p), b.limit-len(b.tail))
 	b.tail = append(b.tail, p[:fill]...)
 	p = p[fill:]
-	if len(p) == 0 {
-		return n, nil
-	}
 
 	b.omitted += len(p)
 	p = p[max(0, len(p)-b.limit):]

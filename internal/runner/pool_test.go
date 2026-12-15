@@ -904,10 +904,10 @@ func TestHeadTailBuffer(t *testing.T) {
 			want:   "abcd\n[... 5 bytes of output omitted ...]\njklm",
 		},
 		{
-			name:   "single write larger than twice limit",
+			name:   "single write larger than four times limit",
 			limit:  3,
-			writes: []string{"0123456789"},
-			want:   "012\n[... 4 bytes of output omitted ...]\n789",
+			writes: []string{"0123456789abc"},
+			want:   "012\n[... 7 bytes of output omitted ...]\nabc",
 		},
 	}
 
