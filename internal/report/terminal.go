@@ -320,8 +320,8 @@ func (t *Terminal) BaselineNewSurvivors(newSurvivors []mutator.Mutant, reportPat
 
 func baselineSummary(b *BaselineReport) string {
 	if b.ChurnMatched > 0 {
-		return fmt.Sprintf("%d known (%d ID-churn), %d new, %d resolved",
-			b.Matched, b.ChurnMatched, b.New, b.Resolved)
+		return fmt.Sprintf("%d known, %d new (%d suspected ID-churn), %d resolved",
+			b.Matched, b.New, b.ChurnMatched, b.Resolved)
 	}
 	return fmt.Sprintf("%d known, %d new, %d resolved", b.Matched, b.New, b.Resolved)
 }

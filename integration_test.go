@@ -631,14 +631,17 @@ func TestMath(t *testing.T) {
 	_ = initVal
 }
 `)
+	// Check mode treats suspected ID-churn pairings as New (exit 10) with stderr
+	// diagnostics so a delete+add regression can never silently pass CI.
 	_, errStr, err := f.run("--baseline", f.basePath)
-	if err != nil {
-		f.t.Fatalf("ID-churn check should pass: %v (stderr=%q)", err, errStr)
+	if gotCode := exitCodeForError(err); gotCode != exitCodeEfficacy {
+		f.t.Fatalf("ID-churn check exit code = %d (err=%v), want %d", gotCode, err, exitCodeEfficacy)
 	}
 	if !strings.Contains(errStr, "repeated-decl-shift") || !strings.Contains(errStr, "function-renamed") {
 		f.t.Errorf("expected both churn warnings on stderr, got:\n%s", errStr)
 	}
 
+	// --baseline-update refreshes suspected churn pairings without --baseline-force.
 	if _, _, err := f.run("--baseline", f.basePath, "--baseline-update"); err != nil {
 		f.t.Fatalf("ID-churn refresh update: %v", err)
 	}
@@ -649,5 +652,10 @@ func TestMath(t *testing.T) {
 	joined := strings.Join(gotIDs, ",")
 	if !strings.Contains(joined, "math.go:Sum:ARITHMETIC_BASE#1") || !strings.Contains(joined, "math.go:init~2:ARITHMETIC_BASE#1") {
 		f.t.Errorf("refreshed baseline IDs = %v, want Sum and init~2", gotIDs)
+	}
+
+	// Follow-up check mode now passes with exit 0.
+	if _, _, err := f.run("--baseline", f.basePath); err != nil {
+		f.t.Fatalf("check after ID-churn refresh should pass: %v", err)
 	}
 }

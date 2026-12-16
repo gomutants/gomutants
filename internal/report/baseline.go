@@ -1,6 +1,7 @@
 package report
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -66,6 +67,16 @@ type BaselineOptions struct {
 	// resolved in this run. Baseline entries outside this set are either
 	// Preserved (if the file still exists) or Resolved (if deleted on disk).
 	InScopeFiles map[string]bool
+	// EnabledTypes, when non-nil, restricts scope to the listed MutationType
+	// names (e.g. when --only or --disable narrows the mutator set). Unmatched
+	// baseline entries whose type is outside EnabledTypes are Preserved rather
+	// than Resolved so narrowed mutator runs never wipe unrelated entries.
+	EnabledTypes map[string]bool
+	// SuppressedIDs holds the StableIDs of mutants dropped by source
+	// directives (//gomutants:disable*) or --exclude-calls. Including them
+	// keeps suppressed baseline entries out of Phase-2 ID-churn fallback so
+	// unrelated new survivors cannot hijack them.
+	SuppressedIDs []string
 	// PartialScope is true when the run only tested a subset of lines or
 	// mutants within in-scope files (e.g. --changed-since or --run-mutant-id).
 	// Under PartialScope, untouched baseline entries are never marked Resolved
@@ -105,6 +116,30 @@ func (d *BaselineDiff) ToReport() *BaselineReport {
 		ChurnMatched: len(d.ChurnMatches),
 		ChurnMatches: slices.Clone(d.ChurnMatches),
 	}
+}
+
+// UnmatchedNewCount returns the number of New survivors that are not paired
+// with a suspected ID-churn match in ChurnMatches.
+func (d *BaselineDiff) UnmatchedNewCount() int {
+	if d == nil {
+		return 0
+	}
+	churnNew := churnNewIDSet(d.ChurnMatches)
+	n := 0
+	for _, m := range d.New {
+		if !churnNew[m.StableID] {
+			n++
+		}
+	}
+	return n
+}
+
+func churnNewIDSet(matches []BaselineChurnMatch) map[string]bool {
+	set := make(map[string]bool, len(matches))
+	for _, cm := range matches {
+		set[cm.NewID] = true
+	}
+	return set
 }
 
 // parsedStableID is the decomposed form of "<file>:<anchor>:<TYPE>#<ordinal>".
@@ -187,11 +222,15 @@ func LoadBaseline(path, goModule string) (*Baseline, error) {
 }
 
 // SaveBaseline writes b to path atomically with deterministic entry ordering
-// and git-friendly indented JSON formatting.
+// and git-friendly indented JSON formatting (without HTML-escaping operators
+// like <, >, or &).
 func SaveBaseline(b *Baseline, path string) error {
 	normalized := normalizeBaseline(b)
-	data, _ := json.MarshalIndent(normalized, "", "  ")
-	data = append(data, '\n')
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(normalized)
 
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -201,7 +240,7 @@ func SaveBaseline(b *Baseline, path string) error {
 	if err != nil {
 		return err
 	}
-	return commitBaselineTempFile(tmp, data, path)
+	return commitBaselineTempFile(tmp, buf.Bytes(), path)
 }
 
 func commitBaselineTempFile(tmp *os.File, data []byte, dst string) error {
@@ -265,10 +304,15 @@ type indexedMutant struct {
 }
 
 // CompareBaseline matches LIVED mutants against b using two phases:
-//  1. Exact StableID match.
-//  2. Conservative ID-churn fallback (only when !opts.PartialScope) for
+//  1. Exact StableID match (also verifying stored Original/Replacement tokens
+//     when present, so a newly inserted expression that shifts ordinals cannot
+//     hijack an older entry's ID).
+//  2. Conservative ID-churn detection (only when !opts.PartialScope) for
 //     repeated-declaration shifts (e.g. inserted func init()) and renamed
-//     functions/receivers. Any ambiguous match fails safely as New.
+//     functions/receivers. Because rename/shift heuristics cannot distinguish
+//     a rename from a delete+add, Phase-2 pairings stay in diff.New (failing
+//     check mode with exit 10) and are recorded in diff.ChurnMatches so
+//     --baseline-update can refresh them without --baseline-force.
 func CompareBaseline(b *Baseline, mutants []mutator.Mutant, opts BaselineOptions) *BaselineDiff {
 	var entries []BaselineEntry
 	if b != nil {
@@ -282,14 +326,14 @@ func CompareBaseline(b *Baseline, mutants []mutator.Mutant, opts BaselineOptions
 
 	entryByID, baselineAnchors := indexBaselineEntries(entries)
 	consumed := make([]bool, len(entries))
-	allDiscoveredIDs, discoveredAnchors, unmatched := matchExactSurvivors(mutants, entryByID, consumed, diff)
-	orphans := classifyUnmatchedEntries(entries, consumed, allDiscoveredIDs, opts, diff)
+	discovered, unmatched := matchExactSurvivors(mutants, opts.SuppressedIDs, entries, entryByID, consumed, diff)
+	orphans := classifyUnmatchedEntries(entries, consumed, discovered, opts, diff)
 
-	// Phase 2: conservative ID-churn fallback. Under PartialScope,
-	// classifyUnmatchedEntries preserves all unmatched entries so orphans is
-	// always empty and Phase 2 performs no fallback matching.
+	// Phase 2: conservative ID-churn detection. Under PartialScope,
+	// classifyUnmatchedEntries preserves all untouched entries so orphans is
+	// always empty and Phase 2 performs no fallback pairing.
 	orphans, unmatched = matchRepeatedDeclShift(orphans, unmatched, diff)
-	orphans, unmatched = matchRenamedFunc(orphans, unmatched, discoveredAnchors, baselineAnchors, diff)
+	orphans, unmatched = matchRenamedFunc(orphans, unmatched, discovered.anchors, baselineAnchors, diff)
 
 	for _, s := range unmatched {
 		diff.New = append(diff.New, s.mutant)
@@ -313,37 +357,66 @@ func indexBaselineEntries(entries []BaselineEntry) (map[string]int, map[fileAnch
 	return entryByID, anchors
 }
 
+type discoveredIndex struct {
+	resolvedIDs map[string]bool
+	infraIDs    map[string]bool
+	anchors     map[fileAnchor]bool
+}
+
+// tokensMatch reports whether a baseline entry's stored original/replacement
+// tokens match m. Hand-crafted entries that omit both tokens match any mutant;
+// when either token is stored, both must match m exactly.
+func tokensMatch(e BaselineEntry, m mutator.Mutant) bool {
+	if e.Original == "" && e.Replacement == "" {
+		return true
+	}
+	return e.Original == m.Original && e.Replacement == m.Replacement
+}
+
 func matchExactSurvivors(
 	mutants []mutator.Mutant,
+	suppressedIDs []string,
+	entries []BaselineEntry,
 	entryByID map[string]int,
 	consumed []bool,
 	diff *BaselineDiff,
-) (map[string]bool, map[fileAnchor]bool, []indexedMutant) {
-	allIDs := make(map[string]bool, len(mutants))
-	anchors := make(map[fileAnchor]bool, len(mutants))
+) (discoveredIndex, []indexedMutant) {
+	discovered := discoveredIndex{
+		resolvedIDs: make(map[string]bool),
+		infraIDs:    make(map[string]bool),
+		anchors:     make(map[fileAnchor]bool),
+	}
 	var unmatched []indexedMutant
 	for _, m := range mutants {
-		allIDs[m.StableID] = true
 		p, _ := parseStableID(m.StableID)
-		anchors[fileAnchor{file: p.file, anchor: p.anchor}] = true
-		if m.Status != mutator.StatusLived {
-			continue
+		discovered.anchors[fileAnchor{file: p.file, anchor: p.anchor}] = true
+		switch m.Status {
+		case mutator.StatusLived:
+			if idx, found := entryByID[m.StableID]; found && tokensMatch(entries[idx], m) {
+				consumed[idx] = true
+				diff.Matched = append(diff.Matched, m)
+				diff.MatchedIDs[m.StableID] = true
+			} else {
+				unmatched = append(unmatched, indexedMutant{mutant: m, parsed: p})
+			}
+		case mutator.StatusInfraError:
+			discovered.infraIDs[m.StableID] = true
+		default:
+			discovered.resolvedIDs[m.StableID] = true
 		}
-		if idx, found := entryByID[m.StableID]; found {
-			consumed[idx] = true
-			diff.Matched = append(diff.Matched, m)
-			diff.MatchedIDs[m.StableID] = true
-			continue
-		}
-		unmatched = append(unmatched, indexedMutant{mutant: m, parsed: p})
 	}
-	return allIDs, anchors, unmatched
+	for _, id := range suppressedIDs {
+		discovered.resolvedIDs[id] = true
+		p, _ := parseStableID(id)
+		discovered.anchors[fileAnchor{file: p.file, anchor: p.anchor}] = true
+	}
+	return discovered, unmatched
 }
 
 func classifyUnmatchedEntries(
 	entries []BaselineEntry,
 	consumed []bool,
-	allDiscoveredIDs map[string]bool,
+	discovered discoveredIndex,
 	opts BaselineOptions,
 	diff *BaselineDiff,
 ) []indexedEntry {
@@ -352,16 +425,20 @@ func classifyUnmatchedEntries(
 		if consumed[i] {
 			continue
 		}
-		if orphan, ok := classifyUnmatchedEntry(e, allDiscoveredIDs, opts, diff); ok {
+		if orphan, ok := classifyUnmatchedEntry(e, discovered, opts, diff); ok {
 			orphans = append(orphans, orphan)
 		}
 	}
 	return orphans
 }
 
+func isTypeOutOfScope(enabled map[string]bool, typ string) bool {
+	return enabled != nil && !enabled[typ]
+}
+
 func classifyUnmatchedEntry(
 	e BaselineEntry,
-	allDiscoveredIDs map[string]bool,
+	discovered discoveredIndex,
 	opts BaselineOptions,
 	diff *BaselineDiff,
 ) (indexedEntry, bool) {
@@ -370,7 +447,21 @@ func classifyUnmatchedEntry(
 		diff.Resolved = append(diff.Resolved, e)
 		return indexedEntry{}, false
 	}
-	if opts.PartialScope {
+	// An INFRA ERROR mutant produced no verdict: preserve the entry rather than
+	// reporting it resolved or letting Phase-2 churn match it.
+	if discovered.infraIDs[e.ID] {
+		diff.Preserved = append(diff.Preserved, e)
+		return indexedEntry{}, false
+	}
+	// If the exact ID still exists in discovery (now KILLED, EQUIVALENT,
+	// NOT_COVERED, suppressed, etc.), it did not churn — it was resolved.
+	// Checked before PartialScope so explicitly resolved entries under
+	// --changed-since or --run-mutant-id are reported accurately.
+	if discovered.resolvedIDs[e.ID] {
+		diff.Resolved = append(diff.Resolved, e)
+		return indexedEntry{}, false
+	}
+	if opts.PartialScope || isTypeOutOfScope(opts.EnabledTypes, p.typ) {
 		diff.Preserved = append(diff.Preserved, e)
 		return indexedEntry{}, false
 	}
@@ -380,12 +471,6 @@ func classifyUnmatchedEntry(
 		} else {
 			diff.Preserved = append(diff.Preserved, e)
 		}
-		return indexedEntry{}, false
-	}
-	// If the exact ID still exists in discovery (now KILLED, EQUIVALENT,
-	// NOT_COVERED, etc.), it did not churn — it was resolved.
-	if allDiscoveredIDs[e.ID] {
-		diff.Resolved = append(diff.Resolved, e)
 		return indexedEntry{}, false
 	}
 	return indexedEntry{entry: e, parsed: p}, true
@@ -441,8 +526,7 @@ func matchRepeatedDeclShift(orphans []indexedEntry, survivors []indexedMutant, d
 		s := survivors[sIdxs[0]]
 		usedOrphan[oIdxs[0]] = true
 		usedSurv[sIdxs[0]] = true
-		diff.Matched = append(diff.Matched, s.mutant)
-		diff.MatchedIDs[s.mutant.StableID] = true
+		diff.New = append(diff.New, s.mutant)
 		diff.ChurnMatches = append(diff.ChurnMatches, BaselineChurnMatch{
 			OldID:  o.entry.ID,
 			NewID:  s.mutant.StableID,
@@ -494,8 +578,7 @@ func matchRenamedFunc(
 		}
 		usedOrphan[c.orphanIdx] = true
 		usedSurv[c.survIdx] = true
-		diff.Matched = append(diff.Matched, s.mutant)
-		diff.MatchedIDs[s.mutant.StableID] = true
+		diff.New = append(diff.New, s.mutant)
 		diff.ChurnMatches = append(diff.ChurnMatches, BaselineChurnMatch{
 			OldID:  o.entry.ID,
 			NewID:  s.mutant.StableID,
@@ -608,28 +691,29 @@ func sortDiff(diff *BaselineDiff) {
 	})
 }
 
-// BuildUpdatedBaseline constructs the next baseline state from diff. Matched
-// survivors are recorded under their current StableIDs (refreshing any churned
-// IDs), out-of-scope Preserved entries are retained, and New survivors are
+func entryFromMutant(m mutator.Mutant) BaselineEntry {
+	return BaselineEntry{
+		ID:          m.StableID,
+		Original:    m.Original,
+		Replacement: m.Replacement,
+	}
+}
+
+// BuildUpdatedBaseline constructs the next baseline state from diff. Exact
+// Matched survivors, out-of-scope Preserved entries, and ID-churn refreshed
+// survivors (paired in ChurnMatches) are retained; genuinely New survivors are
 // included only when acceptNew is true (initial bootstrap or --baseline-force).
 func BuildUpdatedBaseline(goModule string, diff *BaselineDiff, acceptNew bool) *Baseline {
 	var entries []BaselineEntry
 	if diff != nil {
+		churnNew := churnNewIDSet(diff.ChurnMatches)
 		for _, m := range diff.Matched {
-			entries = append(entries, BaselineEntry{
-				ID:          m.StableID,
-				Original:    m.Original,
-				Replacement: m.Replacement,
-			})
+			entries = append(entries, entryFromMutant(m))
 		}
 		entries = append(entries, diff.Preserved...)
-		if acceptNew {
-			for _, m := range diff.New {
-				entries = append(entries, BaselineEntry{
-					ID:          m.StableID,
-					Original:    m.Original,
-					Replacement: m.Replacement,
-				})
+		for _, m := range diff.New {
+			if acceptNew || churnNew[m.StableID] {
+				entries = append(entries, entryFromMutant(m))
 			}
 		}
 	}

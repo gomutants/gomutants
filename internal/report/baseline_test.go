@@ -140,6 +140,9 @@ func TestSaveAndLoadBaselineRoundTrip(t *testing.T) {
 	if !strings.HasSuffix(string(raw), "\n") {
 		t.Error("saved baseline should end with a trailing newline")
 	}
+	if !strings.Contains(string(raw), `"original": "x > 0"`) {
+		t.Errorf("saved baseline should not HTML-escape operators:\n%s", raw)
+	}
 	if runtime.GOOS != "windows" {
 		refDir := filepath.Join(t.TempDir(), "ref")
 		if err := os.Mkdir(refDir, 0o755); err != nil {
@@ -440,15 +443,19 @@ func TestCompareBaselineExactNewResolvedPreservedAndSorted(t *testing.T) {
 }
 
 func TestCompareBaselinePartialScopeAndNilFileExists(t *testing.T) {
-	// Under --changed-since, untouched entries (both in-scope and out-of-scope
-	// even if FileExists returns false) are Preserved, never Resolved.
+	// Under --changed-since / --run-mutant-id, untouched entries (both in-scope
+	// and out-of-scope even if FileExists returns false) are Preserved, while an
+	// entry explicitly tested and killed in this run is marked Resolved, and
+	// Phase-2 churn fallback stays disabled.
 	b := testBaseline("",
 		entry("a.go:OldFunc:ARITHMETIC_BASE#1", "+", "-"),
+		entry("a.go:Killed:ARITHMETIC_BASE#1", "*", "/"),
 		entry("a.go:Keep:BRANCH_IF#1", "ok", "true"),
 		entry("other.go:H:BRANCH_IF#1", "y", "false"),
 	)
 	mutants := []mutator.Mutant{
 		makeMutant("a.go:Keep:BRANCH_IF#1", mutator.StatusLived, "ok", "true"),
+		makeMutant("a.go:Killed:ARITHMETIC_BASE#1", mutator.StatusKilled, "*", "/"),
 		makeMutant("a.go:NewFunc:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
 	}
 
@@ -458,9 +465,12 @@ func TestCompareBaselinePartialScopeAndNilFileExists(t *testing.T) {
 		PartialScope: true,
 		FileExists:   func(string) bool { return false },
 	})
-	if len(diff.Matched) != 1 || len(diff.New) != 1 || len(diff.Resolved) != 0 || len(diff.Preserved) != 2 {
-		t.Errorf("PartialScope diff = matched:%d new:%d resolved:%d preserved:%d, want 1/1/0/2",
+	if len(diff.Matched) != 1 || len(diff.New) != 1 || len(diff.Resolved) != 1 || len(diff.Preserved) != 2 {
+		t.Errorf("PartialScope diff = matched:%d new:%d resolved:%d preserved:%d, want 1/1/1/2",
 			len(diff.Matched), len(diff.New), len(diff.Resolved), len(diff.Preserved))
+	}
+	if len(diff.Resolved) != 1 || diff.Resolved[0].ID != "a.go:Killed:ARITHMETIC_BASE#1" {
+		t.Errorf("PartialScope Resolved = %+v, want [a.go:Killed:ARITHMETIC_BASE#1]", diff.Resolved)
 	}
 
 	// Nil FileExists preserves out-of-scope entries even in full-scope mode.
@@ -473,9 +483,118 @@ func TestCompareBaselinePartialScopeAndNilFileExists(t *testing.T) {
 	}
 }
 
+func TestCompareBaselineEnabledTypesInfraAndSuppressed(t *testing.T) {
+	b := testBaseline("example.com/mod",
+		entry("a.go:DisabledType:BRANCH_IF#1", "ok", "true"),
+		entry("a.go:EnabledGone:ARITHMETIC_BASE#1", "-", "+"),
+		entry("a.go:InfraErr:ARITHMETIC_BASE#1", "*", "/"),
+		entry("a.go:Suppressed:ARITHMETIC_BASE#1", "+", "-"),
+		entry("a.go:SuppressedAnchor:ARITHMETIC_BASE#2", "%", "*"),
+		entry("a.go:init:ARITHMETIC_BASE#1", "+", "-"),
+	)
+	mutants := []mutator.Mutant{
+		makeMutant("a.go:InfraErr:ARITHMETIC_BASE#1", mutator.StatusInfraError, "*", "/"),
+		// New survivors with matching tokens must NOT hijack InfraErr, Suppressed,
+		// SuppressedAnchor (rename), or suppressed init (repeated-decl-shift).
+		makeMutant("a.go:NewA:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
+		makeMutant("a.go:NewB:ARITHMETIC_BASE#1", mutator.StatusLived, "*", "/"),
+		makeMutant("a.go:NewC:ARITHMETIC_BASE#2", mutator.StatusLived, "%", "*"),
+		makeMutant("a.go:init~2:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
+	}
+
+	diff := CompareBaseline(b, mutants, BaselineOptions{
+		Path:         "b.json",
+		InScopeFiles: map[string]bool{"a.go": true},
+		EnabledTypes: map[string]bool{"ARITHMETIC_BASE": true},
+		SuppressedIDs: []string{
+			"a.go:Suppressed:ARITHMETIC_BASE#1",
+			"a.go:SuppressedAnchor:ARITHMETIC_BASE#1",
+			"a.go:init:ARITHMETIC_BASE#1",
+		},
+	})
+	if len(diff.ChurnMatches) != 0 {
+		t.Errorf("expected 0 churn matches, got %+v", diff.ChurnMatches)
+	}
+	assertMutantIDs(t, diff.New, []string{
+		"a.go:NewA:ARITHMETIC_BASE#1",
+		"a.go:NewB:ARITHMETIC_BASE#1",
+		"a.go:NewC:ARITHMETIC_BASE#2",
+		"a.go:init~2:ARITHMETIC_BASE#1",
+	})
+	wantPreserved := []string{"a.go:DisabledType:BRANCH_IF#1", "a.go:InfraErr:ARITHMETIC_BASE#1"}
+	gotPreserved := make([]string, len(diff.Preserved))
+	for i, e := range diff.Preserved {
+		gotPreserved[i] = e.ID
+	}
+	if !slices.Equal(gotPreserved, wantPreserved) {
+		t.Errorf("Preserved = %v, want %v", gotPreserved, wantPreserved)
+	}
+	wantResolved := []string{
+		"a.go:EnabledGone:ARITHMETIC_BASE#1",
+		"a.go:Suppressed:ARITHMETIC_BASE#1",
+		"a.go:SuppressedAnchor:ARITHMETIC_BASE#2",
+		"a.go:init:ARITHMETIC_BASE#1",
+	}
+	gotResolved := make([]string, len(diff.Resolved))
+	for i, e := range diff.Resolved {
+		gotResolved[i] = e.ID
+	}
+	if !slices.Equal(gotResolved, wantResolved) {
+		t.Errorf("Resolved = %v, want %v", gotResolved, wantResolved)
+	}
+}
+
+func TestCompareBaselineExactTokenMismatchPreventsTakeover(t *testing.T) {
+	// Adding a new expression above an existing baselined mutant shifts the old
+	// mutant to #2 and gives the new survivor #1. Stored tokens must match for
+	// Phase-1 exact matching so the new survivor cannot take over #1.
+	b := testBaseline("example.com/mod",
+		entry("a.go:Foo:ARITHMETIC_BASE#1", "+", "-"),       // original +->- killed at #2; new *->/ at #1 must NOT match
+		entry("a.go:Bar:ARITHMETIC_BASE#1", "+", "-"),       // same Original, different Replacement must NOT match
+		entry("a.go:Range:RANGE_BREAK#1", "", " break;"),    // single-empty-token entry matches exact tokens
+		entry("a.go:RangeBad:RANGE_BREAK#1", "", " break;"), // single-empty-token entry rejects non-empty Original
+		entry("a.go:Sel:SELECT_CASE_REMOVE#1", "case x:", ""),
+		entry("a.go:SelBad:SELECT_CASE_REMOVE#1", "case x:", ""),
+		entry("a.go:Tokenless:ARITHMETIC_BASE#1", "", ""), // hand-crafted entry omitting both tokens matches any
+	)
+	mutants := []mutator.Mutant{
+		makeMutant("a.go:Foo:ARITHMETIC_BASE#1", mutator.StatusLived, "*", "/"),
+		makeMutant("a.go:Foo:ARITHMETIC_BASE#2", mutator.StatusKilled, "+", "-"),
+		makeMutant("a.go:Bar:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "*"),
+		makeMutant("a.go:Range:RANGE_BREAK#1", mutator.StatusLived, "", " break;"),
+		makeMutant("a.go:RangeBad:RANGE_BREAK#1", mutator.StatusLived, "x", " break;"),
+		makeMutant("a.go:Sel:SELECT_CASE_REMOVE#1", mutator.StatusLived, "case x:", ""),
+		makeMutant("a.go:SelBad:SELECT_CASE_REMOVE#1", mutator.StatusLived, "case x:", "other"),
+		makeMutant("a.go:Tokenless:ARITHMETIC_BASE#1", mutator.StatusLived, "*", "/"),
+	}
+
+	diff := CompareBaseline(b, mutants, BaselineOptions{
+		Path:         "b.json",
+		InScopeFiles: map[string]bool{"a.go": true},
+	})
+	assertMutantIDs(t, diff.Matched, []string{
+		"a.go:Range:RANGE_BREAK#1",
+		"a.go:Sel:SELECT_CASE_REMOVE#1",
+		"a.go:Tokenless:ARITHMETIC_BASE#1",
+	})
+	assertMutantIDs(t, diff.New, []string{
+		"a.go:Bar:ARITHMETIC_BASE#1",
+		"a.go:Foo:ARITHMETIC_BASE#1",
+		"a.go:RangeBad:RANGE_BREAK#1",
+		"a.go:SelBad:SELECT_CASE_REMOVE#1",
+	})
+	if len(diff.ChurnMatches) != 0 {
+		t.Errorf("token mismatches should not produce churn matches: %+v", diff.ChurnMatches)
+	}
+	if len(diff.Resolved) != 4 {
+		t.Errorf("Resolved = %+v, want 4 unconsumed mismatched entries", diff.Resolved)
+	}
+}
+
 func TestCompareBaselineChurnInitShift(t *testing.T) {
 	// Includes an unmatched orphan (to exercise continue vs break in loop) and
-	// a shifted init survivor.
+	// a shifted init survivor. Phase-2 churn stays in New (failing check mode)
+	// while recording ChurnMatches so --baseline-update can refresh it.
 	b := &Baseline{
 		SchemaVersion: BaselineSchemaVersion,
 		Entries: []BaselineEntry{
@@ -491,14 +610,12 @@ func TestCompareBaselineChurnInitShift(t *testing.T) {
 		Path:         "b.json",
 		InScopeFiles: map[string]bool{"p.go": true},
 	})
-	if len(diff.New) != 0 {
-		t.Fatalf("expected 0 new survivors, got %+v", diff.New)
+	if len(diff.Matched) != 0 || diff.MatchedIDs["p.go:init~2:ARITHMETIC_BASE#1"] {
+		t.Fatalf("churn match must not be auto-baselined in Matched: %+v", diff.Matched)
 	}
-	if len(diff.Matched) != 1 || diff.Matched[0].StableID != "p.go:init~2:ARITHMETIC_BASE#1" {
-		t.Fatalf("Matched = %+v", diff.Matched)
-	}
-	if !diff.MatchedIDs["p.go:init~2:ARITHMETIC_BASE#1"] {
-		t.Error("MatchedIDs missing churn-matched init~2")
+	assertMutantIDs(t, diff.New, []string{"p.go:init~2:ARITHMETIC_BASE#1"})
+	if diff.UnmatchedNewCount() != 0 {
+		t.Errorf("UnmatchedNewCount() = %d, want 0", diff.UnmatchedNewCount())
 	}
 	if len(diff.Resolved) != 1 || diff.Resolved[0].ID != "p.go:Unrelated:BRANCH_IF#1" {
 		t.Errorf("Resolved = %+v, want only Unrelated (not matched init)", diff.Resolved)
@@ -542,11 +659,17 @@ func TestCompareBaselineChurnRenamedFunctionAndReceiver(t *testing.T) {
 		Path:         "b.json",
 		InScopeFiles: map[string]bool{"p.go": true},
 	})
-	if len(diff.Matched) != 3 {
-		t.Fatalf("Matched = %+v, want 3 (Existing + 2 renamed)", diff.Matched)
+	assertMutantIDs(t, diff.Matched, []string{"p.go:Existing:BRANCH_IF#1"})
+	assertMatchedIDs(t, diff, "p.go:Existing:BRANCH_IF#1")
+	assertMutantIDs(t, diff.New, []string{
+		"p.go:(*T).Run:ARITHMETIC_BASE#1",
+		"p.go::RETURN_FALSE#1",
+		"p.go:Existing:RETURN_TRUE#1",
+		"p.go:newHelper:CONDITIONALS_BOUNDARY#1",
+	})
+	if diff.UnmatchedNewCount() != 2 {
+		t.Errorf("UnmatchedNewCount() = %d, want 2", diff.UnmatchedNewCount())
 	}
-	assertMatchedIDs(t, diff, "p.go:(*T).Run:ARITHMETIC_BASE#1", "p.go:newHelper:CONDITIONALS_BOUNDARY#1")
-	assertMutantIDs(t, diff.New, []string{"p.go::RETURN_FALSE#1", "p.go:Existing:RETURN_TRUE#1"})
 	assertNoneResolved(t, diff.Resolved, "p.go:oldHelper:CONDITIONALS_BOUNDARY#1", "p.go:(T).Run:ARITHMETIC_BASE#1")
 
 	wantChurn := []BaselineChurnMatch{
@@ -668,7 +791,7 @@ func TestCompareBaselineChurnAmbiguousRenameFailsSafelyAsNew(t *testing.T) {
 				makeMutant("p.go:NewC:RETURN_ZERO#1", mutator.StatusLived, "x", "0"),
 			},
 			wantChurn: 1,
-			wantNew:   2,
+			wantNew:   3,
 		},
 		{
 			name: "merged functions conflict on new->old bijection",
@@ -694,6 +817,9 @@ func TestCompareBaselineChurnAmbiguousRenameFailsSafelyAsNew(t *testing.T) {
 			})
 			if len(diff.ChurnMatches) != tc.wantChurn || len(diff.New) != tc.wantNew {
 				t.Errorf("got churn=%d new=%d, want %d/%d", len(diff.ChurnMatches), len(diff.New), tc.wantChurn, tc.wantNew)
+			}
+			if gotUnmatched := diff.UnmatchedNewCount(); gotUnmatched != tc.wantNew-tc.wantChurn {
+				t.Errorf("UnmatchedNewCount() = %d, want %d", gotUnmatched, tc.wantNew-tc.wantChurn)
 			}
 		})
 	}
@@ -743,23 +869,33 @@ func TestCompareBaselineChurnAmbiguousInitShiftFailsSafelyAsNew(t *testing.T) {
 }
 
 func TestBuildUpdatedBaselineAcceptNewFlag(t *testing.T) {
-	diff := &BaselineDiff{
-		Matched:   []mutator.Mutant{makeMutant("a.go:F:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-")},
-		New:       []mutator.Mutant{makeMutant("b.go:G:BRANCH_IF#1", mutator.StatusLived, "ok", "true")},
-		Preserved: []BaselineEntry{{ID: "c.go:H:RETURN_ZERO#1", Original: "x", Replacement: "0"}},
+	if (*BaselineDiff)(nil).UnmatchedNewCount() != 0 {
+		t.Error("(*BaselineDiff)(nil).UnmatchedNewCount() should be 0")
 	}
 
-	ratchet := BuildUpdatedBaseline("example.com/mod", diff, false)
-	if len(ratchet.Entries) != 2 {
-		t.Fatalf("ratchet len = %d, want 2: %+v", len(ratchet.Entries), ratchet.Entries)
+	diff := &BaselineDiff{
+		Matched: []mutator.Mutant{makeMutant("a.go:F:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-")},
+		New: []mutator.Mutant{
+			makeMutant("b.go:G:BRANCH_IF#1", mutator.StatusLived, "ok", "true"),
+			makeMutant("d.go:NewName:ARITHMETIC_BASE#1", mutator.StatusLived, "*", "/"),
+		},
+		Preserved:    []BaselineEntry{{ID: "c.go:H:RETURN_ZERO#1", Original: "x", Replacement: "0"}},
+		ChurnMatches: []BaselineChurnMatch{{OldID: "d.go:OldName:ARITHMETIC_BASE#1", NewID: "d.go:NewName:ARITHMETIC_BASE#1", Reason: "function-renamed"}},
 	}
-	if ratchet.Entries[0].ID != "a.go:F:ARITHMETIC_BASE#1" || ratchet.Entries[1].ID != "c.go:H:RETURN_ZERO#1" {
+
+	// Non-forced update retains Matched, Preserved, and churn-refreshed New entries,
+	// while excluding genuinely unmatched New entries.
+	ratchet := BuildUpdatedBaseline("example.com/mod", diff, false)
+	if len(ratchet.Entries) != 3 {
+		t.Fatalf("ratchet len = %d, want 3: %+v", len(ratchet.Entries), ratchet.Entries)
+	}
+	if ratchet.Entries[0].ID != "a.go:F:ARITHMETIC_BASE#1" || ratchet.Entries[1].ID != "c.go:H:RETURN_ZERO#1" || ratchet.Entries[2].ID != "d.go:NewName:ARITHMETIC_BASE#1" {
 		t.Errorf("ratchet entries = %+v", ratchet.Entries)
 	}
 
 	forced := BuildUpdatedBaseline("example.com/mod", diff, true)
-	if len(forced.Entries) != 3 {
-		t.Fatalf("forced len = %d, want 3: %+v", len(forced.Entries), forced.Entries)
+	if len(forced.Entries) != 4 {
+		t.Fatalf("forced len = %d, want 4: %+v", len(forced.Entries), forced.Entries)
 	}
 	if forced.Entries[1].ID != "b.go:G:BRANCH_IF#1" {
 		t.Errorf("forced entries = %+v", forced.Entries)

@@ -830,9 +830,11 @@ func (mr *mutationRun) loadBaseline() error {
 func (mr *mutationRun) evaluateBaseline() {
 	partial := mr.cfg.ChangedSince != "" || mr.cfg.RunMutantID != ""
 	mr.baselineDiff = report.CompareBaseline(mr.loadedBaseline, mr.mutants, report.BaselineOptions{
-		Path:         mr.cfg.Baseline,
-		InScopeFiles: mr.inScopeBaselineFiles(),
-		PartialScope: partial,
+		Path:          mr.cfg.Baseline,
+		InScopeFiles:  mr.inScopeBaselineFiles(),
+		EnabledTypes:  mr.enabledBaselineTypes(),
+		SuppressedIDs: mr.suppressedStableIDs(),
+		PartialScope:  partial,
 		FileExists: func(relSlash string) bool {
 			if mr.filters.excluder.Match(relSlash) {
 				return false
@@ -841,6 +843,30 @@ func (mr *mutationRun) evaluateBaseline() {
 			return err == nil
 		},
 	})
+}
+
+// enabledBaselineTypes returns the active MutationType names when --only or
+// --disable narrows the run, or nil when the full mutator set is enabled.
+func (mr *mutationRun) enabledBaselineTypes() map[string]bool {
+	if len(mr.cfg.Only) == 0 && len(mr.cfg.Disable) == 0 {
+		return nil
+	}
+	types := make(map[string]bool, len(mr.enabledMutators))
+	for _, m := range mr.enabledMutators {
+		types[string(m.Type())] = true
+	}
+	return types
+}
+
+// suppressedStableIDs returns the StableIDs of mutants dropped by directives
+// or --exclude-calls so baseline comparison treats them as resolved rather
+// than Phase-2 churn orphans.
+func (mr *mutationRun) suppressedStableIDs() []string {
+	ids := make([]string, len(mr.suppressed))
+	for i, s := range mr.suppressed {
+		ids[i] = s.Mutant.StableID
+	}
+	return ids
 }
 
 // inScopeBaselineFiles returns the set of module-relative slash paths for all
@@ -874,8 +900,10 @@ func (mr *mutationRun) writeReports() (*report.Report, error) {
 		mr.term.BaselineNewSurvivors(mr.baselineDiff.New, mr.cfg.Output)
 	}
 	// Under --run-mutant-id the command line already is the re-check, so
-	// the hint would say nothing new.
-	if mr.cfg.RunMutantID == "" {
+	// the hint would say nothing new. During initial baseline bootstrap
+	// (!baselineExists), the user is capturing existing survivors rather
+	// than fixing regressions.
+	if mr.cfg.RunMutantID == "" && (mr.baselineDiff == nil || mr.baselineExists) {
 		mr.term.RecheckHint(r)
 	}
 
@@ -981,7 +1009,7 @@ func (mr *mutationRun) checkBaseline(r *report.Report) error {
 	}
 	diff := mr.baselineDiff
 	for _, cm := range diff.ChurnMatches {
-		fmt.Fprintf(stderr, "gomutants: baseline ID churn (%s): matched %s to %s (run with --baseline-update to refresh)\n",
+		fmt.Fprintf(stderr, "gomutants: suspected baseline ID churn (%s): %s may correspond to %s (run with --baseline-update to refresh)\n",
 			cm.Reason, cm.NewID, cm.OldID)
 	}
 	if mr.opts.baselineUpdate {
@@ -1006,16 +1034,17 @@ func (mr *mutationRun) applyBaselineUpdate(r *report.Report, diff *report.Baseli
 		return fmt.Errorf("refusing to update baseline %s: %d mutant(s) ended in INFRA ERROR — rerun once the host is healthy",
 			mr.cfg.Baseline, r.MutantsInfraError)
 	}
-	if mr.baselineExists && len(diff.New) > 0 && !mr.opts.baselineForce {
+	unmatchedNew := diff.UnmatchedNewCount()
+	if mr.baselineExists && unmatchedNew > 0 && !mr.opts.baselineForce {
 		return &exitError{
 			code: exitCodeEfficacy,
 			err: fmt.Errorf("refusing to update baseline %s: %d new surviving mutant(s) found (fix them or re-run with --baseline-force to accept)",
-				mr.cfg.Baseline, len(diff.New)),
+				mr.cfg.Baseline, unmatchedNew),
 		}
 	}
 	acceptNew := !mr.baselineExists || mr.opts.baselineForce
 	updated := report.BuildUpdatedBaseline(mr.goModule, diff, acceptNew)
-	if report.BaselineEqual(mr.loadedBaseline, updated) {
+	if mr.baselineExists && report.BaselineEqual(mr.loadedBaseline, updated) {
 		mr.term.Info("Baseline unchanged: %s (%d survivors)", mr.cfg.Baseline, len(updated.Entries))
 		return nil
 	}
@@ -1025,9 +1054,9 @@ func (mr *mutationRun) applyBaselineUpdate(r *report.Report, diff *report.Baseli
 	switch {
 	case !mr.baselineExists:
 		mr.term.Info("Baseline created: %s (%d survivors)", mr.cfg.Baseline, len(updated.Entries))
-	case len(diff.New) > 0:
+	case unmatchedNew > 0:
 		mr.term.Info("Baseline updated (forced): %s (%d survivors, +%d added, -%d resolved)",
-			mr.cfg.Baseline, len(updated.Entries), len(diff.New), len(diff.Resolved))
+			mr.cfg.Baseline, len(updated.Entries), unmatchedNew, len(diff.Resolved))
 	default:
 		mr.term.Info("Baseline updated: %s (%d survivors, -%d resolved, %d IDs refreshed)",
 			mr.cfg.Baseline, len(updated.Entries), len(diff.Resolved), len(diff.ChurnMatches))

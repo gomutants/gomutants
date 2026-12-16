@@ -992,8 +992,8 @@ func TestSummaryAndRecheckHintWithBaseline(t *testing.T) {
 	var buf bytes.Buffer
 	term := NewTerminal(&buf, 0, false, false)
 
-	// Baseline with churn matches and 0 new survivors: Summary includes churn count,
-	// RecheckHint stays quiet because every survivor is baselined.
+	// Baseline with suspected churn matches and 1 new survivor: Summary includes
+	// suspected ID-churn count under new, and RecheckHint prints because New > 0.
 	r := &Report{
 		MutantsKilled: 5,
 		MutantsLived:  2,
@@ -1001,34 +1001,35 @@ func TestSummaryAndRecheckHintWithBaseline(t *testing.T) {
 		Baseline: &BaselineReport{
 			Path:         "b.json",
 			Total:        3,
-			Matched:      2,
-			New:          0,
+			Matched:      1,
+			New:          1,
 			Resolved:     1,
 			ChurnMatched: 1,
 		},
 	}
 	term.Summary(r)
-	if !strings.Contains(buf.String(), "  Baseline:     2 known (1 ID-churn), 0 new, 1 resolved\n") {
+	if !strings.Contains(buf.String(), "  Baseline:     1 known, 1 new (1 suspected ID-churn), 1 resolved\n") {
 		t.Errorf("Summary missing churn baseline line, got:\n%s", buf.String())
-	}
-	buf.Reset()
-	term.RecheckHint(r)
-	if buf.Len() != 0 {
-		t.Errorf("RecheckHint should not print when Baseline.New == 0, got:\n%s", buf.String())
-	}
-
-	// Baseline without churn and with 1 new survivor: plain Baseline line + RecheckHint prints.
-	r.Baseline.ChurnMatched = 0
-	r.Baseline.New = 1
-	buf.Reset()
-	term.Summary(r)
-	if !strings.Contains(buf.String(), "  Baseline:     2 known, 1 new, 1 resolved\n") {
-		t.Errorf("Summary missing plain baseline line, got:\n%s", buf.String())
 	}
 	buf.Reset()
 	term.RecheckHint(r)
 	if !strings.Contains(buf.String(), "--run-mutant-id") {
 		t.Errorf("RecheckHint should print when Baseline.New > 0, got:\n%s", buf.String())
+	}
+
+	// Baseline without churn and with 0 new survivors: plain Baseline line + RecheckHint suppressed.
+	r.Baseline.ChurnMatched = 0
+	r.Baseline.Matched = 2
+	r.Baseline.New = 0
+	buf.Reset()
+	term.Summary(r)
+	if !strings.Contains(buf.String(), "  Baseline:     2 known, 0 new, 1 resolved\n") {
+		t.Errorf("Summary missing plain baseline line, got:\n%s", buf.String())
+	}
+	buf.Reset()
+	term.RecheckHint(r)
+	if buf.Len() != 0 {
+		t.Errorf("RecheckHint should not print when Baseline.New == 0, got:\n%s", buf.String())
 	}
 }
 
