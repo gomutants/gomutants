@@ -896,14 +896,15 @@ func (mr *mutationRun) writeReports() (*report.Report, error) {
 	r := report.Generate(mr.mutants, mr.goModule, totalElapsed, len(mr.suppressed), len(mr.callSuppressed))
 	r.ApplyBaseline(mr.baselineDiff)
 	mr.term.Summary(r)
-	if mr.baselineDiff != nil && mr.baselineExists {
+	showHints := mr.showBaselineActionHints()
+	if mr.baselineDiff != nil && showHints {
 		mr.term.BaselineNewSurvivors(mr.baselineDiff.New, mr.cfg.Output)
 	}
 	// Under --run-mutant-id the command line already is the re-check, so
-	// the hint would say nothing new. During initial baseline bootstrap
-	// (!baselineExists), the user is capturing existing survivors rather
-	// than fixing regressions.
-	if mr.cfg.RunMutantID == "" && (mr.baselineDiff == nil || mr.baselineExists) {
+	// the hint would say nothing new. Under --baseline-update runs that
+	// accept survivors (bootstrap, forced update, or churn-only refresh),
+	// the user is updating the baseline rather than fixing regressions.
+	if mr.cfg.RunMutantID == "" && (mr.baselineDiff == nil || showHints) {
 		mr.term.RecheckHint(r)
 	}
 
@@ -1001,6 +1002,20 @@ func (mr *mutationRun) checkThresholds(r *report.Report) error {
 	return nil
 }
 
+// showBaselineActionHints reports whether baseline-mode runs should print the
+// new-survivor list and re-check hint. Suppressed when --baseline-update will
+// accept all survivors into the baseline (bootstrap, --baseline-force, or
+// churn-only refresh with no genuinely new survivors).
+func (mr *mutationRun) showBaselineActionHints() bool {
+	if !mr.baselineExists {
+		return false
+	}
+	if !mr.opts.baselineUpdate {
+		return true
+	}
+	return !mr.opts.baselineForce && mr.baselineDiff.UnmatchedNewCount() > 0
+}
+
 // checkBaseline emits ID-churn warnings, performs --baseline-update ratcheting
 // when requested, and enforces the baseline gate (exit 10 on new survivors).
 func (mr *mutationRun) checkBaseline(r *report.Report) error {
@@ -1008,9 +1023,13 @@ func (mr *mutationRun) checkBaseline(r *report.Report) error {
 		return nil
 	}
 	diff := mr.baselineDiff
+	hint := ""
+	if !mr.opts.baselineUpdate {
+		hint = " (run with --baseline-update to refresh)"
+	}
 	for _, cm := range diff.ChurnMatches {
-		fmt.Fprintf(stderr, "gomutants: suspected baseline ID churn (%s): %s may correspond to %s (run with --baseline-update to refresh)\n",
-			cm.Reason, cm.NewID, cm.OldID)
+		fmt.Fprintf(stderr, "gomutants: suspected baseline ID churn (%s): %s may correspond to %s%s\n",
+			cm.Reason, cm.NewID, cm.OldID, hint)
 	}
 	if mr.opts.baselineUpdate {
 		return mr.applyBaselineUpdate(r, diff)
@@ -1055,8 +1074,8 @@ func (mr *mutationRun) applyBaselineUpdate(r *report.Report, diff *report.Baseli
 	case !mr.baselineExists:
 		mr.term.Info("Baseline created: %s (%d survivors)", mr.cfg.Baseline, len(updated.Entries))
 	case unmatchedNew > 0:
-		mr.term.Info("Baseline updated (forced): %s (%d survivors, +%d added, -%d resolved)",
-			mr.cfg.Baseline, len(updated.Entries), unmatchedNew, len(diff.Resolved))
+		mr.term.Info("Baseline updated (forced): %s (%d survivors, +%d added, -%d resolved, %d IDs refreshed)",
+			mr.cfg.Baseline, len(updated.Entries), unmatchedNew, len(diff.Resolved), len(diff.ChurnMatches))
 	default:
 		mr.term.Info("Baseline updated: %s (%d survivors, -%d resolved, %d IDs refreshed)",
 			mr.cfg.Baseline, len(updated.Entries), len(diff.Resolved), len(diff.ChurnMatches))

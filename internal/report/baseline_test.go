@@ -826,46 +826,92 @@ func TestCompareBaselineChurnAmbiguousRenameFailsSafelyAsNew(t *testing.T) {
 }
 
 func TestCompareBaselineChurnAmbiguousInitShiftFailsSafelyAsNew(t *testing.T) {
-	t.Run("two orphans and one survivor", func(t *testing.T) {
-		// len(oIdxs)==2 with len(sIdxs)==1 pins len(oIdxs) != 1 independently of len(sIdxs).
-		b := &Baseline{
-			SchemaVersion: BaselineSchemaVersion,
-			Entries: []BaselineEntry{
-				{ID: "p.go:init:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
-				{ID: "p.go:init~2:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
+	cases := []struct {
+		name      string
+		entries   []BaselineEntry
+		mutants   []mutator.Mutant
+		wantChurn int
+		wantNew   int
+	}{
+		{
+			name: "two orphans and one survivor",
+			entries: []BaselineEntry{
+				entry("p.go:init:ARITHMETIC_BASE#1", "+", "-"),
+				entry("p.go:init~2:ARITHMETIC_BASE#1", "+", "-"),
 			},
-		}
-		mutants := []mutator.Mutant{
-			makeMutant("p.go:init~3:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
-		}
-		diff := CompareBaseline(b, mutants, BaselineOptions{
-			Path:         "b.json",
-			InScopeFiles: map[string]bool{"p.go": true},
-		})
-		if len(diff.ChurnMatches) != 0 || len(diff.New) != 1 {
-			t.Errorf("ambiguous init orphans should fail safely as new: churn=%+v new=%+v", diff.ChurnMatches, diff.New)
-		}
-	})
+			mutants:   []mutator.Mutant{makeMutant("p.go:init~3:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-")},
+			wantChurn: 0,
+			wantNew:   1,
+		},
+		{
+			name:    "one orphan and two survivors",
+			entries: []BaselineEntry{entry("p.go:init:ARITHMETIC_BASE#1", "+", "-")},
+			mutants: []mutator.Mutant{
+				makeMutant("p.go:init~2:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
+				makeMutant("p.go:init~3:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
+			},
+			wantChurn: 0,
+			wantNew:   2,
+		},
+		{
+			name: "split init conflicts on old->new bijection",
+			entries: []BaselineEntry{
+				entry("p.go:init:ARITHMETIC_BASE#1", "+", "-"),
+				entry("p.go:init:BRANCH_IF#1", "ok", "true"),
+			},
+			mutants: []mutator.Mutant{
+				makeMutant("p.go:init~2:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
+				makeMutant("p.go:init~3:BRANCH_IF#1", mutator.StatusLived, "ok", "true"),
+			},
+			wantChurn: 0,
+			wantNew:   2,
+		},
+		{
+			name: "merged init conflicts on new->old bijection",
+			entries: []BaselineEntry{
+				entry("p.go:init:ARITHMETIC_BASE#1", "+", "-"),
+				entry("p.go:init~2:BRANCH_IF#1", "ok", "true"),
+			},
+			mutants: []mutator.Mutant{
+				makeMutant("p.go:init~3:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
+				makeMutant("p.go:init~3:BRANCH_IF#1", mutator.StatusLived, "ok", "true"),
+			},
+			wantChurn: 0,
+			wantNew:   2,
+		},
+		{
+			name: "same anchor never self-pairs while valid shift still matches",
+			entries: []BaselineEntry{
+				entry("p.go:Same:ARITHMETIC_BASE#1", "+", "-"),
+				entry("p.go:Same:ARITHMETIC_BASE#1", "*", "/"),
+				entry("p.go:init:BRANCH_IF#1", "ok", "true"),
+			},
+			mutants: []mutator.Mutant{
+				makeMutant("p.go:Same:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
+				makeMutant("p.go:init~2:BRANCH_IF#1", mutator.StatusLived, "ok", "true"),
+			},
+			wantChurn: 1,
+			wantNew:   2,
+		},
+	}
 
-	t.Run("ambiguous init shift with one orphan and two survivors", func(t *testing.T) {
-		b := &Baseline{
-			SchemaVersion: BaselineSchemaVersion,
-			Entries: []BaselineEntry{
-				{ID: "p.go:init:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
-			},
-		}
-		mutants := []mutator.Mutant{
-			makeMutant("p.go:init~2:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
-			makeMutant("p.go:init~3:ARITHMETIC_BASE#1", mutator.StatusLived, "+", "-"),
-		}
-		diff := CompareBaseline(b, mutants, BaselineOptions{
-			Path:         "b.json",
-			InScopeFiles: map[string]bool{"p.go": true},
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Repeat to pin continue-vs-break across randomized map iteration order.
+			for range 16 {
+				diff := CompareBaseline(testBaseline("", tc.entries...), tc.mutants, BaselineOptions{
+					Path:         "b.json",
+					InScopeFiles: map[string]bool{"p.go": true},
+				})
+				if len(diff.ChurnMatches) != tc.wantChurn || len(diff.New) != tc.wantNew {
+					t.Fatalf("got churn=%d new=%d, want %d/%d", len(diff.ChurnMatches), len(diff.New), tc.wantChurn, tc.wantNew)
+				}
+				if tc.wantChurn > 0 && diff.ChurnMatches[0].Reason != "repeated-decl-shift" {
+					t.Fatalf("churn reason = %q, want repeated-decl-shift", diff.ChurnMatches[0].Reason)
+				}
+			}
 		})
-		if len(diff.ChurnMatches) != 0 || len(diff.New) != 2 {
-			t.Errorf("ambiguous init survivors should fail safely as new: churn=%+v new=%+v", diff.ChurnMatches, diff.New)
-		}
-	})
+	}
 }
 
 func TestBuildUpdatedBaselineAcceptNewFlag(t *testing.T) {

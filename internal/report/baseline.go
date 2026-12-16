@@ -50,6 +50,9 @@ type BaselineChurnMatch struct {
 }
 
 // BaselineReport summarizes baseline comparison results inside the JSON report.
+// ChurnMatched (and ChurnMatches) is a subset of New, not Matched or an
+// additional bucket: suspected ID-churn pairings still count as New in check
+// mode so delete+add regressions never silently pass CI.
 type BaselineReport struct {
 	Path         string               `json:"path"`
 	Total        int                  `json:"total"`
@@ -487,7 +490,9 @@ type repeatShiftKey struct {
 
 // matchRepeatedDeclShift handles repeated declarations whose occurrence suffix
 // shifted (e.g. inserting a new func init() turns init -> init~2). Matches
-// strictly 1-to-1 per bucket; any ambiguity leaves survivors unmatched.
+// strictly 1-to-1 per bucket with a consistent per-file 1-to-1 anchor mapping
+// so a single declaration cannot split across multiple occurrences; any
+// ambiguity leaves survivors unmatched.
 func matchRepeatedDeclShift(orphans []indexedEntry, survivors []indexedMutant, diff *BaselineDiff) ([]indexedEntry, []indexedMutant) {
 	orphanBuckets := make(map[repeatShiftKey][]int)
 	for i, o := range orphans {
@@ -515,25 +520,7 @@ func matchRepeatedDeclShift(orphans []indexedEntry, survivors []indexedMutant, d
 		survBuckets[k] = append(survBuckets[k], i)
 	}
 
-	usedOrphan := make([]bool, len(orphans))
-	usedSurv := make([]bool, len(survivors))
-	for k, oIdxs := range orphanBuckets {
-		sIdxs := survBuckets[k]
-		if len(oIdxs) != 1 || len(sIdxs) != 1 {
-			continue
-		}
-		o := orphans[oIdxs[0]]
-		s := survivors[sIdxs[0]]
-		usedOrphan[oIdxs[0]] = true
-		usedSurv[sIdxs[0]] = true
-		diff.New = append(diff.New, s.mutant)
-		diff.ChurnMatches = append(diff.ChurnMatches, BaselineChurnMatch{
-			OldID:  o.entry.ID,
-			NewID:  s.mutant.StableID,
-			Reason: "repeated-decl-shift",
-		})
-	}
-	return compactEntries(orphans, usedOrphan), compactMutants(survivors, usedSurv)
+	return applyChurnBuckets(orphans, survivors, orphanBuckets, survBuckets, "repeated-decl-shift", diff)
 }
 
 type renameKey struct {
@@ -544,7 +531,7 @@ type renameKey struct {
 	repl    string
 }
 
-type renameCandidate struct {
+type churnCandidate struct {
 	orphanIdx int
 	survIdx   int
 }
@@ -563,29 +550,7 @@ func matchRenamedFunc(
 ) ([]indexedEntry, []indexedMutant) {
 	orphanBuckets := bucketRenameOrphans(orphans, discoveredAnchors)
 	survBuckets := bucketRenameSurvivors(survivors, baselineAnchors)
-	candidates, oldToNew, newToOld := collectRenameCandidates(orphans, survivors, orphanBuckets, survBuckets)
-
-	usedOrphan := make([]bool, len(orphans))
-	usedSurv := make([]bool, len(survivors))
-	for _, c := range candidates {
-		o := orphans[c.orphanIdx]
-		s := survivors[c.survIdx]
-		oldKey := fileAnchor{file: o.parsed.file, anchor: o.parsed.anchor}
-		newKey := fileAnchor{file: s.parsed.file, anchor: s.parsed.anchor}
-		// Reject any anchor that maps to/from multiple distinct anchors.
-		if len(oldToNew[oldKey]) != 1 || len(newToOld[newKey]) != 1 {
-			continue
-		}
-		usedOrphan[c.orphanIdx] = true
-		usedSurv[c.survIdx] = true
-		diff.New = append(diff.New, s.mutant)
-		diff.ChurnMatches = append(diff.ChurnMatches, BaselineChurnMatch{
-			OldID:  o.entry.ID,
-			NewID:  s.mutant.StableID,
-			Reason: "function-renamed",
-		})
-	}
-	return compactEntries(orphans, usedOrphan), compactMutants(survivors, usedSurv)
+	return applyChurnBuckets(orphans, survivors, orphanBuckets, survBuckets, "function-renamed", diff)
 }
 
 func bucketRenameOrphans(orphans []indexedEntry, discoveredAnchors map[fileAnchor]bool) map[renameKey][]int {
@@ -624,12 +589,44 @@ func bucketRenameSurvivors(survivors []indexedMutant, baselineAnchors map[fileAn
 	return buckets
 }
 
-func collectRenameCandidates(
+func applyChurnBuckets[K comparable](
 	orphans []indexedEntry,
 	survivors []indexedMutant,
-	orphanBuckets, survBuckets map[renameKey][]int,
-) ([]renameCandidate, map[fileAnchor]map[string]bool, map[fileAnchor]map[string]bool) {
-	var candidates []renameCandidate
+	orphanBuckets, survBuckets map[K][]int,
+	reason string,
+	diff *BaselineDiff,
+) ([]indexedEntry, []indexedMutant) {
+	candidates, oldToNew, newToOld := collectChurnCandidates(orphans, survivors, orphanBuckets, survBuckets)
+
+	usedOrphan := make([]bool, len(orphans))
+	usedSurv := make([]bool, len(survivors))
+	for _, c := range candidates {
+		o := orphans[c.orphanIdx]
+		s := survivors[c.survIdx]
+		oldKey := fileAnchor{file: o.parsed.file, anchor: o.parsed.anchor}
+		newKey := fileAnchor{file: s.parsed.file, anchor: s.parsed.anchor}
+		// Reject any anchor that maps to/from multiple distinct anchors.
+		if len(oldToNew[oldKey]) != 1 || len(newToOld[newKey]) != 1 {
+			continue
+		}
+		usedOrphan[c.orphanIdx] = true
+		usedSurv[c.survIdx] = true
+		diff.New = append(diff.New, s.mutant)
+		diff.ChurnMatches = append(diff.ChurnMatches, BaselineChurnMatch{
+			OldID:  o.entry.ID,
+			NewID:  s.mutant.StableID,
+			Reason: reason,
+		})
+	}
+	return compactEntries(orphans, usedOrphan), compactMutants(survivors, usedSurv)
+}
+
+func collectChurnCandidates[K comparable](
+	orphans []indexedEntry,
+	survivors []indexedMutant,
+	orphanBuckets, survBuckets map[K][]int,
+) ([]churnCandidate, map[fileAnchor]map[string]bool, map[fileAnchor]map[string]bool) {
+	var candidates []churnCandidate
 	oldToNew := make(map[fileAnchor]map[string]bool)
 	newToOld := make(map[fileAnchor]map[string]bool)
 	for k, oIdxs := range orphanBuckets {
@@ -639,7 +636,10 @@ func collectRenameCandidates(
 		}
 		o := orphans[oIdxs[0]]
 		s := survivors[sIdxs[0]]
-		candidates = append(candidates, renameCandidate{orphanIdx: oIdxs[0], survIdx: sIdxs[0]})
+		if o.parsed.anchor == s.parsed.anchor {
+			continue
+		}
+		candidates = append(candidates, churnCandidate{orphanIdx: oIdxs[0], survIdx: sIdxs[0]})
 		addAnchorLink(oldToNew, fileAnchor{file: o.parsed.file, anchor: o.parsed.anchor}, s.parsed.anchor)
 		addAnchorLink(newToOld, fileAnchor{file: s.parsed.file, anchor: s.parsed.anchor}, o.parsed.anchor)
 	}
