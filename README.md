@@ -33,7 +33,7 @@ The targeted rerun bypasses the cached verdict, runs only the covering tests, an
 
 ## Highlights
 
-- **Scope to your change:** `--changed-since <ref>` diffs from the merge base (including uncommitted tracked edits; `git add` new files first).
+- **Adopt incrementally:** `--changed-since <ref>` scopes runs to your branch diff (including uncommitted tracked edits; `git add` new files first), and `--baseline` / `--baseline-update` ratchets legacy repos by failing CI and PR annotations only on new survivors.
 - **Run only relevant tests:** Per-test coverage routing targets covering tests per mutant; `--integration` extends routing across importing packages.
 - **Verify one fix directly:** Stable mutant IDs (`file:func:TYPE#n`) and unique prefixes let you retest a single survivor with `--run-mutant-id`.
 - **Keep completed work:** Package-scoped content-addressed cache tracks sources, local deps, `//go:embed` inputs, and tests, with mid-run checkpoints so interrupted runs resume cleanly.
@@ -74,6 +74,7 @@ Each `LIVED` mutant on a changed line appears as an inline PR warning (`--annota
 | `threshold-mcover` | _empty_ | Minimum `(KILLED+LIVED)/(KILLED+LIVED+NOT_COVERED)` `%` (below → exit `11`). |
 | `working-directory` | `.` | Directory containing `go.mod`. |
 | `cache` | `.gomutants-cache.json` | Incremental cache path (`off` disables). Pair with `actions/cache` across CI runs. |
+| `baseline` | _empty_ | Committed baseline file of known survivors (ratchet mode; exit `10` on new survivors; set `threshold-efficacy: ""` to gate strictly on the baseline). |
 
 See [`action.yml`](action.yml) for the full definition.
 
@@ -119,6 +120,7 @@ gh attestation verify gomutants_<VERSION>_linux_amd64.tar.gz \
 ```bash
 gomutants ./...                                         # whole module
 gomutants --changed-since origin/main ./...             # PR-changed lines only
+gomutants --baseline .gomutants-baseline.json ./...     # ratchet mode (fail only on new survivors)
 gomutants unleash ./...                                 # gremlins-compatible alias
 gomutants --threshold-efficacy 80 -q ./...              # CI gate (exit 10 below threshold)
 gomutants --html-output mutation-report.html ./...      # self-contained HTML report
@@ -132,15 +134,15 @@ gomutants --changed-since main --test-flags '-short' ./... # faster pre-push on 
 
 - **Config file:** Auto-loads `.gomutants.yml` from the project root (priority: defaults < config < CLI flags). See [`.gomutants.yml.example`](.gomutants.yml.example) for all options.
 - **Claude Code plugin:** Run `/gomutants:mutants` to analyze changed code and draft concrete `*_test.go` cases for survivors. Install via `/plugin marketplace add gomutants/gomutants` then `/plugin install gomutants@gomutants` — see [`plugin/README.md`](plugin/README.md).
-- **Exit codes:** `0` pass, `1` runtime/build/interrupted error, `2` usage/config error, `10` below `--threshold-efficacy`, `11` below `--threshold-mcover`.
+- **Exit codes:** `0` pass, `1` runtime/build/interrupted error, `2` usage/config error, `10` below `--threshold-efficacy` or new survivors vs. `--baseline`, `11` below `--threshold-mcover`.
 
 ## How It Compares
 
-gomutants focuses on the end-to-end development loop with predictable memory and timeouts. Competitors can be a better fit when their distinct strength is the priority — [Mutago](https://github.com/quality-gates/mutago) for fastest cold full runs on timeout-free suites, baseline ratchets, or agentic JSON, [Gremlins](https://github.com/go-gremlins/gremlins) for a lightweight 5-operator run with `--cross-package`, [Gooze](https://github.com/gooze-dev/gooze) for native CI sharding/OCI report transport, SARIF, or an interactive TUI, [Ooze](https://github.com/gtramontina/ooze) for custom Go-test-embedded viruses, [go-mutesting (Avito)](https://github.com/avito-tech/go-mutesting) for a minimal sequential AST mutator with custom `--exec`, [gomu](https://github.com/sivchari/gomu) for automated GitHub PR comments and simple file-level history, or [turango](https://github.com/jh125486/turango) for a `go test` drop-in shim with type-checked `constswap`.
+gomutants focuses on the end-to-end development loop with predictable memory and timeouts. Competitors can be a better fit when their distinct strength is the priority — [Mutago](https://github.com/quality-gates/mutago) for fastest cold full runs on timeout-free suites or agentic JSON, [Gremlins](https://github.com/go-gremlins/gremlins) for a lightweight 5-operator run with `--cross-package`, [Gooze](https://github.com/gooze-dev/gooze) for native CI sharding/OCI report transport, SARIF, or an interactive TUI, [Ooze](https://github.com/gtramontina/ooze) for custom Go-test-embedded viruses, [go-mutesting (Avito)](https://github.com/avito-tech/go-mutesting) for a minimal sequential AST mutator with custom `--exec`, [gomu](https://github.com/sivchari/gomu) for automated GitHub PR comments and simple file-level history, or [turango](https://github.com/jh125486/turango) for a `go test` drop-in shim with type-checked `constswap`.
 
 | Tool | Mutators | Isolation | Parallelism | Test Selection | Diff Scope¹ | Single Mutant | Persistent Cache | Timeout Policy | Memory Cap | Extras |
 |---|---:|---|---|---|---|---|---|---|---|---|
-| **gomutants** | 34 | `-overlay` | workers (`NumCPU`) | per-test (default) + `--integration` | lines (`--changed-since`) | yes (+ cache) | pkg-sound (+ deps/embed, cov, checkpoints) | adaptive per-test | 2 GiB proc-group (default, Unix) | TCE, Stryker/HTML, GitHub annot., Claude plugin |
+| **gomutants** | 34 | `-overlay` | workers (`NumCPU`) | per-test (default) + `--integration` | lines (`--changed-since`) | yes (+ cache) | pkg-sound (+ deps/embed, cov, checkpoints) | adaptive per-test | 2 GiB proc-group (default, Unix) | `--baseline`, TCE, Stryker/HTML, GitHub annot., Claude plugin |
 | [Mutago 2.10.46](https://github.com/quality-gates/mutago) | 33 | `-overlay` | workers (`NumCPU`) | opt-in (`--per-test`) | lines (`--git-diff-lines`) | `--run-mutant-id` | no | fixed 10s / opt-in suite coef | no | `--baseline`, agentic JSON, GitLab/HTML |
 | [Gremlins 0.8.0](https://github.com/go-gremlins/gremlins) | 5 (10) | `-overlay` | workers (`NumCPU`) | opt-in (`--test-selection`) | lines (`--diff`) | `--mutant` | no (cov/map only) | pkg coef + min/max | opt-in (Unix) | `--cross-package`, `//nomutant` |
 | [Gooze 1.8.0](https://github.com/gooze-dev/gooze) | 9 (12) | `-overlay` / `deep-copy` | opt-in (`-p`, def `1`) | full pkg (opt-in cov skip) | lines (`--diff`) | no | pkg-aware (+ interrupt resume) | fixed 120s (`--mutation-timeout`) | opt-in (Linux + disk) | sharding (`-s`), OCI, SARIF, `--arid`, TUI |
@@ -193,7 +195,7 @@ See [`benchmarks/results.md`](benchmarks/results.md), [`benchmarks/devloop-resul
 
 ## Documentation
 
-- [**Usage & Reference**](docs/usage.md) — all flags, 34 mutators, inline `// gomutants:disable*` directives, call-site exclusion, `--integration`, `--test-flags`, JSON schema & stable IDs, and report formats.
+- [**Usage & Reference**](docs/usage.md) — all flags, 34 mutators, baseline ratchet mode, inline `// gomutants:disable*` directives, call-site exclusion, `--integration`, `--test-flags`, JSON schema & stable IDs, and report formats.
 - [**How It Works**](docs/how-it-works.md) — pipeline phases, per-test routing & survivor re-checks, memory caps & `INFRA ERROR` classification, adaptive timeouts, cache invalidation, and TCE.
 - [**Configuration Reference**](.gomutants.yml.example) — every `.gomutants.yml` key with defaults and notes.
 - [**Performance & Benchmarks**](docs/performance.md) & [**Current Harness Results**](benchmarks/results.md) — cross-tool timings and methodology.
