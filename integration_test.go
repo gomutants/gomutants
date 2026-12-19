@@ -474,6 +474,7 @@ func TestIntegrationBaselineLifecycle(t *testing.T) {
 	assertBaselineRegressionAndForce(f)
 	assertBaselineRatchet(f)
 	assertBaselineIDChurn(f)
+	assertBaselineOrdinalShift(f)
 }
 
 func assertBaselineBootstrapAndCheck(f *baselineFixture) {
@@ -641,9 +642,14 @@ func TestMath(t *testing.T) {
 		f.t.Errorf("expected both churn warnings on stderr, got:\n%s", errStr)
 	}
 
-	// --baseline-update refreshes suspected churn pairings without --baseline-force.
-	if _, _, err := f.run("--baseline", f.basePath, "--baseline-update"); err != nil {
-		f.t.Fatalf("ID-churn refresh update: %v", err)
+	// --baseline-update refuses function-renamed without --baseline-force.
+	if _, _, err := f.run("--baseline", f.basePath, "--baseline-update"); exitCodeForError(err) != exitCodeEfficacy {
+		f.t.Fatalf("function-renamed update without force: err=%v, want exit %d", err, exitCodeEfficacy)
+	}
+
+	// --baseline-update --baseline-force accepts the rename alongside the init shift.
+	if _, _, err := f.run("--baseline", f.basePath, "--baseline-update", "--baseline-force"); err != nil {
+		f.t.Fatalf("ID-churn forced update: %v", err)
 	}
 	var gotIDs []string
 	for _, e := range f.loadEntries() {
@@ -657,5 +663,60 @@ func TestMath(t *testing.T) {
 	// Follow-up check mode now passes with exit 0.
 	if _, _, err := f.run("--baseline", f.basePath); err != nil {
 		f.t.Fatalf("check after ID-churn refresh should pass: %v", err)
+	}
+}
+
+func assertBaselineOrdinalShift(f *baselineFixture) {
+	// Inserting a tested multiplication before Sum's baselined `+` causes an
+	// ordinal-shift (#1 -> #2) that --baseline-update refreshes without --baseline-force.
+	f.write("math.go", `package baselinetest
+
+var initVal int
+
+func init() {}
+
+func init() {
+	initVal = 1 + 0
+}
+
+func Sum(a, b int) int {
+	if a*2 == 4 {
+		return 100
+	}
+	return a + b
+}
+
+func Sub(a, b int) int {
+	return a - b
+}
+`)
+	f.write("math_test.go", `package baselinetest
+
+import "testing"
+
+func TestMath(t *testing.T) {
+	if Sum(2, 0) != 100 {
+		t.Fatal("expected guard")
+	}
+	_ = Sum(0, 0)
+	if Sub(5, 3) != 2 {
+		t.Fatal("wrong sub")
+	}
+	_ = initVal
+}
+`)
+	_, errStr, err := f.run("--baseline", f.basePath)
+	if exitCodeForError(err) != exitCodeEfficacy || !strings.Contains(errStr, "ordinal-shift") {
+		f.t.Fatalf("ordinal-shift check: err=%v stderr=%q", err, errStr)
+	}
+	if _, _, err := f.run("--baseline", f.basePath, "--baseline-update"); err != nil {
+		f.t.Fatalf("ordinal-shift refresh without force: %v", err)
+	}
+	var gotIDs []string
+	for _, e := range f.loadEntries() {
+		gotIDs = append(gotIDs, e.ID)
+	}
+	if !strings.Contains(strings.Join(gotIDs, ","), "math.go:Sum:ARITHMETIC_BASE#2") {
+		f.t.Errorf("ordinal-shift refreshed IDs = %v, want Sum:ARITHMETIC_BASE#2", gotIDs)
 	}
 }

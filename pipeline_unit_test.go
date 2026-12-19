@@ -1586,11 +1586,11 @@ func TestPipelineWriteReportsBaseline(t *testing.T) {
 			wantRecheckHint: true,
 		},
 		{
-			name: "existing baseline check mode with churn-only new shows list and recheck hint",
+			name: "existing baseline check mode with auto-refreshable churn shows list and recheck hint",
 			diff: &report.BaselineDiff{
 				Path:         "b.json",
 				New:          []mutator.Mutant{surv},
-				ChurnMatches: []report.BaselineChurnMatch{{OldID: "a.go:Old:ARITHMETIC_BASE#1", NewID: surv.StableID, Reason: "function-renamed"}},
+				ChurnMatches: []report.BaselineChurnMatch{{OldID: "a.go:init:ARITHMETIC_BASE#1", NewID: surv.StableID, Reason: "repeated-decl-shift"}},
 				MatchedIDs:   map[string]bool{},
 			},
 			baselineExists:  true,
@@ -1599,8 +1599,13 @@ func TestPipelineWriteReportsBaseline(t *testing.T) {
 			wantRecheckHint: true,
 		},
 		{
-			name:            "refused update with 1 new shows list and recheck hint",
-			diff:            &report.BaselineDiff{Path: "b.json", New: []mutator.Mutant{surv}, MatchedIDs: map[string]bool{}},
+			name: "refused update with function-renamed shows list and recheck hint",
+			diff: &report.BaselineDiff{
+				Path:         "b.json",
+				New:          []mutator.Mutant{surv},
+				ChurnMatches: []report.BaselineChurnMatch{{OldID: "a.go:Old:ARITHMETIC_BASE#1", NewID: surv.StableID, Reason: "function-renamed"}},
+				MatchedIDs:   map[string]bool{},
+			},
 			baselineExists:  true,
 			baselineUpdate:  true,
 			wantBaseline:    true,
@@ -1618,11 +1623,11 @@ func TestPipelineWriteReportsBaseline(t *testing.T) {
 			wantRecheckHint: false,
 		},
 		{
-			name: "churn-only update suppresses list and recheck hint",
+			name: "auto-refreshable churn-only update suppresses list and recheck hint",
 			diff: &report.BaselineDiff{
 				Path:         "b.json",
 				New:          []mutator.Mutant{surv},
-				ChurnMatches: []report.BaselineChurnMatch{{OldID: "a.go:Old:ARITHMETIC_BASE#1", NewID: surv.StableID, Reason: "function-renamed"}},
+				ChurnMatches: []report.BaselineChurnMatch{{OldID: "a.go:F:ARITHMETIC_BASE#2", NewID: surv.StableID, Reason: "ordinal-shift"}},
 				MatchedIDs:   map[string]bool{},
 			},
 			baselineExists:  true,
@@ -1672,27 +1677,30 @@ func TestPipelineCheckBaselineCheckMode(t *testing.T) {
 	surv1 := mutator.Mutant{StableID: "a.go:F:ARITHMETIC_BASE#1", Type: mutator.ArithmeticBase, RelFile: "a.go", Original: "+", Replacement: "-", Status: mutator.StatusLived}
 	surv2 := mutator.Mutant{StableID: "a.go:F:BRANCH_IF#1", Type: mutator.BranchIf, RelFile: "a.go", Original: "ok", Replacement: "true", Status: mutator.StatusLived}
 
-	// New survivor -> exit 10 + churn warning on stderr with refresh hint.
+	// New survivors -> exit 10 + tailored churn hints on stderr.
 	mr := &mutationRun{
 		cfg:            config.Config{Baseline: "b.json"},
 		goModule:       "example.com/m",
 		term:           report.NewTerminal(&out, 0, false, false),
 		baselineExists: true,
 		baselineDiff: &report.BaselineDiff{
-			Path:         "b.json",
-			Total:        2,
-			Matched:      []mutator.Mutant{surv1},
-			New:          []mutator.Mutant{surv2},
-			ChurnMatches: []report.BaselineChurnMatch{{OldID: "a.go:OldF:ARITHMETIC_BASE#1", NewID: surv1.StableID, Reason: "function-renamed"}},
+			Path:    "b.json",
+			Total:   2,
+			Matched: []mutator.Mutant{surv1},
+			New:     []mutator.Mutant{surv2},
+			ChurnMatches: []report.BaselineChurnMatch{
+				{OldID: "a.go:OldF:ARITHMETIC_BASE#1", NewID: surv1.StableID, Reason: "function-renamed"},
+				{OldID: "a.go:F:ARITHMETIC_BASE#2", NewID: "a.go:F:ARITHMETIC_BASE#3", Reason: "ordinal-shift"},
+			},
 		},
 	}
 	err := mr.checkThresholds(&report.Report{MutantsLived: 2})
 	if err == nil || exitCodeForError(err) != exitCodeEfficacy || !strings.Contains(err.Error(), "1 new surviving mutant") {
 		t.Errorf("check mode new survivor err = %v (code=%d)", err, exitCodeForError(err))
 	}
-	if !strings.Contains(errBuf.String(), "suspected baseline ID churn (function-renamed)") ||
-		!strings.Contains(errBuf.String(), "(run with --baseline-update to refresh)") {
-		t.Errorf("expected churn warning with refresh hint on stderr, got %q", errBuf.String())
+	if !strings.Contains(errBuf.String(), "function-renamed): a.go:F:ARITHMETIC_BASE#1 may correspond to a.go:OldF:ARITHMETIC_BASE#1 (run with --baseline-update --baseline-force to accept)") ||
+		!strings.Contains(errBuf.String(), "ordinal-shift): a.go:F:ARITHMETIC_BASE#3 may correspond to a.go:F:ARITHMETIC_BASE#2 (run with --baseline-update to refresh)") {
+		t.Errorf("expected tailored churn hints on stderr, got %q", errBuf.String())
 	}
 
 	// 0 new, 0 resolved -> exit 0 and NO ratchet hint.
@@ -1730,12 +1738,14 @@ func TestPipelineCheckBaselineUpdateRefusalsAndForced(t *testing.T) {
 	stdout, stderr = &out, &errBuf
 
 	surv1 := mutator.Mutant{StableID: "a.go:F:ARITHMETIC_BASE#1", Type: mutator.ArithmeticBase, RelFile: "a.go", Original: "+", Replacement: "-", Status: mutator.StatusLived}
-	surv2 := mutator.Mutant{StableID: "a.go:F:BRANCH_IF#1", Type: mutator.BranchIf, RelFile: "a.go", Original: "ok", Replacement: "true", Status: mutator.StatusLived}
+	surv2 := mutator.Mutant{StableID: "a.go:F:BRANCH_IF#1", Type: mutator.BranchIf, RelFile: "a.go", Original: "ok", Replacement: "{ _ = 0 }", Status: mutator.StatusLived}
+	surv3 := mutator.Mutant{StableID: "a.go:init~2:ARITHMETIC_BASE#1", Type: mutator.ArithmeticBase, RelFile: "a.go", Original: "*", Replacement: "/", Status: mutator.StatusLived}
 	loaded := &report.Baseline{
 		SchemaVersion: report.BaselineSchemaVersion,
 		GoModule:      "example.com/m",
 		Entries: []report.BaselineEntry{
 			{ID: "a.go:OldF:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
+			{ID: "a.go:init:ARITHMETIC_BASE#1", Original: "*", Replacement: "/"},
 			{ID: "a.go:Old:RETURN_ZERO#1", Original: "x", Replacement: "0"},
 		},
 	}
@@ -1756,11 +1766,14 @@ func TestPipelineCheckBaselineUpdateRefusalsAndForced(t *testing.T) {
 		loadedBaseline: loaded,
 		baselineExists: true,
 		baselineDiff: &report.BaselineDiff{
-			Path:         "b.json",
-			Total:        2,
-			New:          []mutator.Mutant{surv1, surv2},
-			Resolved:     []report.BaselineEntry{{ID: "a.go:Old:RETURN_ZERO#1"}},
-			ChurnMatches: []report.BaselineChurnMatch{{OldID: "a.go:OldF:ARITHMETIC_BASE#1", NewID: surv1.StableID, Reason: "function-renamed"}},
+			Path:     "b.json",
+			Total:    3,
+			New:      []mutator.Mutant{surv1, surv3},
+			Resolved: []report.BaselineEntry{{ID: "a.go:Old:RETURN_ZERO#1"}},
+			ChurnMatches: []report.BaselineChurnMatch{
+				{OldID: "a.go:OldF:ARITHMETIC_BASE#1", NewID: surv1.StableID, Reason: "function-renamed"},
+				{OldID: "a.go:init:ARITHMETIC_BASE#1", NewID: surv3.StableID, Reason: "repeated-decl-shift"},
+			},
 		},
 	}
 
@@ -1770,25 +1783,43 @@ func TestPipelineCheckBaselineUpdateRefusalsAndForced(t *testing.T) {
 		t.Errorf("infra error update: err=%v code=%d saves=%d", err, exitCodeForError(err), saveCalls)
 	}
 
-	// 2. New survivor without --baseline-force refuses update (exit 10, no save).
+	// 2. Single blocking function-renamed survivor (blockingNew == 1) without
+	// --baseline-force refuses update (exit 10, no save).
 	errBuf.Reset()
 	err = mr.checkThresholds(&report.Report{MutantsLived: 2})
 	if err == nil || exitCodeForError(err) != exitCodeEfficacy || saveCalls != 0 {
 		t.Errorf("refused update: err=%v code=%d saves=%d", err, exitCodeForError(err), saveCalls)
 	}
-	if strings.Contains(errBuf.String(), "--baseline-update to refresh") {
-		t.Errorf("update mode churn warning should not suggest --baseline-update: %q", errBuf.String())
+	if !strings.Contains(errBuf.String(), "--baseline-update --baseline-force to accept") ||
+		strings.Contains(errBuf.String(), "--baseline-update to refresh") {
+		t.Errorf("unexpected churn hints in non-forced update stderr: %q", errBuf.String())
 	}
 
-	// 3. Forced update with 1 new survivor + 1 churn match saves and reports both counts.
+	// 3. Forced update with blockingNew == 1 (function-renamed) saves, prints
+	// "(forced)" with +0 added, and omits redundant force hint on stderr.
 	out.Reset()
+	errBuf.Reset()
 	mr.opts.baselineForce = true
 	if err := mr.checkThresholds(&report.Report{MutantsLived: 2}); err != nil {
-		t.Fatalf("forced update: %v", err)
+		t.Fatalf("forced rename update: %v", err)
 	}
-	wantLine := "Baseline updated (forced): b.json (2 survivors, +1 added, -1 resolved, 1 IDs refreshed)"
-	if saveCalls != 1 || len(saved.Entries) != 2 || !strings.Contains(out.String(), wantLine) {
-		t.Errorf("forced update: calls=%d len=%d out=%q, want %q", saveCalls, len(saved.Entries), out.String(), wantLine)
+	wantRenameLine := "Baseline updated (forced): b.json (2 survivors, +0 added, -1 resolved, 2 IDs refreshed)"
+	if saveCalls != 1 || len(saved.Entries) != 2 || !strings.Contains(out.String(), wantRenameLine) {
+		t.Errorf("forced rename update: calls=%d len=%d out=%q, want %q", saveCalls, len(saved.Entries), out.String(), wantRenameLine)
+	}
+	if strings.Contains(errBuf.String(), "--baseline-force to accept") {
+		t.Errorf("forced update stderr should not repeat --baseline-force hint: %q", errBuf.String())
+	}
+
+	// 4. Forced update with an additional genuinely new survivor reports +1 added.
+	out.Reset()
+	mr.baselineDiff.New = append(mr.baselineDiff.New, surv2)
+	if err := mr.checkThresholds(&report.Report{MutantsLived: 3}); err != nil {
+		t.Fatalf("forced new update: %v", err)
+	}
+	wantNewLine := "Baseline updated (forced): b.json (3 survivors, +1 added, -1 resolved, 2 IDs refreshed)"
+	if saveCalls != 2 || len(saved.Entries) != 3 || !strings.Contains(out.String(), wantNewLine) {
+		t.Errorf("forced new update: calls=%d len=%d out=%q, want %q", saveCalls, len(saved.Entries), out.String(), wantNewLine)
 	}
 }
 
@@ -1800,7 +1831,7 @@ func TestPipelineCheckBaselineUpdateRatchetAndUnchanged(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	stdout, stderr = &out, &errBuf
 
-	surv1 := mutator.Mutant{StableID: "a.go:F:ARITHMETIC_BASE#1", Type: mutator.ArithmeticBase, RelFile: "a.go", Original: "+", Replacement: "-", Status: mutator.StatusLived}
+	surv1 := mutator.Mutant{StableID: "a.go:F:ARITHMETIC_BASE#2", Type: mutator.ArithmeticBase, RelFile: "a.go", Original: "+", Replacement: "-", Status: mutator.StatusLived}
 
 	saveCalls := 0
 	baselineSaveFunc = func(*report.Baseline, string) error {
@@ -1818,7 +1849,7 @@ func TestPipelineCheckBaselineUpdateRatchetAndUnchanged(t *testing.T) {
 			SchemaVersion: report.BaselineSchemaVersion,
 			GoModule:      "example.com/m",
 			Entries: []report.BaselineEntry{
-				{ID: "a.go:OldF:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
+				{ID: "a.go:F:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
 				{ID: "a.go:Old:RETURN_ZERO#1", Original: "x", Replacement: "0"},
 			},
 		},
@@ -1827,11 +1858,11 @@ func TestPipelineCheckBaselineUpdateRatchetAndUnchanged(t *testing.T) {
 			Total:        2,
 			New:          []mutator.Mutant{surv1},
 			Resolved:     []report.BaselineEntry{{ID: "a.go:Old:RETURN_ZERO#1"}},
-			ChurnMatches: []report.BaselineChurnMatch{{OldID: "a.go:OldF:ARITHMETIC_BASE#1", NewID: surv1.StableID, Reason: "function-renamed"}},
+			ChurnMatches: []report.BaselineChurnMatch{{OldID: "a.go:F:ARITHMETIC_BASE#1", NewID: surv1.StableID, Reason: "ordinal-shift"}},
 		},
 	}
 
-	// Ratchet / ID-churn refresh with 0 genuinely new survivors (both with and
+	// Ratchet / auto-refreshable churn with 0 blocking new survivors (both with and
 	// without --baseline-force) saves and prints plain "Baseline updated:".
 	for _, force := range []bool{true, false} {
 		out.Reset()

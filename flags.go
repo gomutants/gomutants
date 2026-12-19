@@ -107,7 +107,7 @@ func parseConfigFlags(args []string, cfg *config.Config, o *cliOptions, out io.W
 	fs.StringVar(&cfg.RunMutantID, "run-mutant-id", cfg.RunMutantID, "run only the mutant with this stable `id` (the id field of a JSON report entry; a unique prefix is accepted). Skips the incremental cache for that mutant so the verdict is always freshly measured")
 	fs.StringVar(&cfg.Cache, "cache", cfg.Cache, "path to incremental-analysis cache file; skips mutants whose source package and covering tests are byte-identical to the cached run. Default .gomutants-cache.json. Pass --cache=off to disable")
 	fs.StringVar(&cfg.Baseline, "baseline", cfg.Baseline, "path to committed baseline file of known surviving mutants; exit 10 only on new survivors absent from the baseline (empty disables)")
-	fs.BoolVar(&o.baselineUpdate, "baseline-update", false, "create or shrink (ratchet) the --baseline file; refuses to rewrite if new survivors exist unless --baseline-force is also passed")
+	fs.BoolVar(&o.baselineUpdate, "baseline-update", false, "create or shrink (ratchet) the --baseline file (also refreshes unambiguous same-declaration ID shifts); refuses new survivors and renamed functions unless --baseline-force is also passed")
 	fs.BoolVar(&o.baselineForce, "baseline-force", false, "with --baseline-update, allow overwriting the baseline even when new surviving mutants exist")
 	fs.StringVar(&o.annotations, "annotations", "", "emit annotations for surviving mutants (values: github)")
 	fs.StringVar(&o.strykerOutput, "stryker-output", "", "also write a Stryker mutation-testing-elements report at this path (HTML viewer / dashboard)")

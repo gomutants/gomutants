@@ -1005,7 +1005,7 @@ func (mr *mutationRun) checkThresholds(r *report.Report) error {
 // showBaselineActionHints reports whether baseline-mode runs should print the
 // new-survivor list and re-check hint. Suppressed when --baseline-update will
 // accept all survivors into the baseline (bootstrap, --baseline-force, or
-// churn-only refresh with no genuinely new survivors).
+// auto-refreshable same-declaration churn with no blocking new survivors).
 func (mr *mutationRun) showBaselineActionHints() bool {
 	if !mr.baselineExists {
 		return false
@@ -1013,7 +1013,20 @@ func (mr *mutationRun) showBaselineActionHints() bool {
 	if !mr.opts.baselineUpdate {
 		return true
 	}
-	return !mr.opts.baselineForce && mr.baselineDiff.UnmatchedNewCount() > 0
+	return !mr.opts.baselineForce && mr.baselineDiff.BlockingNewCount() > 0
+}
+
+func (mr *mutationRun) churnHint(cm report.BaselineChurnMatch) string {
+	if !cm.AutoRefresh() {
+		if mr.opts.baselineForce {
+			return ""
+		}
+		return " (run with --baseline-update --baseline-force to accept)"
+	}
+	if mr.opts.baselineUpdate {
+		return ""
+	}
+	return " (run with --baseline-update to refresh)"
 }
 
 // checkBaseline emits ID-churn warnings, performs --baseline-update ratcheting
@@ -1023,13 +1036,9 @@ func (mr *mutationRun) checkBaseline(r *report.Report) error {
 		return nil
 	}
 	diff := mr.baselineDiff
-	hint := ""
-	if !mr.opts.baselineUpdate {
-		hint = " (run with --baseline-update to refresh)"
-	}
 	for _, cm := range diff.ChurnMatches {
 		fmt.Fprintf(stderr, "gomutants: suspected baseline ID churn (%s): %s may correspond to %s%s\n",
-			cm.Reason, cm.NewID, cm.OldID, hint)
+			cm.Reason, cm.NewID, cm.OldID, mr.churnHint(cm))
 	}
 	if mr.opts.baselineUpdate {
 		return mr.applyBaselineUpdate(r, diff)
@@ -1053,12 +1062,12 @@ func (mr *mutationRun) applyBaselineUpdate(r *report.Report, diff *report.Baseli
 		return fmt.Errorf("refusing to update baseline %s: %d mutant(s) ended in INFRA ERROR — rerun once the host is healthy",
 			mr.cfg.Baseline, r.MutantsInfraError)
 	}
-	unmatchedNew := diff.UnmatchedNewCount()
-	if mr.baselineExists && unmatchedNew > 0 && !mr.opts.baselineForce {
+	blockingNew := diff.BlockingNewCount()
+	if mr.baselineExists && blockingNew > 0 && !mr.opts.baselineForce {
 		return &exitError{
 			code: exitCodeEfficacy,
 			err: fmt.Errorf("refusing to update baseline %s: %d new surviving mutant(s) found (fix them or re-run with --baseline-force to accept)",
-				mr.cfg.Baseline, unmatchedNew),
+				mr.cfg.Baseline, blockingNew),
 		}
 	}
 	acceptNew := !mr.baselineExists || mr.opts.baselineForce
@@ -1073,9 +1082,9 @@ func (mr *mutationRun) applyBaselineUpdate(r *report.Report, diff *report.Baseli
 	switch {
 	case !mr.baselineExists:
 		mr.term.Info("Baseline created: %s (%d survivors)", mr.cfg.Baseline, len(updated.Entries))
-	case unmatchedNew > 0:
+	case blockingNew > 0:
 		mr.term.Info("Baseline updated (forced): %s (%d survivors, +%d added, -%d resolved, %d IDs refreshed)",
-			mr.cfg.Baseline, len(updated.Entries), unmatchedNew, len(diff.Resolved), len(diff.ChurnMatches))
+			mr.cfg.Baseline, len(updated.Entries), diff.UnmatchedNewCount(), len(diff.Resolved), len(diff.ChurnMatches))
 	default:
 		mr.term.Info("Baseline updated: %s (%d survivors, -%d resolved, %d IDs refreshed)",
 			mr.cfg.Baseline, len(updated.Entries), len(diff.Resolved), len(diff.ChurnMatches))
