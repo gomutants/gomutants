@@ -52,6 +52,9 @@ func TestParseConfigFlagsDefaultsAndLongBindings(t *testing.T) {
 		"--changed-since=main",
 		"--run-mutant-id=a.go:F:BRANCH_IF#1",
 		"--cache=my.cache",
+		"--baseline=my-baseline.json",
+		"--baseline-update=true",
+		"--baseline-force=true",
 		"--annotations=github",
 		"--stryker-output=stryker.json",
 		"--html-output=report.html",
@@ -82,6 +85,7 @@ func TestParseConfigFlagsDefaultsAndLongBindings(t *testing.T) {
 		!slices.Equal(cfg.ExcludeCalls, []string{"log.Print*", "*.Debug"}) ||
 		cfg.ExcludeCallsDefaults || cfg.ChangedSince != "main" ||
 		cfg.RunMutantID != "a.go:F:BRANCH_IF#1" || cfg.Cache != "my.cache" ||
+		cfg.Baseline != "my-baseline.json" || !o.baselineUpdate || !o.baselineForce ||
 		o.annotations != "github" || o.strykerOutput != "stryker.json" ||
 		o.htmlOutput != "report.html" || o.thresholdEfficacy != 85.5 ||
 		o.thresholdMcover != 90.5 || !cfg.DryRun || !cfg.Verbose || !cfg.Quiet ||
@@ -319,5 +323,91 @@ func TestLoadConfigCheckpointIntervalWarning(t *testing.T) {
 	}
 	if errBuf.Len() != 0 {
 		t.Errorf("unexpected warning when cache is on: %q", errBuf.String())
+	}
+}
+
+func TestLoadConfigBaselineValidationAndOverride(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "none.yml")
+
+	// CLI --baseline="" disables a YAML-configured baseline.
+	yml := filepath.Join(dir, "cfg.yml")
+	if err := os.WriteFile(yml, []byte("baseline: .gomutants-baseline.json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := parseFlags([]string{"--config", yml, "--baseline="})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := loadConfig(opts)
+	if err != nil {
+		t.Fatalf("loadConfig override empty: %v", err)
+	}
+	if cfg.Baseline != "" {
+		t.Errorf("Baseline = %q, want empty after CLI --baseline=", cfg.Baseline)
+	}
+
+	// YAML baseline satisfies --baseline-update (and --baseline-force) requirement.
+	opts, err = parseFlags([]string{"--config", yml, "--baseline-update", "--baseline-force"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err = loadConfig(opts)
+	if err != nil {
+		t.Fatalf("loadConfig YAML baseline + --baseline-update --baseline-force: %v", err)
+	}
+	if cfg.Baseline != ".gomutants-baseline.json" {
+		t.Errorf("Baseline = %q, want .gomutants-baseline.json", cfg.Baseline)
+	}
+
+	// Invalid flag combinations all fail with exitCodeUsageError (2).
+	invalid := []struct {
+		name    string
+		args    []string
+		wantSub string
+	}{
+		{
+			name:    "force without update",
+			args:    []string{"--config", missing, "--baseline=b.json", "--baseline-force"},
+			wantSub: "--baseline-force requires --baseline-update",
+		},
+		{
+			name:    "update without baseline",
+			args:    []string{"--config", missing, "--baseline-update"},
+			wantSub: "--baseline-update requires --baseline",
+		},
+		{
+			name:    "update with dry-run",
+			args:    []string{"--config", missing, "--baseline=b.json", "--baseline-update", "--dry-run"},
+			wantSub: "--baseline-update cannot be used with --dry-run",
+		},
+		{
+			name:    "update with run-mutant-id",
+			args:    []string{"--config", missing, "--baseline=b.json", "--baseline-update", "--run-mutant-id=a.go:F:T#1"},
+			wantSub: "--baseline-update cannot be used with --run-mutant-id",
+		},
+		{
+			name:    "update with changed-since",
+			args:    []string{"--config", missing, "--baseline=b.json", "--baseline-update", "--changed-since=HEAD~1"},
+			wantSub: "--baseline-update cannot be used with --changed-since",
+		},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, err := parseFlags(tc.args)
+			if err != nil {
+				t.Fatalf("parseFlags: %v", err)
+			}
+			_, _, err = loadConfig(opts)
+			if err == nil {
+				t.Fatalf("expected usage error containing %q, got nil", tc.wantSub)
+			}
+			if gotCode := exitCodeForError(err); gotCode != exitCodeUsageError {
+				t.Errorf("exit code = %d, want %d (err=%v)", gotCode, exitCodeUsageError, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("err = %q, want substring %q", err, tc.wantSub)
+			}
+		})
 	}
 }

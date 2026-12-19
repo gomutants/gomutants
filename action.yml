@@ -49,6 +49,15 @@ inputs:
       file across CI runs.
     required: false
     default: .gomutants-cache.json
+  baseline:
+    description: |
+      Optional path to a committed baseline file of known surviving mutants
+      (ratchet mode). When set, exits 10 on new survivors absent from the
+      baseline and skips baselined survivors in GitHub annotations. Set
+      threshold-efficacy to "" if you want to gate strictly on the baseline
+      rather than 100% overall efficacy.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -149,6 +158,7 @@ runs:
         THRESHOLD_EFFICACY: ${{ inputs.threshold-efficacy }}
         THRESHOLD_MCOVER: ${{ inputs.threshold-mcover }}
         CACHE: ${{ inputs.cache }}
+        BASELINE: ${{ inputs.baseline }}
       # --annotations=github goes first because Go's flag package stops
       # parsing flags after the first non-flag token (the package list).
       # Empty threshold/cache inputs forward as --cache= (which disables
@@ -164,5 +174,8 @@ runs:
         fi
         if [ -n "$THRESHOLD_MCOVER" ]; then
           gate+=("--threshold-mcover=$THRESHOLD_MCOVER")
+        fi
+        if [ -n "$BASELINE" ]; then
+          gate+=("--baseline=$BASELINE")
         fi
         gomutants --annotations=github "--cache=$CACHE" "${gate[@]}" $ARGS

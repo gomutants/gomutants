@@ -19,6 +19,7 @@ import (
 	"github.com/gomutants/gomutants/internal/coverage"
 	"github.com/gomutants/gomutants/internal/discover"
 	"github.com/gomutants/gomutants/internal/mutator"
+	"github.com/gomutants/gomutants/internal/report"
 )
 
 func TestExitCodeConstants(t *testing.T) {
@@ -794,5 +795,65 @@ func TestMainRunOrchestrationCachedAndEndPaths(t *testing.T) {
 	}
 	if !strings.Contains(h.errBuf.String(), "ended in INFRA ERROR") {
 		t.Errorf("interrupted run with INFRA ERROR should warn on stderr, got %q", h.errBuf.String())
+	}
+}
+
+func TestRunBaselineAndInterrupt(t *testing.T) {
+	h := newRunOrchestrationHarness(t)
+	origBaseLoad, origPool := baselineLoadFunc, runPoolFunc
+	t.Cleanup(func() { baselineLoadFunc, runPoolFunc = origBaseLoad, origPool })
+
+	reportPath := filepath.Join(h.dir, "report.json")
+	setCovered := func() {
+		parseBytesFunc = func([]byte) (*coverage.Profile, error) {
+			return coverage.ParseBytes([]byte("mode: set\nexample.com/m/a.go:3.24,3.41 1 1\n"))
+		}
+	}
+	setCovered()
+	runPoolFunc = func(_ context.Context, _ poolRunConfig, mutants []mutator.Mutant, onResult func(mutator.Mutant)) {
+		for i := range mutants {
+			if mutants[i].Status == mutator.StatusPending {
+				mutants[i].Status = mutator.StatusLived
+				onResult(mutants[i])
+			}
+		}
+	}
+
+	// 1. Without --baseline: report.Baseline must remain nil.
+	if err := run(context.Background(), h.baseArgs()); err != nil {
+		t.Fatalf("run without baseline: %v", err)
+	}
+	if r := loadReport(t, reportPath); r.Baseline != nil {
+		t.Errorf("expected nil report.Baseline when --baseline is unset, got %+v", r.Baseline)
+	}
+
+	// 2. With --baseline (empty baseline) and LIVED mutant: evaluateBaseline runs,
+	// populates report.Baseline, and exits 10.
+	h.reset()
+	setCovered()
+	baselineLoadFunc = func(_, _ string) (*report.Baseline, error) {
+		return &report.Baseline{SchemaVersion: report.BaselineSchemaVersion, GoModule: "example.com/m"}, nil
+	}
+	err := run(context.Background(), h.baseArgs("--baseline", "b.json"))
+	if exitCodeForError(err) != exitCodeEfficacy {
+		t.Fatalf("baseline new survivor err = %v (code=%d), want exit %d", err, exitCodeForError(err), exitCodeEfficacy)
+	}
+	if r := loadReport(t, reportPath); r.Baseline == nil || r.Baseline.New == 0 {
+		t.Errorf("expected populated report.Baseline with New > 0, got %+v", r.Baseline)
+	}
+
+	// 3. With --baseline and interrupted context during runMutants: evaluateBaseline
+	// must be skipped so report.Baseline stays nil and ctx.Err() is returned.
+	h.reset()
+	setCovered()
+	ctx, cancel := context.WithCancel(context.Background())
+	runPoolFunc = func(_ context.Context, _ poolRunConfig, _ []mutator.Mutant, _ func(mutator.Mutant)) {
+		cancel()
+	}
+	if err := run(ctx, h.baseArgs("--baseline", "b.json")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted baseline run err = %v, want context.Canceled", err)
+	}
+	if r := loadReport(t, reportPath); r.Baseline != nil {
+		t.Errorf("interrupted run should skip evaluateBaseline, got %+v", r.Baseline)
 	}
 }

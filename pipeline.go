@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"go/token"
 	"io"
 	"maps"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -76,6 +78,11 @@ type mutationRun struct {
 	// Incremental-analysis cache; all nil/empty when --cache is off.
 	loadedCache *cache.Cache
 	hasher      *cache.Hasher
+
+	// Baseline ratchet state; all nil/false when --baseline is unset.
+	loadedBaseline *report.Baseline
+	baselineExists bool
+	baselineDiff   *report.BaselineDiff
 	// goToolchain fingerprints the project's `go` (its `go version`
 	// string). It joins the cache metadata gate because EQUIVALENT
 	// verdicts are decided by the compiler, and feeds the coverage-key
@@ -156,6 +163,15 @@ func (mr *mutationRun) setup(ctx context.Context) error {
 	mr.goroot, err = goRootFunc(ctx, mr.projectDir)
 	if err != nil {
 		return fmt.Errorf("resolving GOROOT: %w", err)
+	}
+
+	// Validate and load the baseline early so missing, malformed, or
+	// wrong-module baseline files fail fast (exit 2) before coverage or
+	// mutation testing runs.
+	if mr.cfg.Baseline != "" && !mr.cfg.DryRun {
+		if err := mr.loadBaseline(); err != nil {
+			return err
+		}
 	}
 
 	// Load the cache early so the coverage phase can short-circuit on a
@@ -790,14 +806,105 @@ func (mr *mutationRun) checkpoint(force bool) {
 	mr.lastCheckpoint = time.Now()
 }
 
+// loadBaseline loads and validates the baseline file when --baseline is set.
+// In check mode, a missing file fails immediately with exit 2; in update mode,
+// a missing file enters bootstrap mode to create a new baseline at the end.
+func (mr *mutationRun) loadBaseline() error {
+	b, err := baselineLoadFunc(mr.cfg.Baseline, mr.goModule)
+	if err == nil {
+		mr.loadedBaseline = b
+		mr.baselineExists = true
+		return nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		if mr.opts.baselineUpdate {
+			return nil
+		}
+		return usageErrorf("baseline file %s not found (run with --baseline-update to create it)", mr.cfg.Baseline)
+	}
+	return usageError(err)
+}
+
+// evaluateBaseline compares completed mutant verdicts against the loaded
+// baseline (or nil during initial bootstrap).
+func (mr *mutationRun) evaluateBaseline() {
+	partial := mr.cfg.ChangedSince != "" || mr.cfg.RunMutantID != ""
+	mr.baselineDiff = report.CompareBaseline(mr.loadedBaseline, mr.mutants, report.BaselineOptions{
+		Path:          mr.cfg.Baseline,
+		InScopeFiles:  mr.inScopeBaselineFiles(),
+		EnabledTypes:  mr.enabledBaselineTypes(),
+		SuppressedIDs: mr.suppressedStableIDs(),
+		PartialScope:  partial,
+		FileExists: func(relSlash string) bool {
+			if mr.filters.excluder.Match(relSlash) {
+				return false
+			}
+			_, err := os.Stat(filepath.Join(mr.projectDir, filepath.FromSlash(relSlash)))
+			return err == nil
+		},
+	})
+}
+
+// enabledBaselineTypes returns the active MutationType names when --only or
+// --disable narrows the run, or nil when the full mutator set is enabled.
+func (mr *mutationRun) enabledBaselineTypes() map[string]bool {
+	if len(mr.cfg.Only) == 0 && len(mr.cfg.Disable) == 0 {
+		return nil
+	}
+	types := make(map[string]bool, len(mr.enabledMutators))
+	for _, m := range mr.enabledMutators {
+		types[string(m.Type())] = true
+	}
+	return types
+}
+
+// suppressedStableIDs returns the StableIDs of mutants dropped by directives
+// or --exclude-calls so baseline comparison treats them as resolved rather
+// than Phase-2 churn orphans.
+func (mr *mutationRun) suppressedStableIDs() []string {
+	ids := make([]string, len(mr.suppressed))
+	for i, s := range mr.suppressed {
+		ids[i] = s.Mutant.StableID
+	}
+	return ids
+}
+
+// inScopeBaselineFiles returns the set of module-relative slash paths for all
+// production files in this run's resolved packages.
+func (mr *mutationRun) inScopeBaselineFiles() map[string]bool {
+	files := make(map[string]bool)
+	for _, pkg := range mr.pkgs {
+		for _, name := range pkg.GoFiles {
+			abs := filepath.Join(pkg.Dir, name)
+			files[relSlashPath(mr.projectDir, abs)] = true
+		}
+	}
+	return files
+}
+
+func relSlashPath(root, absPath string) string {
+	rel, err := filepath.Rel(root, absPath)
+	if err != nil {
+		return filepath.ToSlash(absPath)
+	}
+	return filepath.ToSlash(rel)
+}
+
 // writeReports prints the summary and writes every requested report.
 func (mr *mutationRun) writeReports() (*report.Report, error) {
 	totalElapsed := time.Since(mr.coverStart)
 	r := report.Generate(mr.mutants, mr.goModule, totalElapsed, len(mr.suppressed), len(mr.callSuppressed))
+	r.ApplyBaseline(mr.baselineDiff)
 	mr.term.Summary(r)
+	showHints := mr.showBaselineActionHints()
+	if mr.baselineDiff != nil && showHints {
+		mr.term.BaselineNewSurvivors(mr.baselineDiff.New, mr.cfg.Output)
+	}
 	// Under --run-mutant-id the command line already is the re-check, so
-	// the hint would say nothing new.
-	if mr.cfg.RunMutantID == "" {
+	// the hint would say nothing new. Under --baseline-update runs that
+	// accept survivors (bootstrap, forced update, or churn-only refresh),
+	// the user is updating the baseline rather than fixing regressions.
+	if mr.cfg.RunMutantID == "" && (mr.baselineDiff == nil || showHints) {
 		mr.term.RecheckHint(r)
 	}
 
@@ -863,6 +970,9 @@ func (mr *mutationRun) checkThresholds(r *report.Report) error {
 			return fmt.Errorf("--run-mutant-id %q produced no verdict: the mutant is %s", mr.cfg.RunMutantID, s)
 		}
 	}
+	if err := mr.checkBaseline(r); err != nil {
+		return err
+	}
 	tested := r.MutantsKilled + r.MutantsLived
 	mcoverDenom := tested + r.MutantsNotCovered
 	mcoverPct := func() float64 {
@@ -888,6 +998,96 @@ func (mr *mutationRun) checkThresholds(r *report.Report) error {
 				err:  fmt.Errorf("mutant coverage %.2f%% below --threshold-mcover=%.2f%% (test efficacy: %.2f%%)", mc, mr.opts.thresholdMcover, r.TestEfficacy),
 			}
 		}
+	}
+	return nil
+}
+
+// showBaselineActionHints reports whether baseline-mode runs should print the
+// new-survivor list and re-check hint. Suppressed when --baseline-update will
+// accept all survivors into the baseline (bootstrap, --baseline-force, or
+// auto-refreshable same-declaration churn with no blocking new survivors).
+func (mr *mutationRun) showBaselineActionHints() bool {
+	if !mr.baselineExists {
+		return false
+	}
+	if !mr.opts.baselineUpdate {
+		return true
+	}
+	return !mr.opts.baselineForce && mr.baselineDiff.BlockingNewCount() > 0
+}
+
+func (mr *mutationRun) churnHint(cm report.BaselineChurnMatch) string {
+	if !cm.AutoRefresh() {
+		if mr.opts.baselineForce {
+			return ""
+		}
+		return " (run with --baseline-update --baseline-force to accept)"
+	}
+	if mr.opts.baselineUpdate {
+		return ""
+	}
+	return " (run with --baseline-update to refresh)"
+}
+
+// checkBaseline emits ID-churn warnings, performs --baseline-update ratcheting
+// when requested, and enforces the baseline gate (exit 10 on new survivors).
+func (mr *mutationRun) checkBaseline(r *report.Report) error {
+	if mr.baselineDiff == nil {
+		return nil
+	}
+	diff := mr.baselineDiff
+	for _, cm := range diff.ChurnMatches {
+		fmt.Fprintf(stderr, "gomutants: suspected baseline ID churn (%s): %s may correspond to %s%s\n",
+			cm.Reason, cm.NewID, cm.OldID, mr.churnHint(cm))
+	}
+	if mr.opts.baselineUpdate {
+		return mr.applyBaselineUpdate(r, diff)
+	}
+	if len(diff.New) > 0 {
+		return &exitError{
+			code: exitCodeEfficacy,
+			err: fmt.Errorf("%d new surviving mutant(s) not in baseline %s (baselined: %d, resolved: %d)",
+				len(diff.New), mr.cfg.Baseline, len(diff.Matched), len(diff.Resolved)),
+		}
+	}
+	if len(diff.Resolved) > 0 {
+		mr.term.Info("Baseline: %d survivor(s) resolved — run with --baseline-update to ratchet %s",
+			len(diff.Resolved), mr.cfg.Baseline)
+	}
+	return nil
+}
+
+func (mr *mutationRun) applyBaselineUpdate(r *report.Report, diff *report.BaselineDiff) error {
+	if r.MutantsInfraError > 0 {
+		return fmt.Errorf("refusing to update baseline %s: %d mutant(s) ended in INFRA ERROR — rerun once the host is healthy",
+			mr.cfg.Baseline, r.MutantsInfraError)
+	}
+	blockingNew := diff.BlockingNewCount()
+	if mr.baselineExists && blockingNew > 0 && !mr.opts.baselineForce {
+		return &exitError{
+			code: exitCodeEfficacy,
+			err: fmt.Errorf("refusing to update baseline %s: %d new surviving mutant(s) found (fix them or re-run with --baseline-force to accept)",
+				mr.cfg.Baseline, blockingNew),
+		}
+	}
+	acceptNew := !mr.baselineExists || mr.opts.baselineForce
+	updated := report.BuildUpdatedBaseline(mr.goModule, diff, acceptNew)
+	if mr.baselineExists && report.BaselineEqual(mr.loadedBaseline, updated) {
+		mr.term.Info("Baseline unchanged: %s (%d survivors)", mr.cfg.Baseline, len(updated.Entries))
+		return nil
+	}
+	if err := baselineSaveFunc(updated, mr.cfg.Baseline); err != nil {
+		return fmt.Errorf("writing baseline %s: %w", mr.cfg.Baseline, err)
+	}
+	switch {
+	case !mr.baselineExists:
+		mr.term.Info("Baseline created: %s (%d survivors)", mr.cfg.Baseline, len(updated.Entries))
+	case blockingNew > 0:
+		mr.term.Info("Baseline updated (forced): %s (%d survivors, +%d added, -%d resolved, %d IDs refreshed)",
+			mr.cfg.Baseline, len(updated.Entries), diff.UnmatchedNewCount(), len(diff.Resolved), len(diff.ChurnMatches))
+	default:
+		mr.term.Info("Baseline updated: %s (%d survivors, -%d resolved, %d IDs refreshed)",
+			mr.cfg.Baseline, len(updated.Entries), len(diff.Resolved), len(diff.ChurnMatches))
 	}
 	return nil
 }

@@ -285,8 +285,45 @@ func (t *Terminal) Summary(r *Report) {
 	if r.MutantsEquivalent > 0 {
 		fmt.Fprintf(t.w, "  Equivalent:   %d  (compiler-proven)\n", r.MutantsEquivalent)
 	}
+	if r.Baseline != nil {
+		fmt.Fprintf(t.w, "  Baseline:     %s\n", baselineSummary(r.Baseline))
+	}
 	fmt.Fprintf(t.w, "  Efficacy:     %.2f%%\n", r.TestEfficacy)
 	fmt.Fprintln(t.w)
+}
+
+const maxListedNewSurvivors = 20
+
+// BaselineNewSurvivors lists newly introduced survivors that were absent from
+// the baseline so CI logs show actionable details without inspecting JSON.
+// Silenced under --quiet, matching Info.
+func (t *Terminal) BaselineNewSurvivors(newSurvivors []mutator.Mutant, reportPath string) {
+	if t.quiet || len(newSurvivors) == 0 {
+		return
+	}
+	fmt.Fprintf(t.w, "New surviving mutants (%d):\n", len(newSurvivors))
+	shown := newSurvivors[:min(len(newSurvivors), maxListedNewSurvivors)]
+	for _, m := range shown {
+		if m.Original != "" || m.Replacement != "" {
+			fmt.Fprintf(t.w, "  %s:%d:%d  %s → %s  (%s)  [%s]\n",
+				m.RelFile, m.Line, m.Col, m.Original, m.Replacement, m.Type, m.StableID)
+		} else {
+			fmt.Fprintf(t.w, "  %s:%d:%d  (%s)  [%s]\n",
+				m.RelFile, m.Line, m.Col, m.Type, m.StableID)
+		}
+	}
+	if extra := len(newSurvivors) - len(shown); extra > 0 {
+		fmt.Fprintf(t.w, "  ... and %d more (see %s)\n", extra, reportPath)
+	}
+	fmt.Fprintln(t.w)
+}
+
+func baselineSummary(b *BaselineReport) string {
+	if b.ChurnMatched > 0 {
+		return fmt.Sprintf("%d known, %d new (%d suspected ID-churn), %d resolved",
+			b.Matched, b.New, b.ChurnMatched, b.Resolved)
+	}
+	return fmt.Sprintf("%d known, %d new, %d resolved", b.Matched, b.New, b.Resolved)
 }
 
 // RecheckHint tells the reader how to re-check one LIVED mutant after
@@ -294,9 +331,10 @@ func (t *Terminal) Summary(r *Report) {
 // reader's own command rather than printing one: only that command
 // carries every flag the verdict depends on (--integration, --config,
 // --only, ...), quoted for their shell. The flags must go before the
-// packages, where flag parsing stops. Prints nothing when no mutant lived.
+// packages, where flag parsing stops. Prints nothing when no mutant lived,
+// or when baseline mode is active and every survivor is baselined.
 func (t *Terminal) RecheckHint(r *Report) {
-	if r.MutantsLived == 0 {
+	if r.MutantsLived == 0 || (r.Baseline != nil && r.Baseline.New == 0) {
 		return
 	}
 	fmt.Fprintln(t.w, "Re-check a survivor: re-run the same command, adding before the packages")

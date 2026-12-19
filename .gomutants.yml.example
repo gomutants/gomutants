@@ -76,6 +76,14 @@ output: mutation-report.json
 # CLI-only flag. Pinning one id in a committed config would make every
 # later run test a single mutant, with no CLI value that turns it back off.
 
+# Path to a committed baseline file of known surviving mutants (ratchet mode).
+# Normal runs fail (exit 10) only on NEW surviving mutants absent from the
+# baseline; baselined survivors still appear in reports (marked baselined: true)
+# and are skipped by --annotations=github so they don't drown out new PR gaps.
+# Empty disables. --baseline-update and --baseline-force are deliberately
+# CLI-only so a committed config can never silently rewrite the baseline.
+# baseline: .gomutants-baseline.json
+
 # Incremental-analysis cache path. The default (".gomutants-cache.json")
 # enables caching at that path; set to "off" to disable. Invalidation is
 # package-scoped: per-mutant outcomes are keyed by content hashes of the

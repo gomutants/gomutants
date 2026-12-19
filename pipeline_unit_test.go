@@ -1295,3 +1295,654 @@ func assertThresholdBoundaries(t *testing.T, errBuf *bytes.Buffer) {
 		t.Errorf("mcover fail err = %v", err)
 	}
 }
+
+func TestPipelineLoadBaselineInSetup(t *testing.T) {
+	savePipelineSetupSeams(t)
+	origBaseLoad := baselineLoadFunc
+	t.Cleanup(func() { baselineLoadFunc = origBaseLoad })
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/m\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	stdout, stderr = &out, &errBuf
+	getwdFunc = func() (string, error) { return dir, nil }
+	goRootFunc = func(context.Context, string) (string, error) { return "/goroot", nil }
+
+	// Missing file in check mode -> exit 2 usage error naming --baseline-update.
+	loadCalls := 0
+	baselineLoadFunc = func(path, _ string) (*report.Baseline, error) {
+		loadCalls++
+		return nil, os.ErrNotExist
+	}
+	mr := &mutationRun{cfg: config.Config{Baseline: "b.json", Workers: 1}}
+	err := mr.setup(context.Background())
+	if err == nil || exitCodeForError(err) != exitCodeUsageError || !strings.Contains(err.Error(), "--baseline-update") {
+		t.Errorf("missing baseline check mode err = %v (code=%d)", err, exitCodeForError(err))
+	}
+
+	// Dry-run skips baseline loading even when --baseline is set.
+	loadCalls = 0
+	mr = &mutationRun{cfg: config.Config{Baseline: "b.json", DryRun: true, Workers: 1}}
+	if err := mr.setup(context.Background()); err != nil {
+		t.Fatalf("dry-run with missing baseline: %v", err)
+	}
+	if loadCalls != 0 {
+		t.Errorf("dry-run should not load baseline, got %d calls", loadCalls)
+	}
+
+	// Missing file in update mode -> bootstrap succeeds with baselineExists=false.
+	mr = &mutationRun{
+		cfg:  config.Config{Baseline: "b.json", Workers: 1},
+		opts: runOptions{baselineUpdate: true},
+	}
+	if err := mr.setup(context.Background()); err != nil {
+		t.Fatalf("missing baseline update mode: %v", err)
+	}
+	if mr.baselineExists || mr.loadedBaseline != nil {
+		t.Errorf("bootstrap state = exists:%v loaded:%v, want false/nil", mr.baselineExists, mr.loadedBaseline)
+	}
+
+	// Corrupt/invalid baseline fails with exit 2 in both modes.
+	baselineLoadFunc = func(_, _ string) (*report.Baseline, error) {
+		return nil, errors.New("unsupported schema_version 99")
+	}
+	mr = &mutationRun{
+		cfg:  config.Config{Baseline: "b.json", Workers: 1},
+		opts: runOptions{baselineUpdate: true},
+	}
+	err = mr.setup(context.Background())
+	if err == nil || exitCodeForError(err) != exitCodeUsageError {
+		t.Errorf("corrupt baseline err = %v (code=%d), want exit 2", err, exitCodeForError(err))
+	}
+
+	// Valid baseline sets baselineExists=true.
+	wantBase := &report.Baseline{SchemaVersion: report.BaselineSchemaVersion, GoModule: "example.com/m"}
+	baselineLoadFunc = func(_, _ string) (*report.Baseline, error) { return wantBase, nil }
+	mr = &mutationRun{cfg: config.Config{Baseline: "b.json", Workers: 1}}
+	if err := mr.setup(context.Background()); err != nil {
+		t.Fatalf("valid baseline setup: %v", err)
+	}
+	if !mr.baselineExists || mr.loadedBaseline != wantBase {
+		t.Errorf("valid baseline state = exists:%v loaded:%v", mr.baselineExists, mr.loadedBaseline)
+	}
+}
+
+func TestPipelineEvaluateBaseline(t *testing.T) {
+	dir := t.TempDir()
+	subDir := filepath.Join(dir, "sub")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{
+		filepath.Join(dir, "a.go"),
+		filepath.Join(dir, "b.go"),
+		filepath.Join(subDir, "c.go"),
+		filepath.Join(dir, "keep.go"),
+		filepath.Join(dir, "gen.go"),
+	} {
+		if err := os.WriteFile(p, []byte("package m\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keepFile := filepath.Join(dir, "keep.go")
+	excluder, err := discover.NewExcluder([]string{`gen\.go$`})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// relSlashPath handles both normal paths and error fallback (relative root vs abs path).
+	if got := relSlashPath(dir, keepFile); got != "keep.go" {
+		t.Errorf("relSlashPath = %q, want keep.go", got)
+	}
+	if got := relSlashPath("rel/root", keepFile); got != filepath.ToSlash(keepFile) {
+		t.Errorf("relSlashPath fallback = %q, want %q", got, filepath.ToSlash(keepFile))
+	}
+
+	// Bootstrap (loadedBaseline == nil): all LIVED mutants become New.
+	mr := &mutationRun{
+		projectDir: dir,
+		goModule:   "example.com/m",
+		cfg:        config.Config{Baseline: "b.json"},
+		pkgs: []discover.Package{
+			{Dir: dir, GoFiles: []string{"a.go", "b.go"}},
+			{Dir: subDir, GoFiles: []string{"c.go"}},
+		},
+		mutants: []mutator.Mutant{
+			{StableID: "a.go:F:ARITHMETIC_BASE#1", File: filepath.Join(dir, "a.go"), Status: mutator.StatusLived},
+		},
+	}
+	mr.evaluateBaseline()
+	if mr.baselineDiff == nil || len(mr.baselineDiff.New) != 1 || mr.baselineDiff.Total != 0 {
+		t.Fatalf("bootstrap evaluateBaseline diff = %+v", mr.baselineDiff)
+	}
+
+	// Full scope with:
+	// - in-scope unmatched entries for existing files a.go, b.go, sub/c.go (must be Resolved, pinning inScopeBaselineFiles loops)
+	// - out-of-scope existing file keep.go (must be Preserved, pinning FileExists == nil)
+	// - out-of-scope excluded file gen.go (must be Resolved via excluder)
+	// - out-of-scope deleted file deleted.go (must be Resolved via os.Stat)
+	mr.filters.excluder = excluder
+	mr.loadedBaseline = &report.Baseline{
+		SchemaVersion: report.BaselineSchemaVersion,
+		GoModule:      "example.com/m",
+		Entries: []report.BaselineEntry{
+			{ID: "a.go:F:ARITHMETIC_BASE#1"},
+			{ID: "a.go:Old:BRANCH_IF#1"},
+			{ID: "b.go:Old:BRANCH_IF#1"},
+			{ID: "sub/c.go:Old:BRANCH_IF#1"},
+			{ID: "keep.go:K:BRANCH_IF#1"},
+			{ID: "gen.go:G:BRANCH_IF#1"},
+			{ID: "deleted.go:D:BRANCH_IF#1"},
+		},
+	}
+	mr.evaluateBaseline()
+	if len(mr.baselineDiff.Matched) != 1 {
+		t.Errorf("Matched = %+v, want 1", mr.baselineDiff.Matched)
+	}
+	if len(mr.baselineDiff.Preserved) != 1 || mr.baselineDiff.Preserved[0].ID != "keep.go:K:BRANCH_IF#1" {
+		t.Errorf("Preserved = %+v, want [keep.go:K:BRANCH_IF#1]", mr.baselineDiff.Preserved)
+	}
+	assertBaselineEntryIDs(t, "Resolved", mr.baselineDiff.Resolved, []string{
+		"a.go:Old:BRANCH_IF#1",
+		"b.go:Old:BRANCH_IF#1",
+		"deleted.go:D:BRANCH_IF#1",
+		"gen.go:G:BRANCH_IF#1",
+		"sub/c.go:Old:BRANCH_IF#1",
+	})
+
+	// PartialScope (--changed-since and --run-mutant-id): untouched entries stay
+	// Preserved while an explicitly killed entry is marked Resolved.
+	mr.mutants = append(mr.mutants, mutator.Mutant{
+		StableID: "a.go:Old:BRANCH_IF#1", File: filepath.Join(dir, "a.go"), Status: mutator.StatusKilled,
+	})
+	mr.cfg.ChangedSince = "main"
+	mr.evaluateBaseline()
+	assertBaselineEntryIDs(t, "ChangedSince Resolved", mr.baselineDiff.Resolved, []string{"a.go:Old:BRANCH_IF#1"})
+
+	mr.cfg.ChangedSince = ""
+	mr.cfg.RunMutantID = "a.go:Old:BRANCH_IF#1"
+	mr.evaluateBaseline()
+	assertBaselineEntryIDs(t, "RunMutantID Resolved", mr.baselineDiff.Resolved, []string{"a.go:Old:BRANCH_IF#1"})
+}
+
+func assertBaselineEntryIDs(t *testing.T, label string, entries []report.BaselineEntry, want []string) {
+	t.Helper()
+	got := make([]string, len(entries))
+	for i, e := range entries {
+		got[i] = e.ID
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("%s = %v, want %v", label, got, want)
+	}
+}
+
+func TestPipelineEvaluateBaselineMutatorFiltersAndSuppressed(t *testing.T) {
+	dir := t.TempDir()
+	aPath := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(aPath, []byte("package m\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// --only preserves baseline entries for mutator types outside the enabled set
+	// (using 2 enabled types to pin loop iteration in enabledBaselineTypes), and
+	// mr.suppressed (2 entries) prevents Phase-2 rename hijacking of suppressed entries.
+	mr := &mutationRun{
+		projectDir:      dir,
+		goModule:        "example.com/m",
+		cfg:             config.Config{Baseline: "b.json", Only: []string{"ARITHMETIC_BASE", "RETURN_ZERO"}},
+		enabledMutators: mutator.NewRegistry().EnabledMutators([]string{"ARITHMETIC_BASE", "RETURN_ZERO"}, nil),
+		pkgs:            []discover.Package{{Dir: dir, GoFiles: []string{"a.go"}}},
+		loadedBaseline: &report.Baseline{
+			SchemaVersion: report.BaselineSchemaVersion,
+			GoModule:      "example.com/m",
+			Entries: []report.BaselineEntry{
+				{ID: "a.go:KeepBranch:BRANCH_IF#1", Original: "ok", Replacement: "true"},
+				{ID: "a.go:GoneZero:RETURN_ZERO#1", Original: "x", Replacement: "0"},
+				{ID: "a.go:SuppressedOld:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
+				{ID: "a.go:SuppressedSecond:ARITHMETIC_BASE#1", Original: "*", Replacement: "/"},
+			},
+		},
+		mutants: []mutator.Mutant{
+			{StableID: "a.go:BrandNew:ARITHMETIC_BASE#1", File: aPath, Original: "+", Replacement: "-", Status: mutator.StatusLived},
+			{StableID: "a.go:BrandNew2:ARITHMETIC_BASE#1", File: aPath, Original: "*", Replacement: "/", Status: mutator.StatusLived},
+		},
+		suppressed: []discover.Suppression{
+			{Mutant: mutator.Mutant{StableID: "a.go:SuppressedOld:ARITHMETIC_BASE#1"}, Reason: "directive"},
+			{Mutant: mutator.Mutant{StableID: "a.go:SuppressedSecond:ARITHMETIC_BASE#1"}, Reason: "exclude-calls"},
+		},
+	}
+	mr.evaluateBaseline()
+	assertBaselineEntryIDs(t, "--only Preserved", mr.baselineDiff.Preserved, []string{"a.go:KeepBranch:BRANCH_IF#1"})
+	if len(mr.baselineDiff.Resolved) != 3 {
+		t.Errorf("--only/suppressed Resolved = %+v, want 3 (GoneZero + 2 suppressed)", mr.baselineDiff.Resolved)
+	}
+	if len(mr.baselineDiff.New) != 2 {
+		t.Errorf("suppressed hijack check New = %+v, want 2", mr.baselineDiff.New)
+	}
+	if len(mr.baselineDiff.ChurnMatches) != 0 {
+		t.Errorf("suppressed entry should not churn-match, got %+v", mr.baselineDiff.ChurnMatches)
+	}
+
+	// --disable also preserves baseline entries for disabled mutator types
+	// while resolving entries for enabled types.
+	mr.cfg.Only = nil
+	mr.cfg.Disable = []string{"BRANCH_IF"}
+	mr.enabledMutators = mutator.NewRegistry().EnabledMutators(nil, mr.cfg.Disable)
+	mr.suppressed = nil
+	mr.mutants = nil
+	mr.evaluateBaseline()
+	assertBaselineEntryIDs(t, "--disable Preserved", mr.baselineDiff.Preserved, []string{"a.go:KeepBranch:BRANCH_IF#1"})
+	if len(mr.baselineDiff.Resolved) != 3 {
+		t.Errorf("--disable Resolved = %+v, want 3 enabled-type entries", mr.baselineDiff.Resolved)
+	}
+}
+
+func TestPipelineWriteReportsBaseline(t *testing.T) {
+	dir := t.TempDir()
+	surv := mutator.Mutant{
+		ID: 1, StableID: "a.go:F:ARITHMETIC_BASE#1", Type: mutator.ArithmeticBase,
+		RelFile: "a.go", Line: 5, Col: 3, Original: "+", Replacement: "-", Status: mutator.StatusLived,
+	}
+
+	cases := []struct {
+		name            string
+		diff            *report.BaselineDiff
+		baselineExists  bool
+		baselineUpdate  bool
+		baselineForce   bool
+		wantBaseline    bool
+		wantNewSection  bool
+		wantRecheckHint bool
+	}{
+		{
+			name:            "no baseline",
+			wantRecheckHint: true,
+		},
+		{
+			name:            "bootstrap suppresses new survivors list and recheck hint",
+			diff:            &report.BaselineDiff{Path: "b.json", New: []mutator.Mutant{surv}, MatchedIDs: map[string]bool{}},
+			baselineExists:  false,
+			baselineUpdate:  true,
+			wantBaseline:    true,
+			wantNewSection:  false,
+			wantRecheckHint: false,
+		},
+		{
+			name:            "existing baseline with 0 new",
+			diff:            &report.BaselineDiff{Path: "b.json", Matched: []mutator.Mutant{surv}, MatchedIDs: map[string]bool{surv.StableID: true}},
+			baselineExists:  true,
+			wantBaseline:    true,
+			wantNewSection:  false,
+			wantRecheckHint: false,
+		},
+		{
+			name:            "existing baseline check mode with 1 new",
+			diff:            &report.BaselineDiff{Path: "b.json", New: []mutator.Mutant{surv}, MatchedIDs: map[string]bool{}},
+			baselineExists:  true,
+			wantBaseline:    true,
+			wantNewSection:  true,
+			wantRecheckHint: true,
+		},
+		{
+			name: "existing baseline check mode with auto-refreshable churn shows list and recheck hint",
+			diff: &report.BaselineDiff{
+				Path:         "b.json",
+				New:          []mutator.Mutant{surv},
+				ChurnMatches: []report.BaselineChurnMatch{{OldID: "a.go:init:ARITHMETIC_BASE#1", NewID: surv.StableID, Reason: "repeated-decl-shift"}},
+				MatchedIDs:   map[string]bool{},
+			},
+			baselineExists:  true,
+			wantBaseline:    true,
+			wantNewSection:  true,
+			wantRecheckHint: true,
+		},
+		{
+			name: "refused update with function-renamed shows list and recheck hint",
+			diff: &report.BaselineDiff{
+				Path:         "b.json",
+				New:          []mutator.Mutant{surv},
+				ChurnMatches: []report.BaselineChurnMatch{{OldID: "a.go:Old:ARITHMETIC_BASE#1", NewID: surv.StableID, Reason: "function-renamed"}},
+				MatchedIDs:   map[string]bool{},
+			},
+			baselineExists:  true,
+			baselineUpdate:  true,
+			wantBaseline:    true,
+			wantNewSection:  true,
+			wantRecheckHint: true,
+		},
+		{
+			name:            "forced update suppresses list and recheck hint",
+			diff:            &report.BaselineDiff{Path: "b.json", New: []mutator.Mutant{surv}, MatchedIDs: map[string]bool{}},
+			baselineExists:  true,
+			baselineUpdate:  true,
+			baselineForce:   true,
+			wantBaseline:    true,
+			wantNewSection:  false,
+			wantRecheckHint: false,
+		},
+		{
+			name: "auto-refreshable churn-only update suppresses list and recheck hint",
+			diff: &report.BaselineDiff{
+				Path:         "b.json",
+				New:          []mutator.Mutant{surv},
+				ChurnMatches: []report.BaselineChurnMatch{{OldID: "a.go:F:ARITHMETIC_BASE#2", NewID: surv.StableID, Reason: "ordinal-shift"}},
+				MatchedIDs:   map[string]bool{},
+			},
+			baselineExists:  true,
+			baselineUpdate:  true,
+			wantBaseline:    true,
+			wantNewSection:  false,
+			wantRecheckHint: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			mr := &mutationRun{
+				cfg:            config.Config{Output: filepath.Join(dir, "report.json")},
+				opts:           runOptions{baselineUpdate: tc.baselineUpdate, baselineForce: tc.baselineForce},
+				goModule:       "example.com/m",
+				term:           report.NewTerminal(&out, 0, false, false),
+				mutants:        []mutator.Mutant{surv},
+				baselineDiff:   tc.diff,
+				baselineExists: tc.baselineExists,
+			}
+			r, err := mr.writeReports()
+			if err != nil {
+				t.Fatalf("writeReports: %v", err)
+			}
+			if (r.Baseline != nil) != tc.wantBaseline {
+				t.Errorf("r.Baseline != nil is %v, want %v", r.Baseline != nil, tc.wantBaseline)
+			}
+			gotNew := strings.Contains(out.String(), "New surviving mutants (1):")
+			if gotNew != tc.wantNewSection {
+				t.Errorf("new survivors section = %v, want %v; out:\n%s", gotNew, tc.wantNewSection, out.String())
+			}
+			gotHint := strings.Contains(out.String(), "Re-check a survivor:")
+			if gotHint != tc.wantRecheckHint {
+				t.Errorf("recheck hint = %v, want %v; out:\n%s", gotHint, tc.wantRecheckHint, out.String())
+			}
+		})
+	}
+}
+
+func TestPipelineCheckBaselineCheckMode(t *testing.T) {
+	savePipelineRunSeams(t)
+	var out, errBuf bytes.Buffer
+	stdout, stderr = &out, &errBuf
+
+	surv1 := mutator.Mutant{StableID: "a.go:F:ARITHMETIC_BASE#1", Type: mutator.ArithmeticBase, RelFile: "a.go", Original: "+", Replacement: "-", Status: mutator.StatusLived}
+	surv2 := mutator.Mutant{StableID: "a.go:F:BRANCH_IF#1", Type: mutator.BranchIf, RelFile: "a.go", Original: "ok", Replacement: "true", Status: mutator.StatusLived}
+
+	// New survivors -> exit 10 + tailored churn hints on stderr.
+	mr := &mutationRun{
+		cfg:            config.Config{Baseline: "b.json"},
+		goModule:       "example.com/m",
+		term:           report.NewTerminal(&out, 0, false, false),
+		baselineExists: true,
+		baselineDiff: &report.BaselineDiff{
+			Path:    "b.json",
+			Total:   2,
+			Matched: []mutator.Mutant{surv1},
+			New:     []mutator.Mutant{surv2},
+			ChurnMatches: []report.BaselineChurnMatch{
+				{OldID: "a.go:OldF:ARITHMETIC_BASE#1", NewID: surv1.StableID, Reason: "function-renamed"},
+				{OldID: "a.go:F:ARITHMETIC_BASE#2", NewID: "a.go:F:ARITHMETIC_BASE#3", Reason: "ordinal-shift"},
+			},
+		},
+	}
+	err := mr.checkThresholds(&report.Report{MutantsLived: 2})
+	if err == nil || exitCodeForError(err) != exitCodeEfficacy || !strings.Contains(err.Error(), "1 new surviving mutant") {
+		t.Errorf("check mode new survivor err = %v (code=%d)", err, exitCodeForError(err))
+	}
+	if !strings.Contains(errBuf.String(), "function-renamed): a.go:F:ARITHMETIC_BASE#1 may correspond to a.go:OldF:ARITHMETIC_BASE#1 (run with --baseline-update --baseline-force to accept)") ||
+		!strings.Contains(errBuf.String(), "ordinal-shift): a.go:F:ARITHMETIC_BASE#3 may correspond to a.go:F:ARITHMETIC_BASE#2 (run with --baseline-update to refresh)") {
+		t.Errorf("expected tailored churn hints on stderr, got %q", errBuf.String())
+	}
+
+	// 0 new, 0 resolved -> exit 0 and NO ratchet hint.
+	out.Reset()
+	mr.baselineDiff = &report.BaselineDiff{Path: "b.json", Total: 1, Matched: []mutator.Mutant{surv1}}
+	if err := mr.checkThresholds(&report.Report{MutantsLived: 1}); err != nil {
+		t.Fatalf("clean check: %v", err)
+	}
+	if strings.Contains(out.String(), "--baseline-update to ratchet") {
+		t.Errorf("unexpected ratchet hint when 0 resolved: %q", out.String())
+	}
+
+	// 0 new, 1 resolved -> exit 0 + ratchet hint.
+	out.Reset()
+	mr.baselineDiff = &report.BaselineDiff{
+		Path:     "b.json",
+		Total:    2,
+		Matched:  []mutator.Mutant{surv1},
+		Resolved: []report.BaselineEntry{{ID: "a.go:Old:RETURN_ZERO#1"}},
+	}
+	if err := mr.checkThresholds(&report.Report{MutantsLived: 1}); err != nil {
+		t.Fatalf("check mode baselined pass: %v", err)
+	}
+	if !strings.Contains(out.String(), "--baseline-update to ratchet") {
+		t.Errorf("expected ratchet hint on stdout, got %q", out.String())
+	}
+}
+
+func TestPipelineCheckBaselineUpdateRefusalsAndForced(t *testing.T) {
+	savePipelineRunSeams(t)
+	origBaseSave := baselineSaveFunc
+	t.Cleanup(func() { baselineSaveFunc = origBaseSave })
+
+	var out, errBuf bytes.Buffer
+	stdout, stderr = &out, &errBuf
+
+	surv1 := mutator.Mutant{StableID: "a.go:F:ARITHMETIC_BASE#1", Type: mutator.ArithmeticBase, RelFile: "a.go", Original: "+", Replacement: "-", Status: mutator.StatusLived}
+	surv2 := mutator.Mutant{StableID: "a.go:F:BRANCH_IF#1", Type: mutator.BranchIf, RelFile: "a.go", Original: "ok", Replacement: "{ _ = 0 }", Status: mutator.StatusLived}
+	surv3 := mutator.Mutant{StableID: "a.go:init~2:ARITHMETIC_BASE#1", Type: mutator.ArithmeticBase, RelFile: "a.go", Original: "*", Replacement: "/", Status: mutator.StatusLived}
+	loaded := &report.Baseline{
+		SchemaVersion: report.BaselineSchemaVersion,
+		GoModule:      "example.com/m",
+		Entries: []report.BaselineEntry{
+			{ID: "a.go:OldF:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
+			{ID: "a.go:init:ARITHMETIC_BASE#1", Original: "*", Replacement: "/"},
+			{ID: "a.go:Old:RETURN_ZERO#1", Original: "x", Replacement: "0"},
+		},
+	}
+
+	saveCalls := 0
+	var saved *report.Baseline
+	baselineSaveFunc = func(b *report.Baseline, _ string) error {
+		saveCalls++
+		saved = b
+		return nil
+	}
+
+	mr := &mutationRun{
+		cfg:            config.Config{Baseline: "b.json"},
+		opts:           runOptions{baselineUpdate: true},
+		goModule:       "example.com/m",
+		term:           report.NewTerminal(&out, 0, false, false),
+		loadedBaseline: loaded,
+		baselineExists: true,
+		baselineDiff: &report.BaselineDiff{
+			Path:     "b.json",
+			Total:    3,
+			New:      []mutator.Mutant{surv1, surv3},
+			Resolved: []report.BaselineEntry{{ID: "a.go:Old:RETURN_ZERO#1"}},
+			ChurnMatches: []report.BaselineChurnMatch{
+				{OldID: "a.go:OldF:ARITHMETIC_BASE#1", NewID: surv1.StableID, Reason: "function-renamed"},
+				{OldID: "a.go:init:ARITHMETIC_BASE#1", NewID: surv3.StableID, Reason: "repeated-decl-shift"},
+			},
+		},
+	}
+
+	// 1. INFRA ERROR refuses update without saving (exit 1).
+	err := mr.checkThresholds(&report.Report{MutantsInfraError: 1, MutantsTotal: 2})
+	if err == nil || exitCodeForError(err) != exitCodeRuntimeError || saveCalls != 0 {
+		t.Errorf("infra error update: err=%v code=%d saves=%d", err, exitCodeForError(err), saveCalls)
+	}
+
+	// 2. Single blocking function-renamed survivor (blockingNew == 1) without
+	// --baseline-force refuses update (exit 10, no save).
+	errBuf.Reset()
+	err = mr.checkThresholds(&report.Report{MutantsLived: 2})
+	if err == nil || exitCodeForError(err) != exitCodeEfficacy || saveCalls != 0 {
+		t.Errorf("refused update: err=%v code=%d saves=%d", err, exitCodeForError(err), saveCalls)
+	}
+	if !strings.Contains(errBuf.String(), "--baseline-update --baseline-force to accept") ||
+		strings.Contains(errBuf.String(), "--baseline-update to refresh") {
+		t.Errorf("unexpected churn hints in non-forced update stderr: %q", errBuf.String())
+	}
+
+	// 3. Forced update with blockingNew == 1 (function-renamed) saves, prints
+	// "(forced)" with +0 added, and omits redundant force hint on stderr.
+	out.Reset()
+	errBuf.Reset()
+	mr.opts.baselineForce = true
+	if err := mr.checkThresholds(&report.Report{MutantsLived: 2}); err != nil {
+		t.Fatalf("forced rename update: %v", err)
+	}
+	wantRenameLine := "Baseline updated (forced): b.json (2 survivors, +0 added, -1 resolved, 2 IDs refreshed)"
+	if saveCalls != 1 || len(saved.Entries) != 2 || !strings.Contains(out.String(), wantRenameLine) {
+		t.Errorf("forced rename update: calls=%d len=%d out=%q, want %q", saveCalls, len(saved.Entries), out.String(), wantRenameLine)
+	}
+	if strings.Contains(errBuf.String(), "--baseline-force to accept") {
+		t.Errorf("forced update stderr should not repeat --baseline-force hint: %q", errBuf.String())
+	}
+
+	// 4. Forced update with an additional genuinely new survivor reports +1 added.
+	out.Reset()
+	mr.baselineDiff.New = append(mr.baselineDiff.New, surv2)
+	if err := mr.checkThresholds(&report.Report{MutantsLived: 3}); err != nil {
+		t.Fatalf("forced new update: %v", err)
+	}
+	wantNewLine := "Baseline updated (forced): b.json (3 survivors, +1 added, -1 resolved, 2 IDs refreshed)"
+	if saveCalls != 2 || len(saved.Entries) != 3 || !strings.Contains(out.String(), wantNewLine) {
+		t.Errorf("forced new update: calls=%d len=%d out=%q, want %q", saveCalls, len(saved.Entries), out.String(), wantNewLine)
+	}
+}
+
+func TestPipelineCheckBaselineUpdateRatchetAndUnchanged(t *testing.T) {
+	savePipelineRunSeams(t)
+	origBaseSave := baselineSaveFunc
+	t.Cleanup(func() { baselineSaveFunc = origBaseSave })
+
+	var out, errBuf bytes.Buffer
+	stdout, stderr = &out, &errBuf
+
+	surv1 := mutator.Mutant{StableID: "a.go:F:ARITHMETIC_BASE#2", Type: mutator.ArithmeticBase, RelFile: "a.go", Original: "+", Replacement: "-", Status: mutator.StatusLived}
+
+	saveCalls := 0
+	baselineSaveFunc = func(*report.Baseline, string) error {
+		saveCalls++
+		return nil
+	}
+
+	mr := &mutationRun{
+		cfg:            config.Config{Baseline: "b.json"},
+		opts:           runOptions{baselineUpdate: true},
+		goModule:       "example.com/m",
+		term:           report.NewTerminal(&out, 0, false, false),
+		baselineExists: true,
+		loadedBaseline: &report.Baseline{
+			SchemaVersion: report.BaselineSchemaVersion,
+			GoModule:      "example.com/m",
+			Entries: []report.BaselineEntry{
+				{ID: "a.go:F:ARITHMETIC_BASE#1", Original: "+", Replacement: "-"},
+				{ID: "a.go:Old:RETURN_ZERO#1", Original: "x", Replacement: "0"},
+			},
+		},
+		baselineDiff: &report.BaselineDiff{
+			Path:         "b.json",
+			Total:        2,
+			New:          []mutator.Mutant{surv1},
+			Resolved:     []report.BaselineEntry{{ID: "a.go:Old:RETURN_ZERO#1"}},
+			ChurnMatches: []report.BaselineChurnMatch{{OldID: "a.go:F:ARITHMETIC_BASE#1", NewID: surv1.StableID, Reason: "ordinal-shift"}},
+		},
+	}
+
+	// Ratchet / auto-refreshable churn with 0 blocking new survivors (both with and
+	// without --baseline-force) saves and prints plain "Baseline updated:".
+	for _, force := range []bool{true, false} {
+		out.Reset()
+		mr.opts.baselineForce = force
+		if err := mr.checkThresholds(&report.Report{MutantsLived: 1}); err != nil {
+			t.Fatalf("ratchet (force=%v): %v", force, err)
+		}
+		if !strings.Contains(out.String(), "Baseline updated: b.json (1 survivors, -1 resolved, 1 IDs refreshed)") {
+			t.Errorf("ratchet (force=%v): expected plain Baseline updated line, got %q", force, out.String())
+		}
+	}
+
+	// Unchanged baseline skips saving.
+	out.Reset()
+	prevSaves := saveCalls
+	mr.loadedBaseline = &report.Baseline{
+		SchemaVersion: report.BaselineSchemaVersion,
+		GoModule:      "example.com/m",
+		Entries:       []report.BaselineEntry{{ID: surv1.StableID, Original: "+", Replacement: "-"}},
+	}
+	mr.baselineDiff = &report.BaselineDiff{Path: "b.json", Total: 1, Matched: []mutator.Mutant{surv1}}
+	if err := mr.checkThresholds(&report.Report{MutantsLived: 1}); err != nil {
+		t.Fatalf("unchanged update: %v", err)
+	}
+	if saveCalls != prevSaves || !strings.Contains(out.String(), "Baseline unchanged") {
+		t.Errorf("unchanged update: saves=%d (want %d) out=%q", saveCalls, prevSaves, out.String())
+	}
+}
+
+func TestPipelineCheckBaselineUpdateBootstrapAndErrors(t *testing.T) {
+	savePipelineRunSeams(t)
+	origBaseSave := baselineSaveFunc
+	t.Cleanup(func() { baselineSaveFunc = origBaseSave })
+
+	var out, errBuf bytes.Buffer
+	stdout, stderr = &out, &errBuf
+
+	surv1 := mutator.Mutant{StableID: "a.go:F:ARITHMETIC_BASE#1", Type: mutator.ArithmeticBase, RelFile: "a.go", Original: "+", Replacement: "-", Status: mutator.StatusLived}
+	surv2 := mutator.Mutant{StableID: "a.go:F:BRANCH_IF#1", Type: mutator.BranchIf, RelFile: "a.go", Original: "ok", Replacement: "true", Status: mutator.StatusLived}
+
+	saveCalls := 0
+	var saved *report.Baseline
+	baselineSaveFunc = func(b *report.Baseline, _ string) error {
+		saveCalls++
+		saved = b
+		return nil
+	}
+
+	mr := &mutationRun{
+		cfg:          config.Config{Baseline: "b.json"},
+		opts:         runOptions{baselineUpdate: true},
+		goModule:     "example.com/m",
+		term:         report.NewTerminal(&out, 0, false, false),
+		baselineDiff: &report.BaselineDiff{Path: "b.json", New: []mutator.Mutant{surv1, surv2}},
+	}
+
+	// Bootstrap with new survivors writes all of them without requiring --baseline-force.
+	if err := mr.checkThresholds(&report.Report{MutantsLived: 2}); err != nil {
+		t.Fatalf("bootstrap with survivors: %v", err)
+	}
+	if saveCalls != 1 || len(saved.Entries) != 2 || !strings.Contains(out.String(), "Baseline created") {
+		t.Errorf("bootstrap with survivors: saves=%d len=%d out=%q", saveCalls, len(saved.Entries), out.String())
+	}
+
+	// Bootstrap with 0 survivors and empty goModule still creates the file.
+	out.Reset()
+	mr.goModule = ""
+	mr.baselineDiff = &report.BaselineDiff{Path: "b.json"}
+	if err := mr.checkThresholds(&report.Report{}); err != nil {
+		t.Fatalf("bootstrap empty baseline: %v", err)
+	}
+	if saveCalls != 2 || len(saved.Entries) != 0 || !strings.Contains(out.String(), "Baseline created") {
+		t.Errorf("bootstrap empty baseline: saves=%d len=%d out=%q", saveCalls, len(saved.Entries), out.String())
+	}
+
+	// Save error wraps underlying error (%w).
+	diskErr := errors.New("disk full")
+	baselineSaveFunc = func(*report.Baseline, string) error { return diskErr }
+	err := mr.checkThresholds(&report.Report{})
+	if !errors.Is(err, diskErr) || exitCodeForError(err) != exitCodeRuntimeError {
+		t.Errorf("save failure err = %v (code=%d), want wrapped diskErr", err, exitCodeForError(err))
+	}
+}

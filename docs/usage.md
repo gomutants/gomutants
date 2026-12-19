@@ -9,6 +9,7 @@ gomutants [flags] <package patterns>
 ## Contents
 
 - [PR-Scoped Mode](#pr-scoped-mode)
+- [Baseline / Ratchet Mode](#baseline--ratchet-mode)
 - [Re-running a Single Mutant](#re-running-a-single-mutant)
 - [Cross-Package Mode](#cross-package-mode)
 - [Reports (JSON, Stryker, HTML)](#reports-json-stryker-html)
@@ -38,6 +39,34 @@ gomutants --changed-since HEAD~1 ./...
 - Includes uncommitted working-tree edits to tracked files. Brand-new untracked files are invisible to `git diff` until staged (`git add`).
 - Fails with a hint rather than silently widening scope if no common ancestor is reachable (typically a shallow clone — set `fetch-depth: 0` on `actions/checkout`).
 - Combine with `--threshold-efficacy 100` to fail on any `LIVED` mutant on changed lines. See [`.github/workflows/mutation.yml`](../.github/workflows/mutation.yml) for a full PR + post-merge setup.
+
+---
+
+## Baseline / Ratchet Mode
+
+For legacy repositories with existing surviving mutants (<100% efficacy), commit a schema-versioned baseline file of known survivors so CI fails (**exit `10`**) only on **new** survivors while ratcheting legacy debt downward over time:
+
+```bash
+# 1. Bootstrap the baseline from current survivors and commit it
+gomutants --baseline .gomutants-baseline.json --baseline-update ./...
+
+# 2. Gate CI runs against the committed baseline (exits 10 only on new survivors)
+gomutants --baseline .gomutants-baseline.json ./...
+
+# 3. After adding tests that kill old survivors, ratchet the baseline smaller
+gomutants --baseline .gomutants-baseline.json --baseline-update ./...
+
+# 4. Explicitly accept new survivors into an existing baseline
+gomutants --baseline .gomutants-baseline.json --baseline-update --baseline-force ./...
+```
+
+Key behaviors:
+
+- **Ratchet safety:** `--baseline-update` creates a missing baseline or shrinks an existing one as survivors are killed, proven equivalent, or deleted — while preserving entries that temporarily become `NOT COVERED` (e.g. under `--test-flags '-short'` or coverage regressions). It **refuses to rewrite** (exit `10`) on new survivors or renamed functions unless `--baseline-force` is also passed (unambiguous same-declaration ID shifts can refresh without `--baseline-force`). It also refuses to update on interrupted runs or runs with `INFRA ERROR` mutants, and cannot be combined with `--dry-run`, `--run-mutant-id`, or `--changed-since` (exit `2`).
+- **Narrow scope updates:** Running `--baseline-update ./pkg/a` against a `./...` baseline updates `pkg/a` and prunes deleted/excluded files while preserving entries for existing files outside the target package pattern. Similarly, `--only` and `--disable` preserve baseline entries for mutator types outside the enabled set.
+- **Conservative ID-churn handling:** Baseline entries use function-anchored [Stable mutant IDs](#stable-mutant-ids) plus whitespace-normalized tokens (omitting multi-line block bodies for `BRANCH_*` and `SELECT_*` removal mutators so formatting and unrelated inner edits never invalidate entries) without line numbers or timestamps. When an orphaned baseline entry matches a single unmatched survivor after an ID-churn event — same-function `ordinal-shift`, `repeated-decl-shift` (inserted/removed `func init()`), or `function-renamed` (renamed function / receiver change) — check mode still treats it as **new** (exit `10`) with a stderr diagnostic naming both IDs so regressions can never silently pass CI. `--baseline-update` refreshes unambiguous same-declaration shifts (`ordinal-shift`, `repeated-decl-shift`), while `function-renamed` pairings and any ambiguous match require `--baseline-force`.
+- **Reports & annotations:** `mutation-report.json` keeps `test_efficacy` and `mutants_lived` unchanged for backward compatibility, adding a top-level `baseline` summary and `baselined: true` on matched `LIVED` entries. `--annotations=github` skips `baselined: true` entries so legacy survivors do not hide new PR regressions.
+- **Configuration:** Set `baseline: .gomutants-baseline.json` in `.gomutants.yml` (override with `--baseline=""` on the CLI to disable for one run). `--baseline-update` and `--baseline-force` are CLI-only. When using the GitHub Action (`gomutants/gomutants`), set `threshold-efficacy: ""` alongside `baseline: .gomutants-baseline.json` so the action's default `100`% overall efficacy gate does not fail on baselined survivors.
 
 ---
 
@@ -180,7 +209,7 @@ Writes a single self-contained HTML file bundling `<mutation-test-report-app>` a
 | `0` | Success |
 | `1` | Runtime, build, target, or single-mutant missing-verdict error, or an interrupted run (partial report is still written; thresholds are skipped) |
 | `2` | Usage or configuration error (unknown/invalid flags, conflicting options, invalid config) |
-| `10` | Below `--threshold-efficacy` (gremlins-compat) |
+| `10` | Below `--threshold-efficacy` (gremlins-compat), or new surviving mutant(s) absent from `--baseline` (or refused `--baseline-update`) |
 | `11` | Below `--threshold-mcover` (gremlins-compat) |
 
 ```bash
@@ -437,6 +466,9 @@ How `--test-flags` behaves:
 | `--changed-since` | | | Scope to lines changed vs the merge base of `<ref>` and `HEAD` |
 | `--run-mutant-id` | | | Run only the mutant with this stable `id` (or unique prefix); bypasses cache for that mutant |
 | `--cache` | | `.gomutants-cache.json` | Incremental cache path; `off` disables caching |
+| `--baseline` | | | Path to committed baseline file of known survivors; exit `10` only on new survivors |
+| `--baseline-update` | | `false` | Create or ratchet the `--baseline` file (refreshes unambiguous same-declaration ID shifts); refuses new survivors and renamed functions unless `--baseline-force` is set (CLI-only) |
+| `--baseline-force` | | `false` | With `--baseline-update`, allow overwriting the baseline even when new survivors exist (CLI-only) |
 | `--checkpoint-interval` | | `10s` | Mid-run cache flush cadence (`0` disables periodic flushing; ignored when `--cache=off`) |
 | `--detect-equivalent` | | `false` | Recompile survivors with `-gcflags=-S` to reclassify assembly-identical mutants as `EQUIVALENT` |
 | `--integration` | | `false` | Route mutants to covering tests in any importing package (conflicts with `--coverpkg`) |

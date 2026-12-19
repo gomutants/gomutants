@@ -50,12 +50,13 @@ type Report struct {
 	MutantsSuppressed int          `json:"mutants_suppressed,omitempty"`
 	// MutantsSuppressedByCalls is the --exclude-calls share of
 	// MutantsSuppressed, not an additional bucket.
-	MutantsSuppressedByCalls int            `json:"mutants_suppressed_by_calls,omitempty"`
-	MutantsEquivalent        int            `json:"mutants_equivalent,omitempty"`
-	MutantsRechecked         int            `json:"mutants_rechecked,omitempty"`
-	MutantsRecheckKilled     int            `json:"mutants_recheck_killed,omitempty"`
-	ElapsedTime              float64        `json:"elapsed_time"`
-	MutatorStatistics        map[string]int `json:"mutator_statistics"`
+	MutantsSuppressedByCalls int             `json:"mutants_suppressed_by_calls,omitempty"`
+	MutantsEquivalent        int             `json:"mutants_equivalent,omitempty"`
+	MutantsRechecked         int             `json:"mutants_rechecked,omitempty"`
+	MutantsRecheckKilled     int             `json:"mutants_recheck_killed,omitempty"`
+	ElapsedTime              float64         `json:"elapsed_time"`
+	MutatorStatistics        map[string]int  `json:"mutator_statistics"`
+	Baseline                 *BaselineReport `json:"baseline,omitempty"`
 }
 
 // FileReport groups mutations by file.
@@ -80,6 +81,7 @@ type MutationReport struct {
 	Column      int    `json:"column"`
 	Original    string `json:"original,omitempty"`
 	Replacement string `json:"replacement,omitempty"`
+	Baselined   bool   `json:"baselined,omitempty"`
 }
 
 // count adds m to the report's totals: overall, by status, and the
@@ -163,6 +165,24 @@ func Generate(mutants []mutator.Mutant, goModule string, elapsed time.Duration, 
 	r.MutationsCoverage = pct(r.MutantsTotal-r.MutantsNotCovered, r.MutantsTotal)
 
 	return r
+}
+
+// ApplyBaseline attaches baseline comparison metadata to r and marks matched
+// LIVED mutations as Baselined. No-op when diff is nil.
+func (r *Report) ApplyBaseline(diff *BaselineDiff) {
+	if diff == nil {
+		return
+	}
+	r.Baseline = diff.ToReport()
+	livedStatus := mutator.StatusLived.String()
+	for i := range r.Files {
+		for j := range r.Files[i].Mutations {
+			m := &r.Files[i].Mutations[j]
+			if m.Status == livedStatus && diff.MatchedIDs[m.ID] {
+				m.Baselined = true
+			}
+		}
+	}
 }
 
 // marshalJSON is swappable for testing.
