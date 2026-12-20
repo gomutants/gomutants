@@ -8,13 +8,17 @@ inputs:
   args:
     description: |
       Arguments passed to gomutants (e.g. "--changed-since origin/main ./...").
-      The action automatically appends --annotations=github so surviving mutants
-      show up as inline annotations on the PR diff.
-    required: true
+      Optional: when omitted or empty, defaults to
+      "--changed-since origin/<base_ref> ./..." on pull_request events and
+      "./..." on all other events. The action automatically appends
+      --annotations=github so surviving mutants show up as inline PR
+      annotations.
+    required: false
+    default: ""
   version:
     description: |
-      gomutants version to install. A release tag — stable ("v0.7.4") or
-      a release candidate ("v0.7.4-rc0") — downloads a pre-built binary
+      gomutants version to install. A release tag — stable ("v0.8.0") or
+      a release candidate ("v0.8.0-rc0") — downloads a pre-built binary
       from the GitHub release and verifies its signed build attestation
       via `gh attestation verify`. "latest" does the same, resolving to
       the newest stable release; it never selects a release candidate,
@@ -25,10 +29,13 @@ inputs:
   threshold-efficacy:
     description: |
       Minimum test efficacy % (KILLED/(KILLED+LIVED)). Below threshold
-      the step exits with code 10. Default "100" gates on any LIVED
-      mutant. Set to "" to disable. gremlins-compat exit code.
+      the step exits with code 10. Default "auto" enforces "100" when
+      `baseline` is empty (gating on any LIVED mutant) and disables the
+      overall efficacy gate when `baseline` is set (so ratchet mode gates
+      strictly on new survivors). Set to "" or "off" to disable explicitly,
+      or pass a number such as "80". gremlins-compat exit code.
     required: false
-    default: "100"
+    default: auto
   threshold-mcover:
     description: |
       Minimum mutant coverage % ((KILLED+LIVED)/(KILLED+LIVED+NOT_COVERED)).
@@ -53,11 +60,34 @@ inputs:
     description: |
       Optional path to a committed baseline file of known surviving mutants
       (ratchet mode). When set, exits 10 on new survivors absent from the
-      baseline and skips baselined survivors in GitHub annotations. Set
-      threshold-efficacy to "" if you want to gate strictly on the baseline
-      rather than 100% overall efficacy.
+      baseline and skips baselined survivors in GitHub annotations. With the
+      default threshold-efficacy ("auto"), overall efficacy gating is
+      automatically skipped so baselined survivors do not fail the run.
     required: false
     default: ""
+
+outputs:
+  efficacy:
+    description: Test efficacy percentage (KILLED/(KILLED+LIVED)) from the JSON report.
+    value: ${{ steps.run.outputs.efficacy }}
+  mutant-coverage:
+    description: Mutant coverage percentage from the JSON report.
+    value: ${{ steps.run.outputs.mutant-coverage }}
+  total:
+    description: Total discovered mutants.
+    value: ${{ steps.run.outputs.total }}
+  killed:
+    description: Number of killed mutants.
+    value: ${{ steps.run.outputs.killed }}
+  lived:
+    description: Number of surviving (LIVED) mutants.
+    value: ${{ steps.run.outputs.lived }}
+  not-covered:
+    description: Number of uncovered mutants.
+    value: ${{ steps.run.outputs.not-covered }}
+  report-path:
+    description: Path to the generated JSON mutation report.
+    value: ${{ steps.run.outputs.report-path }}
 
 runs:
   using: composite
@@ -73,7 +103,22 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       env:
         BASE_REF: ${{ github.base_ref }}
-      run: git fetch --no-tags origin "$BASE_REF"
+      run: |
+        set -euo pipefail
+        git fetch --no-tags origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+        # If actions/checkout used its default shallow depth (fetch-depth: 1),
+        # unshallow on demand so --changed-since can find the merge base
+        # without requiring callers to configure fetch-depth: 0.
+        if ! git merge-base HEAD "origin/$BASE_REF" >/dev/null 2>&1; then
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --no-tags --unshallow origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+            if ! git merge-base HEAD "origin/$BASE_REF" >/dev/null 2>&1; then
+              git fetch --no-tags --unshallow origin "$(git rev-parse HEAD)" 2>/dev/null \
+                || git fetch --no-tags --unshallow \
+                || true
+            fi
+          fi
+        fi
 
     - name: Install gomutants
       shell: bash
@@ -151,26 +196,52 @@ runs:
         echo "Installed gomutants $VERSION ($("$install_dir/gomutants" --version))"
 
     - name: Run gomutants
+      id: run
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
         ARGS: ${{ inputs.args }}
+        EVENT_NAME: ${{ github.event_name }}
+        BASE_REF: ${{ github.base_ref }}
+        WORKING_DIR: ${{ inputs.working-directory }}
         THRESHOLD_EFFICACY: ${{ inputs.threshold-efficacy }}
         THRESHOLD_MCOVER: ${{ inputs.threshold-mcover }}
         CACHE: ${{ inputs.cache }}
         BASELINE: ${{ inputs.baseline }}
       # --annotations=github goes first because Go's flag package stops
       # parsing flags after the first non-flag token (the package list).
-      # Empty threshold/cache inputs forward as --cache= (which disables
-      # caching) or omit the gate flag entirely. Non-empty values
-      # forward to gomutants directly. Default threshold-efficacy=100
-      # means a surviving mutant fails the step (gremlins-compat exit
-      # code 10). $ARGS is intentionally unquoted so multi-token inputs
-      # word-split.
+      # Empty args default to PR-diff scoping on pull_request events and
+      # ./... otherwise. threshold-efficacy=auto gates at 100% unless
+      # baseline is set, in which case the baseline ratchet alone gates
+      # the run. Metrics are written to $GITHUB_OUTPUT even on threshold
+      # failures (exit 10/11) so downstream steps can report them.
       run: |
+        set -euo pipefail
+
+        run_args=()
+        if [ -n "${ARGS//[[:space:]]/}" ]; then
+          args_flat="${ARGS//$'\n'/ }"
+          read -r -a run_args <<< "$args_flat"
+        elif [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+          run_args=(--changed-since "origin/$BASE_REF" ./...)
+        else
+          run_args=(./...)
+        fi
+
+        effective_efficacy="$THRESHOLD_EFFICACY"
+        if [ "$effective_efficacy" = "auto" ]; then
+          if [ -n "$BASELINE" ]; then
+            effective_efficacy=""
+          else
+            effective_efficacy="100"
+          fi
+        elif [ "$effective_efficacy" = "off" ]; then
+          effective_efficacy=""
+        fi
+
         gate=()
-        if [ -n "$THRESHOLD_EFFICACY" ]; then
-          gate+=("--threshold-efficacy=$THRESHOLD_EFFICACY")
+        if [ -n "$effective_efficacy" ]; then
+          gate+=("--threshold-efficacy=$effective_efficacy")
         fi
         if [ -n "$THRESHOLD_MCOVER" ]; then
           gate+=("--threshold-mcover=$THRESHOLD_MCOVER")
@@ -178,4 +249,55 @@ runs:
         if [ -n "$BASELINE" ]; then
           gate+=("--baseline=$BASELINE")
         fi
-        gomutants --annotations=github "--cache=$CACHE" "${gate[@]}" $ARGS
+
+        report_path="mutation-report.json"
+        dry_run=false
+        i=0
+        while [ "$i" -lt "${#run_args[@]}" ]; do
+          arg="${run_args[$i]}"
+          case "$arg" in
+            -o=*|--output=*|-output=*)
+              report_path="${arg#*=}"
+              ;;
+            -o|--output|-output)
+              if [ $((i + 1)) -lt "${#run_args[@]}" ]; then
+                i=$((i + 1))
+                report_path="${run_args[$i]}"
+              fi
+              ;;
+            -dry-run|--dry-run|-dry-run=true|--dry-run=true)
+              dry_run=true
+              ;;
+          esac
+          i=$((i + 1))
+        done
+
+        out_report_path="$report_path"
+        wd_clean="${WORKING_DIR#./}"
+        wd_clean="${wd_clean%/}"
+        if [ -n "$wd_clean" ] && [ "$wd_clean" != "." ] && [[ "$report_path" != /* ]]; then
+          out_report_path="${wd_clean}/${report_path#./}"
+        fi
+
+        status=0
+        gomutants --annotations=github "--cache=$CACHE" \
+          ${gate[@]+"${gate[@]}"} \
+          ${run_args[@]+"${run_args[@]}"} || status=$?
+
+        if [ "$dry_run" = "false" ] && [ -f "$report_path" ] && command -v jq >/dev/null 2>&1; then
+          if metrics=$(jq -r '
+            "efficacy=\(.test_efficacy // 0)",
+            "mutant-coverage=\(.mutations_coverage // 0)",
+            "total=\(.mutants_total // 0)",
+            "killed=\(.mutants_killed // 0)",
+            "lived=\(.mutants_lived // 0)",
+            "not-covered=\(.mutants_not_covered // 0)"
+          ' "$report_path"); then
+            {
+              printf 'report-path=%s\n' "$out_report_path"
+              printf '%s\n' "$metrics"
+            } >> "$GITHUB_OUTPUT"
+          fi
+        fi
+
+        exit "$status"
