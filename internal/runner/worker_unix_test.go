@@ -1300,6 +1300,7 @@ func TestMeasureSuiteFails(t *testing.T) {
 		{name: "run fails to start", start: 2, build: []string{"true"}, run: []string{"true"}, want: why + "inject\n"},
 		{name: "build fails", build: []string{"sh", "-c", "echo 'undefined: x' >&2; exit 1"}, run: []string{"true"},
 			want: why + "building it: exit status 1\nundefined: x\n"},
+		{name: "build cancelled", build: []string{"sleep", "5"}, run: []string{"true"}, cancel: 100 * time.Millisecond},
 		{name: "run cancelled", build: []string{"true"}, run: []string{"sleep", "5"}, cancel: 100 * time.Millisecond},
 	}
 	for _, tc := range cases {
