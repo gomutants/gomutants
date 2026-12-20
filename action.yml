@@ -8,13 +8,15 @@ inputs:
   args:
     description: |
       Arguments passed to gomutants (e.g. "--changed-since origin/main ./...").
-      The action automatically appends --annotations=github so surviving mutants
-      show up as inline annotations on the PR diff.
-    required: true
+      Optional: defaults to "--changed-since origin/<base_ref> ./..." on
+      pull_request events and "./..." otherwise. The action automatically
+      appends --annotations=github so surviving mutants appear inline on PRs.
+    required: false
+    default: ""
   version:
     description: |
-      gomutants version to install. A release tag — stable ("v0.7.4") or
-      a release candidate ("v0.7.4-rc0") — downloads a pre-built binary
+      gomutants version to install. A release tag — stable ("v0.8.0") or
+      a release candidate ("v0.8.0-rc0") — downloads a pre-built binary
       from the GitHub release and verifies its signed build attestation
       via `gh attestation verify`. "latest" does the same, resolving to
       the newest stable release; it never selects a release candidate,
@@ -24,11 +26,12 @@ inputs:
     default: latest
   threshold-efficacy:
     description: |
-      Minimum test efficacy % (KILLED/(KILLED+LIVED)). Below threshold
-      the step exits with code 10. Default "100" gates on any LIVED
-      mutant. Set to "" to disable. gremlins-compat exit code.
+      Minimum test efficacy % (KILLED/(KILLED+LIVED)); below threshold exits 10.
+      Default "auto" enforces "100" when `baseline` is empty and disables the
+      overall efficacy gate when `baseline` is set. Set to "" to disable, or
+      pass a number such as "80".
     required: false
-    default: "100"
+    default: auto
   threshold-mcover:
     description: |
       Minimum mutant coverage % ((KILLED+LIVED)/(KILLED+LIVED+NOT_COVERED)).
@@ -52,10 +55,9 @@ inputs:
   baseline:
     description: |
       Optional path to a committed baseline file of known surviving mutants
-      (ratchet mode). When set, exits 10 on new survivors absent from the
-      baseline and skips baselined survivors in GitHub annotations. Set
-      threshold-efficacy to "" if you want to gate strictly on the baseline
-      rather than 100% overall efficacy.
+      (ratchet mode). Exits 10 on new survivors absent from the baseline and
+      skips baselined survivors in GitHub annotations. With the default
+      threshold-efficacy ("auto"), overall efficacy gating is skipped.
     required: false
     default: ""
 
@@ -73,7 +75,14 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       env:
         BASE_REF: ${{ github.base_ref }}
-      run: git fetch --no-tags origin "$BASE_REF"
+      run: |
+        set -euo pipefail
+        git fetch --no-tags origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+        if ! git merge-base HEAD "origin/$BASE_REF" >/dev/null 2>&1 \
+          && [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+          git fetch --no-tags --unshallow origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+          git fetch --no-tags --unshallow || true
+        fi
 
     - name: Install gomutants
       shell: bash
@@ -155,21 +164,27 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       env:
         ARGS: ${{ inputs.args }}
+        EVENT_NAME: ${{ github.event_name }}
+        BASE_REF: ${{ github.base_ref }}
         THRESHOLD_EFFICACY: ${{ inputs.threshold-efficacy }}
         THRESHOLD_MCOVER: ${{ inputs.threshold-mcover }}
         CACHE: ${{ inputs.cache }}
         BASELINE: ${{ inputs.baseline }}
       # --annotations=github goes first because Go's flag package stops
       # parsing flags after the first non-flag token (the package list).
-      # Empty threshold/cache inputs forward as --cache= (which disables
-      # caching) or omit the gate flag entirely. Non-empty values
-      # forward to gomutants directly. Default threshold-efficacy=100
-      # means a surviving mutant fails the step (gremlins-compat exit
-      # code 10). $ARGS is intentionally unquoted so multi-token inputs
-      # word-split.
       run: |
+        set -euo pipefail
+        run_args=(./...)
+        if [ -n "${ARGS//[[:space:]]/}" ]; then
+          read -r -a run_args <<< "${ARGS//$'\n'/ }"
+        elif [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+          run_args=(--changed-since "origin/$BASE_REF" ./...)
+        fi
+
         gate=()
-        if [ -n "$THRESHOLD_EFFICACY" ]; then
+        if [ "$THRESHOLD_EFFICACY" = "auto" ] && [ -z "$BASELINE" ]; then
+          gate+=("--threshold-efficacy=100")
+        elif [ -n "$THRESHOLD_EFFICACY" ] && [ "$THRESHOLD_EFFICACY" != "auto" ]; then
           gate+=("--threshold-efficacy=$THRESHOLD_EFFICACY")
         fi
         if [ -n "$THRESHOLD_MCOVER" ]; then
@@ -178,4 +193,7 @@ runs:
         if [ -n "$BASELINE" ]; then
           gate+=("--baseline=$BASELINE")
         fi
-        gomutants --annotations=github "--cache=$CACHE" "${gate[@]}" $ARGS
+
+        gomutants --annotations=github "--cache=$CACHE" \
+          ${gate[@]+"${gate[@]}"} \
+          "${run_args[@]}"

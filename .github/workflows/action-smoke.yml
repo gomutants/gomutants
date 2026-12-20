@@ -35,12 +35,62 @@ jobs:
       # End-to-end: a real run against the smallest internal package so
       # the full pipeline (test execution + --annotations=github +
       # WriteGitHubAnnotations) is exercised in CI. ./internal/patch/...
-      # is ~17 lines of source and known mutation-clean, so the step
-      # runs in well under a minute. threshold-efficacy is disabled: we
-      # assert the action wires up correctly, not that the codebase is
+      # is ~17 lines of source and known mutation-clean, so the step runs
+      # in well under a minute. threshold-efficacy is disabled: we assert
+      # the action wires up correctly, not that the codebase is
       # mutation-clean.
       - name: Smoke (live run)
         uses: ./
         with:
           args: --only ARITHMETIC_BASE -w 2 ./internal/patch/...
           threshold-efficacy: ""
+
+      # Zero-config default: omit `args` and `threshold-efficacy` in a tiny
+      # nested module so CI verifies the default PR/push wiring in seconds
+      # without running the repository's full integration suite.
+      - name: Prepare zero-config smoke module
+        run: |
+          set -euo pipefail
+          mkdir -p smoke-zero-config
+          cat > smoke-zero-config/go.mod <<'EOF'
+          module example.com/smokezero
+
+          go 1.26.10
+          EOF
+          cat > smoke-zero-config/add.go <<'EOF'
+          package smokezero
+
+          func Add(a, b int) int { return a + b }
+          EOF
+          cat > smoke-zero-config/add_test.go <<'EOF'
+          package smokezero
+
+          import "testing"
+
+          func TestAdd(t *testing.T) {
+          	if Add(2, 3) != 5 {
+          		t.Fatal("unexpected sum")
+          	}
+          }
+          EOF
+
+      - name: Smoke (zero-config default)
+        uses: ./
+        with:
+          working-directory: smoke-zero-config
+
+      # Auto threshold-efficacy with baseline: verifies passing only
+      # `baseline` (default threshold-efficacy=auto) gates on the baseline
+      # without enforcing 100% overall efficacy on baselined survivors.
+      - name: Smoke (baseline with auto threshold)
+        run: |
+          set -euo pipefail
+          gomutants --cache=off --only ARITHMETIC_BASE -w 2 \
+            --baseline smoke-baseline.json --baseline-update ./testdata/untested
+
+      - name: Run smoke baseline action
+        uses: ./
+        with:
+          args: --only ARITHMETIC_BASE -w 2 ./testdata/untested
+          cache: off
+          baseline: smoke-baseline.json
