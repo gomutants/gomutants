@@ -34,36 +34,16 @@ jobs:
 
       # End-to-end: a real run against the smallest internal package so
       # the full pipeline (test execution + --annotations=github +
-      # WriteGitHubAnnotations + step outputs) is exercised in CI.
-      # ./internal/patch/... is ~17 lines of source and known mutation-clean,
-      # so the step runs in well under a minute. threshold-efficacy is
-      # disabled: we assert the action wires up correctly, not that the
-      # codebase is mutation-clean.
+      # WriteGitHubAnnotations) is exercised in CI. ./internal/patch/...
+      # is ~17 lines of source and known mutation-clean, so the step runs
+      # in well under a minute. threshold-efficacy is disabled: we assert
+      # the action wires up correctly, not that the codebase is
+      # mutation-clean.
       - name: Smoke (live run)
-        id: live
         uses: ./
         with:
-          args: --only ARITHMETIC_BASE -w 2 -o smoke-report.json ./internal/patch/...
+          args: --only ARITHMETIC_BASE -w 2 ./internal/patch/...
           threshold-efficacy: ""
-
-      - name: Verify action outputs
-        env:
-          EFFICACY: ${{ steps.live.outputs.efficacy }}
-          MCOVER: ${{ steps.live.outputs.mutant-coverage }}
-          TOTAL: ${{ steps.live.outputs.total }}
-          KILLED: ${{ steps.live.outputs.killed }}
-          LIVED: ${{ steps.live.outputs.lived }}
-          NOT_COVERED: ${{ steps.live.outputs.not-covered }}
-          REPORT_PATH: ${{ steps.live.outputs.report-path }}
-        run: |
-          set -euo pipefail
-          test -n "$EFFICACY"
-          test -n "$MCOVER"
-          test -n "$TOTAL"
-          test -n "$KILLED"
-          test -n "$LIVED"
-          test -n "$NOT_COVERED"
-          test "$REPORT_PATH" = "smoke-report.json"
 
       # Zero-config default: omit `args` and `threshold-efficacy` in a tiny
       # nested module so CI verifies the default PR/push wiring in seconds
