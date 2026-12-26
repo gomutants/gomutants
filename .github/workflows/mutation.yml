@@ -50,7 +50,7 @@ jobs:
 
       - name: Run mutation testing (PR, changed-since)
         if: github.event_name == 'pull_request'
-        uses: gomutants/gomutants@244073205a36529c2124a99b4807b3c23b04c7a7 # v0.7.5
+        uses: gomutants/gomutants@3d297aa78bb921d222c364bfb4dd1dd8b955010e # v0.8.0
         with:
           threshold-efficacy: "100"
           threshold-mcover: "100"
@@ -58,7 +58,7 @@ jobs:
 
       - name: Run mutation testing (full tree, post-merge)
         if: github.event_name == 'push'
-        uses: gomutants/gomutants@244073205a36529c2124a99b4807b3c23b04c7a7 # v0.7.5
+        uses: gomutants/gomutants@3d297aa78bb921d222c364bfb4dd1dd8b955010e # v0.8.0
         with:
           threshold-efficacy: "100"
           threshold-mcover: "100"
