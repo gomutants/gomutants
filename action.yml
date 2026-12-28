@@ -74,7 +74,7 @@ inputs:
     description: |
       Optional JSON report output path forwarded as --output. When empty,
       gomutants uses its configured or default path ("mutation-report.json").
-      Useful in sharded matrix jobs (e.g. "shard-${{ matrix.shard }}.json").
+      Useful in sharded matrix jobs (e.g. "shard-1.json").
     required: false
     default: ""
 
