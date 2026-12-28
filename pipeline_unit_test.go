@@ -1946,3 +1946,178 @@ func TestPipelineCheckBaselineUpdateBootstrapAndErrors(t *testing.T) {
 		t.Errorf("save failure err = %v (code=%d), want wrapped diskErr", err, exitCodeForError(err))
 	}
 }
+
+func TestPipelineShardingScopePruningAndEmptyShard(t *testing.T) {
+	savePipelineSetupSeams(t)
+	origCov, origBase, origGitRoot := runCoverageFunc, measureBaselineFunc, gitRootFunc
+	t.Cleanup(func() {
+		runCoverageFunc, measureBaselineFunc, gitRootFunc = origCov, origBase, origGitRoot
+	})
+
+	dir := t.TempDir()
+	pkgADir := filepath.Join(dir, "a")
+	pkgBDir := filepath.Join(dir, "b")
+	if err := os.MkdirAll(pkgADir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(pkgBDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgADir, "a.go"), []byte("package a\nfunc F(x int) int { return x + 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgBDir, "b.go"), []byte("package b\nfunc G(x int) int { return x - 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pkgs := []discover.Package{
+		{Dir: pkgADir, ImportPath: "example.com/m/a", GoFiles: []string{"a.go"}},
+		{Dir: pkgBDir, ImportPath: "example.com/m/b", GoFiles: []string{"b.go"}},
+	}
+	reg := mutator.NewRegistry()
+	onlyArith := reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil)
+
+	var out, errBuf bytes.Buffer
+	stdout, stderr = &out, &errBuf
+
+	// Inactive shard selectShardScope is a no-op; coverageScopePkgs returns full pkgs.
+	mrInactive := &mutationRun{pkgs: pkgs}
+	if err := mrInactive.selectShardScope(context.Background()); err != nil {
+		t.Fatalf("inactive selectShardScope: %v", err)
+	}
+	if len(mrInactive.coverageScopePkgs()) != 2 {
+		t.Fatalf("inactive coverageScopePkgs = %d, want 2", len(mrInactive.coverageScopePkgs()))
+	}
+
+	// Shard 1/2 should own only pkg a and prune coveragePatterns to example.com/m/a.
+	mr := &mutationRun{
+		cfg:             config.Config{Only: []string{"ARITHMETIC_BASE"}, Output: filepath.Join(dir, "shard-1.json")},
+		opts:            runOptions{packages: []string{"./..."}, shard: discover.ShardSpec{Index: 1, Total: 2}},
+		projectDir:      dir,
+		goModule:        "example.com/m",
+		term:            report.NewTerminal(&out, 0, false, false),
+		enabledMutators: onlyArith,
+		pkgs:            pkgs,
+		allPkgDirs:      []string{pkgADir, pkgBDir},
+		excludedFiles:   []string{"gen.go"},
+		coverStart:      time.Now(),
+	}
+	if err := mr.selectShardScope(context.Background()); err != nil {
+		t.Fatalf("selectShardScope: %v", err)
+	}
+	if mr.shardEmpty || len(mr.shardPkgs) != 1 || mr.shardPkgs[0].ImportPath != "example.com/m/a" {
+		t.Fatalf("shard 1/2 shardPkgs = %+v (empty=%v), want [example.com/m/a]", mr.shardPkgs, mr.shardEmpty)
+	}
+	if got := mr.coverageScopePkgs(); len(got) != 1 || got[0].ImportPath != "example.com/m/a" {
+		t.Fatalf("sharded coverageScopePkgs = %+v, want [example.com/m/a]", got)
+	}
+	mr.resolveCoverageScope(context.Background())
+	if !slices.Equal(mr.coveragePatterns, []string{"example.com/m/a"}) {
+		t.Fatalf("pruned coveragePatterns = %v, want [example.com/m/a]", mr.coveragePatterns)
+	}
+
+	// Integration mode with shard narrows integrationClosureFunc to shardPkgs.
+	var closureTargets []string
+	integrationClosureFunc = func(_ context.Context, _ string, targets []string, _, _ string) ([]string, []string, string, error) {
+		closureTargets = slices.Clone(targets)
+		return targets, []string{pkgADir}, strings.Join(targets, ","), nil
+	}
+	mr.cfg.Integration = true
+	mr.resolveCoverageScope(context.Background())
+	if !slices.Equal(closureTargets, []string{"example.com/m/a"}) {
+		t.Fatalf("integration closure targets = %v, want [example.com/m/a]", closureTargets)
+	}
+	mr.cfg.Integration = false
+
+	// Explicit --coverpkg keeps full coveragePatterns and coverageScopePkgs untouched.
+	mr.cfg.CoverPkg = "./..."
+	if got := mr.coverageScopePkgs(); len(got) != 2 {
+		t.Fatalf("coverpkg coverageScopePkgs = %d, want 2", len(got))
+	}
+	mr.resolveCoverageScope(context.Background())
+	if !slices.Equal(mr.coveragePatterns, []string{"./..."}) {
+		t.Fatalf("coverpkg coveragePatterns = %v, want [./...]", mr.coveragePatterns)
+	}
+	mr.cfg.CoverPkg = ""
+
+	// discoverMutants slices to shard 1/2 and writeReports stamps Shard + ShardScope.
+	mr.profile = &coverage.Profile{}
+	if _, err := mr.discoverMutants(context.Background()); err != nil {
+		t.Fatalf("discoverMutants: %v", err)
+	}
+	if len(mr.mutants) != 1 || mr.mutants[0].Pkg != "example.com/m/a" {
+		t.Fatalf("shard 1/2 mutants = %+v", mr.mutants)
+	}
+	rep, err := mr.writeReports()
+	if err != nil {
+		t.Fatalf("writeReports: %v", err)
+	}
+	if rep.Shard == nil || rep.Shard.Index != 1 || rep.Shard.Total != 2 {
+		t.Fatalf("rep.Shard = %+v", rep.Shard)
+	}
+	if rep.ShardScope == nil || !slices.Equal(rep.ShardScope.InScopeFiles, []string{"a/a.go", "b/b.go"}) ||
+		!slices.Equal(rep.ShardScope.ExcludedFiles, []string{"gen.go"}) ||
+		!slices.Equal(rep.ShardScope.EnabledTypes, []string{"ARITHMETIC_BASE"}) {
+		t.Fatalf("rep.ShardScope = %+v", rep.ShardScope)
+	}
+
+	// Empty shard (3/3 over 2 mutants): skips coverage, baseline, and resolveCacheDeps.
+	mrEmpty := &mutationRun{
+		cfg:             config.Config{Cache: filepath.Join(dir, "empty-cache.json")},
+		opts:            runOptions{packages: []string{"./..."}, shard: discover.ShardSpec{Index: 3, Total: 3}},
+		projectDir:      dir,
+		goModule:        "example.com/m",
+		term:            report.NewTerminal(&out, 0, false, false),
+		enabledMutators: onlyArith,
+		pkgs:            pkgs,
+		loadedCache:     &cache.Cache{SchemaVersion: cache.SchemaVersion, GoModule: "example.com/m"},
+		coverStart:      time.Now(),
+	}
+	runCoverageFunc = func(context.Context, string, []string, string, string, string, []string) (string, error) {
+		t.Fatal("collectCoverage should be skipped for empty shard")
+		return "", nil
+	}
+	measureBaselineFunc = func(context.Context, string, []string, string, []string) (time.Duration, error) {
+		t.Fatal("measureBaseline should be skipped for empty shard")
+		return 0, nil
+	}
+	resolveDepsFunc = func(context.Context, string, string, []string, string) (*discover.PackageDeps, error) {
+		t.Fatal("resolveCacheDeps should be skipped for empty shard")
+		return nil, nil
+	}
+	if err := mrEmpty.selectShardScope(context.Background()); err != nil {
+		t.Fatalf("empty selectShardScope: %v", err)
+	}
+	if !mrEmpty.shardEmpty {
+		t.Fatal("expected shardEmpty=true for shard 3/3 over 2 mutants")
+	}
+	mrEmpty.resolveCoverageScope(context.Background())
+	mrEmpty.resolveCacheDeps(context.Background())
+	if err := mrEmpty.collectCoverage(context.Background()); err != nil {
+		t.Fatalf("empty collectCoverage: %v", err)
+	}
+	if err := mrEmpty.measureBaseline(context.Background()); err != nil {
+		t.Fatalf("empty measureBaseline: %v", err)
+	}
+	if _, err := mrEmpty.discoverMutants(context.Background()); err != nil {
+		t.Fatalf("empty discoverMutants: %v", err)
+	}
+	// Checkpoint on empty shard saves cache without panicking when hasher is nil.
+	mrEmpty.checkpoint(true)
+	if _, err := os.Stat(mrEmpty.cfg.Cache); err != nil {
+		t.Fatalf("empty shard cache not written: %v", err)
+	}
+
+	// selectShardScope propagates git-diff errors when --changed-since fails.
+	gitRootFunc = func(context.Context, string) (string, error) { return "", errors.New("no git") }
+	mrErr := &mutationRun{
+		cfg:             config.Config{ChangedSince: "main"},
+		opts:            runOptions{shard: discover.ShardSpec{Index: 1, Total: 2}},
+		projectDir:      dir,
+		enabledMutators: onlyArith,
+		pkgs:            pkgs,
+	}
+	if err := mrErr.selectShardScope(context.Background()); err == nil {
+		t.Fatal("expected selectShardScope to propagate --changed-since error")
+	}
+}

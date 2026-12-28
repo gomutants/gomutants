@@ -244,6 +244,10 @@ func runInfoFlag(opts *cliOptions) (done bool, err error) {
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "merge" {
+		return runMerge(ctx, args[1:])
+	}
+
 	opts, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
 		return nil
@@ -271,6 +275,10 @@ func run(ctx context.Context, args []string) error {
 	}
 
 	if err := mr.checkRunMutantID(ctx); err != nil {
+		return err
+	}
+
+	if err := mr.selectShardScope(ctx); err != nil {
 		return err
 	}
 

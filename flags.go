@@ -29,6 +29,7 @@ type runOptions struct {
 	// packages is the positional package patterns, defaulted to ./... .
 	packages []string
 
+	shard             discover.ShardSpec
 	strykerOutput     string
 	htmlOutput        string
 	annotations       string
@@ -101,6 +102,18 @@ func parseConfigFlags(args []string, cfg *config.Config, o *cliOptions, out io.W
 	csvFlag("exclude-calls", "comma-separated selector globs; suppress mutants inside calls whose selector matches any (e.g. \"log.Print*,*.Debug\"). Extends the built-in stdlib-logging set", &cfg.ExcludeCalls)
 	fs.BoolVar(&cfg.ExcludeCallsDefaults, "exclude-calls-defaults", cfg.ExcludeCallsDefaults, "apply the built-in --exclude-calls set for Go's standard-library logging (default: true; pass =false to narrow or replace it)")
 	fs.StringVar(&cfg.ChangedSince, "changed-since", cfg.ChangedSince, "only test mutants on lines changed vs git ref (e.g. main, HEAD~1)")
+	shardFlag := func(name, usage string) {
+		fs.Func(name, usage, func(s string) error {
+			spec, err := discover.ParseShardSpec(s)
+			if err != nil {
+				return err
+			}
+			o.shard = spec
+			return nil
+		})
+	}
+	shardFlag("shard", "run shard `INDEX/TOTAL` (1-based, e.g. 1/4) for parallel CI jobs; combine shard outputs with 'gomutants merge'")
+	shardFlag("s", "run shard `INDEX/TOTAL` (shorthand)")
 	// The back-quoted `id` is the value placeholder flag's UnquoteUsage
 	// prints in --help; see the --test-flags comment above for why its
 	// position within the string matters.
@@ -229,6 +242,9 @@ func loadConfig(opts *cliOptions) (config.Config, runFilters, error) {
 	if cfg.RunMutantID != "" && cfg.DryRun {
 		return config.Config{}, runFilters{}, usageErrorf("--run-mutant-id cannot be used with --dry-run: a dry run tests nothing, so there is no verdict to report")
 	}
+	if opts.shard.Active() && cfg.RunMutantID != "" {
+		return config.Config{}, runFilters{}, usageErrorf("--shard cannot be used with --run-mutant-id: a single-mutant run cannot be sharded")
+	}
 
 	if err := validateBaselineFlags(&cfg, opts); err != nil {
 		return config.Config{}, runFilters{}, err
@@ -284,6 +300,9 @@ func validateBaselineFlags(cfg *config.Config, opts *cliOptions) error {
 	}
 	if cfg.ChangedSince != "" {
 		return usageErrorf("--baseline-update cannot be used with --changed-since: line-scoped runs cannot rewrite the baseline")
+	}
+	if opts.shard.Active() {
+		return usageErrorf("--baseline-update cannot be used with --shard: a single shard cannot rewrite the baseline; pass --baseline-update to 'gomutants merge' instead")
 	}
 	return nil
 }

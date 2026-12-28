@@ -94,3 +94,24 @@ jobs:
           args: --only ARITHMETIC_BASE -w 2 ./testdata/untested
           cache: off
           baseline: smoke-baseline.json
+
+      # Sharded run + merge: verifies `shard` and `output` action inputs and
+      # `gomutants merge` end-to-end.
+      - name: Smoke (shard 1/2)
+        uses: ./
+        with:
+          args: --only ARITHMETIC_BASE -w 2 ./testdata/simple
+          cache: off
+          shard: 1/2
+          output: smoke-shard-1.json
+
+      - name: Smoke (shard 2/2)
+        uses: ./
+        with:
+          args: --only ARITHMETIC_BASE -w 2 ./testdata/simple
+          cache: off
+          shard: 2/2
+          output: smoke-shard-2.json
+
+      - name: Smoke (merge shards)
+        run: gomutants merge -o smoke-merged.json --threshold-efficacy 100 smoke-shard-1.json smoke-shard-2.json

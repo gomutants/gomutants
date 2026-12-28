@@ -9,6 +9,7 @@ gomutants [flags] <package patterns>
 ## Contents
 
 - [PR-Scoped Mode](#pr-scoped-mode)
+- [CI Sharding & Merging](#ci-sharding--merging)
 - [Baseline / Ratchet Mode](#baseline--ratchet-mode)
 - [Re-running a Single Mutant](#re-running-a-single-mutant)
 - [Cross-Package Mode](#cross-package-mode)
@@ -39,6 +40,117 @@ gomutants --changed-since HEAD~1 ./...
 - Includes uncommitted working-tree edits to tracked files. Brand-new untracked files are invisible to `git diff` until staged (`git add`).
 - Fails with a hint rather than silently widening scope if no common ancestor is reachable (typically a shallow clone — set `fetch-depth: 0` on `actions/checkout`).
 - Combine with `--threshold-efficacy 100` to fail on any `LIVED` mutant on changed lines. See [`.github/workflows/mutation.yml`](../.github/workflows/mutation.yml) for a full PR + post-merge setup.
+
+---
+
+## CI Sharding & Merging
+
+Split large full-tree (or large PR) runs across parallel CI jobs with `--shard` (`-s`) and aggregate the outputs into a single report and quality gate with `gomutants merge`:
+
+```bash
+# Run 4 shards in parallel (e.g., across a CI matrix)
+gomutants -s 1/4 -o shard-1.json --stryker-output stryker-1.json --cache cache-1.json ./...
+gomutants -s 2/4 -o shard-2.json --stryker-output stryker-2.json --cache cache-2.json ./...
+gomutants -s 3/4 -o shard-3.json --stryker-output stryker-3.json --cache cache-3.json ./...
+gomutants -s 4/4 -o shard-4.json --stryker-output stryker-4.json --cache cache-4.json ./...
+
+# Merge all shards into unified reports, cache, and threshold/baseline gate
+gomutants merge \
+  -o mutation-report.json \
+  --stryker-in stryker-1.json,stryker-2.json,stryker-3.json,stryker-4.json \
+  --stryker-output stryker-report.json \
+  --html-output mutation-report.html \
+  --cache-in cache-1.json,cache-2.json,cache-3.json,cache-4.json \
+  --cache-out .gomutants-cache.json \
+  --threshold-efficacy 100 \
+  --threshold-mcover 100 \
+  --annotations=github \
+  shard-1.json shard-2.json shard-3.json shard-4.json
+```
+
+### How partitioning works
+
+- **Contiguous mutant-level slicing:** Discovered post-filter mutants are sorted in a machine-independent total order `(Pkg, RelFile, Line, Col, Type, EndOffset, Replacement, StableID)` and split into `TOTAL` balanced contiguous chunks (`±1` mutant). Because partitioning happens before coverage and caching, flaky tests or per-runner cache differences never shift shard boundaries.
+- **Single-package & multi-package friendly:** Works even on a single-package repository, while preserving package locality so each shard prunes `collectCoverage`, `measureBaseline`, and `buildTestMap` to only the packages containing its mutants (and skips setup completely for empty shards when `INDEX > mutant_count`).
+- **Exact parity:** Suppressions (`// gomutants:disable*` and `--exclude-calls`) are partitioned alongside mutants so summed counts match an unsharded run. Sharded JSON reports carry `shard`, `shard_scope`, and `suppressed_ids` metadata that `gomutants merge` validates and strips from the final merged report.
+- **CLI-only & conflicts:** `--shard` is CLI-only (cannot be set in `.gomutants.yml`) and conflicts with `--run-mutant-id` and `--baseline-update` (exit `2`). Pass `--baseline-update` to `gomutants merge` instead.
+
+### `gomutants merge` flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `-o`, `--output` | `mutation-report.json` | Merged JSON report output path |
+| `--stryker-in` | | Shard Stryker v2 JSON files to merge (repeatable or comma-separated) |
+| `--stryker-output` | | Write merged Stryker v2 JSON report (requires `--stryker-in`) |
+| `--html-output` | | Write merged self-contained HTML report (requires `--stryker-in`) |
+| `--cache-in` | | Shard `.gomutants-cache.json` files to merge (repeatable or comma-separated) |
+| `--cache-out` | | Write merged incremental cache file (requires `--cache-in`) |
+| `--annotations` | | Emit annotations for non-baselined `LIVED` mutants (`github`) |
+| `--threshold-efficacy` | `0` | Minimum `KILLED/(KILLED+LIVED)` `%`; below → exit `10` |
+| `--threshold-mcover` | `0` | Minimum `(KILLED+LIVED)/(KILLED+LIVED+NOT_COVERED)` `%`; below → exit `11` |
+| `--baseline` | | Committed baseline file; exit `10` only on new survivors |
+| `--baseline-update` | `false` | Bootstrap or ratchet `--baseline` from the merged run |
+| `--baseline-force` | `false` | With `--baseline-update`, accept new survivors / renamed functions |
+| `--allow-incomplete` | `false` | Allow merging a partial shard set (treats baseline check as partial scope and disables `--baseline-update`) |
+| `-q`, `--quiet` | `false` | Print only the final summary on stdout |
+
+By default, `gomutants merge` fails if any shard in `1..TOTAL` is missing, duplicated, from a different `go_module`, or run with different targets/filters (`shard_scope`), or if any mutant ID appears twice. Merged `elapsed_time` reports `max(shard.ElapsedTime)` (parallel wall-clock critical path).
+
+### GitHub Actions matrix recipe
+
+```yaml
+jobs:
+  mutate:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v4
+        with:
+          path: .gomutants-cache.json
+          key: gomutants-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: gomutants-${{ hashFiles('go.sum') }}-
+      - uses: gomutants/gomutants@latest
+        with:
+          shard: ${{ matrix.shard }}/4
+          output: shard-${{ matrix.shard }}.json
+          args: --stryker-output stryker-${{ matrix.shard }}.json ./...
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutation-shard-${{ matrix.shard }}
+          path: |
+            shard-${{ matrix.shard }}.json
+            stryker-${{ matrix.shard }}.json
+            .gomutants-cache.json
+
+  merge:
+    needs: mutate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: mutation-shard-*
+          path: shards
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - run: go install github.com/gomutants/gomutants@latest
+      - run: |
+          gomutants merge \
+            -o mutation-report.json \
+            --stryker-in shards/mutation-shard-1/stryker-1.json,shards/mutation-shard-2/stryker-2.json,shards/mutation-shard-3/stryker-3.json,shards/mutation-shard-4/stryker-4.json \
+            --stryker-output stryker-report.json \
+            --html-output mutation-report.html \
+            --cache-in shards/mutation-shard-1/.gomutants-cache.json,shards/mutation-shard-2/.gomutants-cache.json,shards/mutation-shard-3/.gomutants-cache.json,shards/mutation-shard-4/.gomutants-cache.json \
+            --cache-out .gomutants-cache.json \
+            --threshold-efficacy 100 \
+            --annotations=github \
+            shards/mutation-shard-*/shard-*.json
+```
 
 ---
 
@@ -464,6 +576,7 @@ How `--test-flags` behaves:
 | `--exclude-calls` | | | Comma-separated anchored selector globs (`*` wildcard) extending the built-in stdlib-logging set |
 | `--exclude-calls-defaults` | | `true` | Apply built-in stdlib-logging `--exclude-calls` set; `=false` drops built-ins |
 | `--changed-since` | | | Scope to lines changed vs the merge base of `<ref>` and `HEAD` |
+| `--shard` | `-s` | | Run shard `INDEX/TOTAL` (1-based, e.g. `1/4`) for parallel CI jobs; merge outputs with `gomutants merge` (CLI-only) |
 | `--run-mutant-id` | | | Run only the mutant with this stable `id` (or unique prefix); bypasses cache for that mutant |
 | `--cache` | | `.gomutants-cache.json` | Incremental cache path; `off` disables caching |
 | `--baseline` | | | Path to committed baseline file of known survivors; exit `10` only on new survivors |

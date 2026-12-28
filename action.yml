@@ -27,9 +27,10 @@ inputs:
   threshold-efficacy:
     description: |
       Minimum test efficacy % (KILLED/(KILLED+LIVED)); below threshold exits 10.
-      Default "auto" enforces "100" when `baseline` is empty and disables the
-      overall efficacy gate when `baseline` is set. Set to "" to disable, or
-      pass a number such as "80".
+      Default "auto" enforces "100" when `baseline` and `shard` are empty, and
+      disables the overall efficacy gate when `baseline` or `shard` is set (so
+      a follow-up `gomutants merge` job evaluates the whole-run threshold). Set
+      to "" to disable, or pass a number such as "80".
     required: false
     default: auto
   threshold-mcover:
@@ -58,6 +59,22 @@ inputs:
       (ratchet mode). Exits 10 on new survivors absent from the baseline and
       skips baselined survivors in GitHub annotations. With the default
       threshold-efficacy ("auto"), overall efficacy gating is skipped.
+    required: false
+    default: ""
+  shard:
+    description: |
+      Optional shard specifier in INDEX/TOTAL form (e.g. "1/4") to run one
+      deterministic slice of mutants across parallel CI matrix jobs. Combine
+      shard artifacts with `gomutants merge` in a follow-up job to compute
+      unified reports and enforce whole-run thresholds. With the default
+      threshold-efficacy ("auto"), per-shard efficacy gating is skipped.
+    required: false
+    default: ""
+  output:
+    description: |
+      Optional JSON report output path forwarded as --output. When empty,
+      gomutants uses its configured or default path ("mutation-report.json").
+      Useful in sharded matrix jobs (e.g. "shard-${{ matrix.shard }}.json").
     required: false
     default: ""
 
@@ -170,6 +187,8 @@ runs:
         THRESHOLD_MCOVER: ${{ inputs.threshold-mcover }}
         CACHE: ${{ inputs.cache }}
         BASELINE: ${{ inputs.baseline }}
+        SHARD: ${{ inputs.shard }}
+        OUTPUT: ${{ inputs.output }}
       # --annotations=github goes first because Go's flag package stops
       # parsing flags after the first non-flag token (the package list).
       run: |
@@ -182,7 +201,7 @@ runs:
         fi
 
         gate=()
-        if [ "$THRESHOLD_EFFICACY" = "auto" ] && [ -z "$BASELINE" ]; then
+        if [ "$THRESHOLD_EFFICACY" = "auto" ] && [ -z "$BASELINE" ] && [ -z "$SHARD" ]; then
           gate+=("--threshold-efficacy=100")
         elif [ -n "$THRESHOLD_EFFICACY" ] && [ "$THRESHOLD_EFFICACY" != "auto" ]; then
           gate+=("--threshold-efficacy=$THRESHOLD_EFFICACY")
@@ -192,6 +211,12 @@ runs:
         fi
         if [ -n "$BASELINE" ]; then
           gate+=("--baseline=$BASELINE")
+        fi
+        if [ -n "$SHARD" ]; then
+          gate+=("--shard=$SHARD")
+        fi
+        if [ -n "$OUTPUT" ]; then
+          gate+=("--output=$OUTPUT")
         fi
 
         gomutants --annotations=github "--cache=$CACHE" \

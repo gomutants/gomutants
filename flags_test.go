@@ -391,6 +391,16 @@ func TestLoadConfigBaselineValidationAndOverride(t *testing.T) {
 			args:    []string{"--config", missing, "--baseline=b.json", "--baseline-update", "--changed-since=HEAD~1"},
 			wantSub: "--baseline-update cannot be used with --changed-since",
 		},
+		{
+			name:    "update with shard",
+			args:    []string{"--config", missing, "--baseline=b.json", "--baseline-update", "--shard=1/4"},
+			wantSub: "--baseline-update cannot be used with --shard",
+		},
+		{
+			name:    "shard with run-mutant-id",
+			args:    []string{"--config", missing, "--shard=1/4", "--run-mutant-id=a.go:F:T#1"},
+			wantSub: "--shard cannot be used with --run-mutant-id",
+		},
 	}
 	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {
@@ -409,5 +419,27 @@ func TestLoadConfigBaselineValidationAndOverride(t *testing.T) {
 				t.Errorf("err = %q, want substring %q", err, tc.wantSub)
 			}
 		})
+	}
+}
+
+func TestParseShardFlags(t *testing.T) {
+	opts, err := parseFlags([]string{"--shard=2/4", "./pkg/a"})
+	if err != nil {
+		t.Fatalf("parseFlags --shard: %v", err)
+	}
+	if opts.shard.Index != 2 || opts.shard.Total != 4 {
+		t.Fatalf("shard = %+v, want {2 4}", opts.shard)
+	}
+
+	opts, err = parseFlags([]string{"-s", "1/3", "./..."})
+	if err != nil {
+		t.Fatalf("parseFlags -s: %v", err)
+	}
+	if opts.shard.Index != 1 || opts.shard.Total != 3 {
+		t.Fatalf("shorthand shard = %+v, want {1 3}", opts.shard)
+	}
+
+	if _, err := parseFlags([]string{"--shard=5/4", "./..."}); err == nil || exitCodeForError(err) != exitCodeUsageError {
+		t.Fatalf("invalid shard err=%v (code=%d), want usage error", err, exitCodeForError(err))
 	}
 }

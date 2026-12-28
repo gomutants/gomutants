@@ -2,6 +2,7 @@ package report
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"os"
 	"slices"
@@ -149,10 +150,20 @@ func buildStrykerReport(mutants []mutator.Mutant, projectDir, frameworkVersion s
 		files[m.RelFile] = f
 	}
 
-	// Sort mutants within each file by (line, col, id) so the output is
-	// deterministic regardless of dispatch order. The id tiebreak is a
-	// lexicographic compare of stable IDs; it only decides ties between
-	// mutants sharing a start position, where any total order will do.
+	sortStrykerMutants(files)
+
+	return strykerReport{
+		SchemaVersion: "2",
+		Thresholds:    strykerThresholds{High: 80, Low: 60},
+		ProjectRoot:   projectDir,
+		Framework:     &strykerFramework{Name: "gomutants", Version: frameworkVersion},
+		Files:         files,
+	}, nil
+}
+
+// sortStrykerMutants orders mutants within each file by (line, col, id) so
+// output is deterministic regardless of dispatch or shard merge order.
+func sortStrykerMutants(files map[string]strykerFileResult) {
 	for _, f := range files {
 		slices.SortStableFunc(f.Mutants, func(a, b strykerMutantResult) int {
 			return cmp.Or(
@@ -162,14 +173,76 @@ func buildStrykerReport(mutants []mutator.Mutant, projectDir, frameworkVersion s
 			)
 		})
 	}
+}
 
-	return strykerReport{
+// MergeStryker combines multiple Stryker v2 JSON reports (such as per-shard
+// outputs) into a single encoded Stryker v2 report. Files split across a shard
+// boundary are merged after verifying matching language and source text.
+func MergeStryker(paths []string, frameworkVersion string) ([]byte, error) {
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("no Stryker reports provided")
+	}
+
+	merged := strykerReport{
 		SchemaVersion: "2",
-		Thresholds:    strykerThresholds{High: 80, Low: 60},
-		ProjectRoot:   projectDir,
 		Framework:     &strykerFramework{Name: "gomutants", Version: frameworkVersion},
-		Files:         files,
-	}, nil
+		Files:         make(map[string]strykerFileResult),
+	}
+	seenIDs := make(map[string]bool)
+
+	for i, path := range paths {
+		rep, err := readStrykerReport(path)
+		if err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			merged.Thresholds = rep.Thresholds
+			merged.ProjectRoot = rep.ProjectRoot
+		}
+		if err := mergeStrykerFiles(merged.Files, rep.Files, seenIDs, path); err != nil {
+			return nil, err
+		}
+	}
+
+	sortStrykerMutants(merged.Files)
+	return marshalJSON(merged)
+}
+
+func readStrykerReport(path string) (strykerReport, error) {
+	data, err := readFile(path)
+	if err != nil {
+		return strykerReport{}, fmt.Errorf("reading Stryker report %s: %w", path, err)
+	}
+	var rep strykerReport
+	if err := json.Unmarshal(data, &rep); err != nil {
+		return strykerReport{}, fmt.Errorf("parsing Stryker report %s: %w", path, err)
+	}
+	if rep.SchemaVersion != "2" {
+		return strykerReport{}, fmt.Errorf("Stryker report %s: unsupported schemaVersion %q (want \"2\")", path, rep.SchemaVersion)
+	}
+	return rep, nil
+}
+
+func mergeStrykerFiles(dst, src map[string]strykerFileResult, seenIDs map[string]bool, path string) error {
+	for relFile, sf := range src {
+		for _, m := range sf.Mutants {
+			if m.ID != "" && seenIDs[m.ID] {
+				return fmt.Errorf("Stryker report %s: duplicate mutant id %q", path, m.ID)
+			}
+			seenIDs[m.ID] = true
+		}
+		existing, ok := dst[relFile]
+		if !ok {
+			dst[relFile] = sf
+			continue
+		}
+		if existing.Language != sf.Language || existing.Source != sf.Source {
+			return fmt.Errorf("Stryker report %s: file %q differs from another shard (ensure all shards ran on the same revision)", path, relFile)
+		}
+		existing.Mutants = append(existing.Mutants, sf.Mutants...)
+		dst[relFile] = existing
+	}
+	return nil
 }
 
 // strykerStatus maps gomutants status values to the Stryker schema enum.

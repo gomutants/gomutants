@@ -548,16 +548,18 @@ func (c *Cache) Update(mutants []mutator.Mutant, h *Hasher, projectDir string) {
 	for _, e := range newByKey {
 		merged = append(merged, e)
 	}
-	slices.SortFunc(merged, func(a, b Entry) int {
-		return cmp.Or(
-			cmp.Compare(a.RelFile, b.RelFile),
-			cmp.Compare(a.Line, b.Line),
-			cmp.Compare(a.Col, b.Col),
-			cmp.Compare(a.StartOffset, b.StartOffset),
-			cmp.Compare(a.Type, b.Type),
-			cmp.Compare(a.Original, b.Original),
-			cmp.Compare(a.Replacement, b.Replacement),
-		)
-	})
+	slices.SortFunc(merged, compareEntry)
 	c.Entries = merged
+}
+
+func compareEntry(a, b Entry) int {
+	return cmp.Or(
+		cmp.Compare(a.RelFile, b.RelFile),
+		cmp.Compare(a.Line, b.Line),
+		cmp.Compare(a.Col, b.Col),
+		cmp.Compare(a.StartOffset, b.StartOffset),
+		cmp.Compare(a.Type, b.Type),
+		cmp.Compare(a.Original, b.Original),
+		cmp.Compare(a.Replacement, b.Replacement),
+	)
 }

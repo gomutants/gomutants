@@ -84,13 +84,21 @@ func (e *Excluder) Match(relPath string) bool {
 // production files is dropped from the result; packages that were already
 // production-empty (test-only, asm-only) are preserved unchanged.
 func ApplyExcludes(pkgs []Package, e *Excluder, moduleRoot string) ([]Package, int) {
-	excluded := 0
+	kept, excluded := ApplyExcludesDetailed(pkgs, e, moduleRoot)
+	return kept, len(excluded)
+}
+
+// ApplyExcludesDetailed behaves like ApplyExcludes and returns the sorted
+// module-relative slash paths of every excluded production file.
+func ApplyExcludesDetailed(pkgs []Package, e *Excluder, moduleRoot string) ([]Package, []string) {
+	var excluded []string
 	out := make([]Package, 0, len(pkgs))
 	for _, p := range pkgs {
 		kept := make([]string, 0, len(p.GoFiles))
 		for _, f := range p.GoFiles {
-			if e.Match(relSlashPath(moduleRoot, filepath.Join(p.Dir, f))) {
-				excluded++
+			rel := relSlashPath(moduleRoot, filepath.Join(p.Dir, f))
+			if e.Match(rel) {
+				excluded = append(excluded, rel)
 				continue
 			}
 			kept = append(kept, f)

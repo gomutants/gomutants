@@ -54,9 +54,29 @@ type Report struct {
 	MutantsEquivalent        int             `json:"mutants_equivalent,omitempty"`
 	MutantsRechecked         int             `json:"mutants_rechecked,omitempty"`
 	MutantsRecheckKilled     int             `json:"mutants_recheck_killed,omitempty"`
-	ElapsedTime              float64         `json:"elapsed_time"`
-	MutatorStatistics        map[string]int  `json:"mutator_statistics"`
-	Baseline                 *BaselineReport `json:"baseline,omitempty"`
+	ElapsedTime              float64           `json:"elapsed_time"`
+	MutatorStatistics        map[string]int    `json:"mutator_statistics"`
+	Baseline                 *BaselineReport   `json:"baseline,omitempty"`
+	Shard                    *ShardReport      `json:"shard,omitempty"`
+	SuppressedIDs            []string          `json:"suppressed_ids,omitempty"`
+	ShardScope               *ShardScopeReport `json:"shard_scope,omitempty"`
+}
+
+// ShardReport identifies which shard produced a partial report.
+// Omitted from unsharded reports and from merged reports.
+type ShardReport struct {
+	Index int `json:"index"`
+	Total int `json:"total"`
+}
+
+// ShardScopeReport records run-wide scope metadata on sharded reports so
+// `gomutants merge` can validate shard compatibility and evaluate `--baseline`
+// / `--baseline-update` with the same scope semantics as an unsharded run.
+type ShardScopeReport struct {
+	InScopeFiles  []string `json:"in_scope_files,omitempty"`
+	ExcludedFiles []string `json:"excluded_files,omitempty"`
+	EnabledTypes  []string `json:"enabled_types,omitempty"`
+	PartialScope  bool     `json:"partial_scope,omitempty"`
 }
 
 // FileReport groups mutations by file.
@@ -84,6 +104,26 @@ type MutationReport struct {
 	Baselined   bool   `json:"baselined,omitempty"`
 }
 
+// countStatus increments the bucket matching status (if any).
+func (r *Report) countStatus(status mutator.MutantStatus) {
+	switch status {
+	case mutator.StatusKilled:
+		r.MutantsKilled++
+	case mutator.StatusLived:
+		r.MutantsLived++
+	case mutator.StatusNotViable:
+		r.MutantsNotViable++
+	case mutator.StatusNotCovered:
+		r.MutantsNotCovered++
+	case mutator.StatusTimedOut:
+		r.MutantsTimedOut++
+	case mutator.StatusInfraError:
+		r.MutantsInfraError++
+	case mutator.StatusEquivalent:
+		r.MutantsEquivalent++
+	}
+}
+
 // count adds m to the report's totals: overall, by status, and the
 // cache and re-check counts. Split out of Generate to keep it within the
 // cognitive-complexity budget.
@@ -100,22 +140,7 @@ func (r *Report) count(m mutator.Mutant) {
 		}
 	}
 
-	switch m.Status {
-	case mutator.StatusKilled:
-		r.MutantsKilled++
-	case mutator.StatusLived:
-		r.MutantsLived++
-	case mutator.StatusNotViable:
-		r.MutantsNotViable++
-	case mutator.StatusNotCovered:
-		r.MutantsNotCovered++
-	case mutator.StatusTimedOut:
-		r.MutantsTimedOut++
-	case mutator.StatusInfraError:
-		r.MutantsInfraError++
-	case mutator.StatusEquivalent:
-		r.MutantsEquivalent++
-	}
+	r.countStatus(m.Status)
 }
 
 // Generate builds a Report from the list of mutants. suppressed is the total
@@ -187,6 +212,56 @@ func (r *Report) ApplyBaseline(diff *BaselineDiff) {
 
 // marshalJSON is swappable for testing.
 var marshalJSON = json.Marshal
+
+// ReadJSON reads and decodes a JSON report from path.
+func ReadJSON(path string) (*Report, error) {
+	data, err := readFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var r Report
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+var statusByString = map[string]mutator.MutantStatus{
+	mutator.StatusKilled.String():     mutator.StatusKilled,
+	mutator.StatusLived.String():      mutator.StatusLived,
+	mutator.StatusNotCovered.String(): mutator.StatusNotCovered,
+	mutator.StatusNotViable.String():  mutator.StatusNotViable,
+	mutator.StatusTimedOut.String():   mutator.StatusTimedOut,
+	mutator.StatusEquivalent.String(): mutator.StatusEquivalent,
+	mutator.StatusInfraError.String(): mutator.StatusInfraError,
+}
+
+// ParseStatus converts a JSON report status string back to MutantStatus,
+// returning StatusPending for unrecognized values.
+func ParseStatus(s string) mutator.MutantStatus {
+	return statusByString[s]
+}
+
+// MutantsFromReport reconstructs the Mutant slice view needed by baseline
+// comparison and terminal survivor reporting from a Report's files.
+func MutantsFromReport(r *Report) []mutator.Mutant {
+	var out []mutator.Mutant
+	for _, f := range r.Files {
+		for _, m := range f.Mutations {
+			out = append(out, mutator.Mutant{
+				StableID:    m.ID,
+				Type:        mutator.MutationType(m.Type),
+				RelFile:     f.FileName,
+				Line:        m.Line,
+				Col:         m.Column,
+				Original:    m.Original,
+				Replacement: m.Replacement,
+				Status:      ParseStatus(m.Status),
+			})
+		}
+	}
+	return out
+}
 
 // WriteJSON writes the report to a file, creating parent directories as needed.
 func WriteJSON(r *Report, path string) error {

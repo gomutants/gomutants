@@ -65,12 +65,34 @@ func NewTerminal(w io.Writer, total int, verbose, quiet bool) *Terminal {
 
 // Header prints the initial info banner.
 func (t *Terminal) Header(version string, target string, workers int, mutatorCount int) {
+	t.ShardHeader(version, target, "", workers, mutatorCount)
+}
+
+// ShardHeader prints the initial info banner, including the shard label when non-empty.
+func (t *Terminal) ShardHeader(version, target, shard string, workers, mutatorCount int) {
 	if t.quiet {
 		return
 	}
 	fmt.Fprintf(t.w, "gomutants v%s\n\n", version)
-	fmt.Fprintf(t.w, "Target: %s\n", target)
+	if shard != "" {
+		fmt.Fprintf(t.w, "Target: %s (shard %s)\n", target, shard)
+	} else {
+		fmt.Fprintf(t.w, "Target: %s\n", target)
+	}
 	fmt.Fprintf(t.w, "Workers: %d | Mutations: %d types enabled\n\n", workers, mutatorCount)
+}
+
+// MergeHeader prints the banner for `gomutants merge`.
+func (t *Terminal) MergeHeader(version string, inputs int, shardTotal int) {
+	if t.quiet {
+		return
+	}
+	fmt.Fprintf(t.w, "gomutants v%s (merge)\n\n", version)
+	if shardTotal > 0 {
+		fmt.Fprintf(t.w, "Inputs: %d reports (%d of %d shards)\n", inputs, inputs, shardTotal)
+	} else {
+		fmt.Fprintf(t.w, "Inputs: %d reports\n", inputs)
+	}
 }
 
 // Phase prints a phase status line.
