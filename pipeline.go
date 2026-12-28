@@ -91,6 +91,14 @@ type mutationRun struct {
 
 	pkgs       []discover.Package
 	allPkgDirs []string // unique package dirs before --exclude-files (keeps excluded suites in scope)
+	// excludedFiles records module-relative slash paths dropped by --exclude-files,
+	// stamped into ShardScope for merge-time --baseline-update fidelity.
+	excludedFiles []string
+	// shardPkgs, shardEmpty, and totalDiscovered are populated by selectShardScope
+	// and discoverMutants when --shard is active.
+	shardPkgs       []discover.Package
+	shardEmpty      bool
+	totalDiscovered int
 	// mutants is set by discoverMutants, narrowed by its filters, and
 	// given its verdicts in place by pool.Run.
 	mutants []mutator.Mutant
@@ -200,9 +208,10 @@ func (mr *mutationRun) setup(ctx context.Context) error {
 		fmt.Fprintln(stderr, `gomutants: run "gomutants --list-mutators" to see valid mutator names`)
 	}
 	mr.enabledMutators = reg.EnabledMutators(mr.cfg.Only, mr.cfg.Disable)
+	mr.coverStart = time.Now()
 
 	mr.term = report.NewTerminal(stdout, 0, mr.cfg.Verbose, mr.cfg.Quiet)
-	mr.term.Header(effectiveVersion(), fmt.Sprintf("%v", packages), mr.cfg.Workers, len(mr.enabledMutators))
+	mr.term.ShardHeader(effectiveVersion(), fmt.Sprintf("%v", packages), mr.opts.shard.String(), mr.cfg.Workers, len(mr.enabledMutators))
 	return nil
 }
 
@@ -218,11 +227,11 @@ func (mr *mutationRun) resolvePackages(ctx context.Context) error {
 		return err
 	}
 	mr.allPkgDirs = dirsOfPackages(mr.pkgs)
-	var excludedFiles int
-	mr.pkgs, excludedFiles = discover.ApplyExcludes(mr.pkgs, mr.filters.excluder, mr.projectDir)
+	mr.pkgs, mr.excludedFiles = discover.ApplyExcludesDetailed(mr.pkgs, mr.filters.excluder, mr.projectDir)
+	slices.Sort(mr.excludedFiles)
 	resolveMsg := fmt.Sprintf("done (%d packages)", len(mr.pkgs))
-	if excludedFiles > 0 {
-		resolveMsg = fmt.Sprintf("done (%d packages, %d files excluded)", len(mr.pkgs), excludedFiles)
+	if len(mr.excludedFiles) > 0 {
+		resolveMsg = fmt.Sprintf("done (%d packages, %d files excluded)", len(mr.pkgs), len(mr.excludedFiles))
 	}
 	mr.term.PhaseDone(resolveMsg)
 	return nil
@@ -273,15 +282,47 @@ func (mr *mutationRun) resolveEarlyTarget(ctx context.Context, scope []discover.
 	if err != nil {
 		return usageError(err)
 	}
-	kept, suppressed, _, err := mr.filterBySource(ctx, fset, target, found.Files, warn)
+	kept, dirSuppressed, callSuppressed, err := mr.filterBySource(ctx, fset, target, found.Files, warn)
 	if err != nil {
 		return err
 	}
 	if len(kept) == 0 {
-		return usageError(runMutantDroppedError(id, mr.cfg.ChangedSince, suppressed))
+		return usageError(runMutantDroppedError(id, mr.cfg.ChangedSince, append(dirSuppressed, callSuppressed...)))
 	}
 	mr.earlyTarget = target[0]
 	return nil
+}
+
+// selectShardScope performs a fast AST+source-filter pass when --shard is
+// active to determine which packages hold mutants assigned to this shard.
+// Knowing shardPkgs upfront lets resolveCoverageScope, collectCoverage,
+// measureBaseline, and buildTestMap prune out packages belonging solely to
+// other shards (or skip setup entirely for an empty shard). The parse ASTs
+// are discarded so discoverMutants still re-reads fresh bytes after baseline.
+func (mr *mutationRun) selectShardScope(ctx context.Context) error {
+	if !mr.opts.shard.Active() {
+		return nil
+	}
+	var warnings bytes.Buffer
+	fset := token.NewFileSet()
+	found := discover.Discover(fset, mr.pkgs, mr.enabledMutators, mr.projectDir, &warnings)
+	kept, _, _, err := mr.filterBySource(ctx, fset, found.Mutants, found.Files, &warnings)
+	if err != nil {
+		_, _ = stderr.Write(warnings.Bytes())
+		return err
+	}
+	sliced := discover.PartitionMutants(kept, mr.opts.shard)
+	mr.shardPkgs = discover.PackagesForMutants(mr.pkgs, sliced)
+	mr.shardEmpty = len(sliced) == 0
+	return nil
+}
+
+func importPathsOfPackages(pkgs []discover.Package) []string {
+	paths := make([]string, 0, len(pkgs))
+	for _, p := range pkgs {
+		paths = append(paths, p.ImportPath)
+	}
+	return paths
 }
 
 // discoveryPkgs is what discovery parses: every resolved package, narrowed
@@ -325,6 +366,23 @@ func (mr *mutationRun) resolveCoverageScope(ctx context.Context) {
 	mr.coveragePatterns = mr.opts.packages
 	mr.coverPkgEff = mr.cfg.CoverPkg
 	mr.rDirs = mr.allPkgDirs
+	if mr.opts.shard.Active() {
+		if mr.shardEmpty {
+			mr.coveragePatterns = nil
+			mr.rDirs = nil
+			mr.coverPkgEff = ""
+			return
+		}
+		if mr.cfg.Integration {
+			mr.coveragePatterns, mr.rDirs, mr.coverPkgEff = integrationScope(ctx, mr.projectDir, mr.goModule, mr.shardPkgs, mr.cfg.Tags, stderr)
+			return
+		}
+		if mr.cfg.CoverPkg == "" {
+			mr.coveragePatterns = importPathsOfPackages(mr.shardPkgs)
+			mr.rDirs = dirsOfPackages(mr.shardPkgs)
+			return
+		}
+	}
 	if mr.cfg.Integration {
 		mr.coveragePatterns, mr.rDirs, mr.coverPkgEff = integrationScope(ctx, mr.projectDir, mr.goModule, mr.pkgs, mr.cfg.Tags, stderr)
 	}
@@ -336,7 +394,7 @@ func (mr *mutationRun) resolveCoverageScope(ctx context.Context) {
 // On failure, caching is disabled for this run rather than risking stale
 // cache hits or writing incomplete keys.
 func (mr *mutationRun) resolveCacheDeps(ctx context.Context) {
-	if mr.loadedCache == nil {
+	if mr.loadedCache == nil || len(mr.coveragePatterns) == 0 {
 		return
 	}
 	patterns := mr.coveragePatterns
@@ -384,6 +442,10 @@ func (mr *mutationRun) collectCoverage(ctx context.Context) error {
 	// skips the multi-second `go test` invocation.
 	mr.term.Phase("Collecting coverage...")
 	mr.coverStart = time.Now()
+	if mr.shardEmpty {
+		mr.term.PhaseDone("skipped (empty shard)")
+		return nil
+	}
 
 	if mr.loadedCache != nil {
 		mr.coverFromCache = mr.cachedCoverageProfile(ctx)
@@ -416,6 +478,13 @@ func (mr *mutationRun) collectCoverage(ctx context.Context) error {
 	return nil
 }
 
+func (mr *mutationRun) coverageScopePkgs() []discover.Package {
+	if mr.opts.shard.Active() && mr.cfg.CoverPkg == "" {
+		return mr.shardPkgs
+	}
+	return mr.pkgs
+}
+
 // cachedCoverageProfile computes the coverage cache key and, when it
 // matches the loaded cache, takes the profile from there. It reports
 // whether it did; the key is recorded either way so the end of the run can
@@ -436,7 +505,7 @@ func (mr *mutationRun) cachedCoverageProfile(ctx context.Context) bool {
 	if mr.cfg.Integration {
 		hashDirs = mr.rDirs
 	} else {
-		hashDirs, derr = coveragePkgDirs(ctx, mr.projectDir, mr.pkgs, mr.coverPkgEff, mr.cfg.Tags)
+		hashDirs, derr = coveragePkgDirs(ctx, mr.projectDir, mr.coverageScopePkgs(), mr.coverPkgEff, mr.cfg.Tags)
 	}
 	if derr == nil {
 		toolchain := fmt.Sprintf("gomutants/%s|go/%s", runtime.Version(), mr.goToolchain)
@@ -465,6 +534,10 @@ func (mr *mutationRun) cachedCoverageProfile(ctx context.Context) bool {
 // per-mutant timeout ceiling from it.
 func (mr *mutationRun) measureBaseline(ctx context.Context) error {
 	mr.term.Phase("Measuring baseline...")
+	if mr.shardEmpty {
+		mr.term.PhaseDone("skipped (empty shard)")
+		return nil
+	}
 	baseline, err := measureBaselineFunc(ctx, mr.projectDir, mr.coveragePatterns, mr.cfg.Tags, mr.cfg.TestFlagFields())
 	if err != nil {
 		return err
@@ -514,15 +587,25 @@ func (mr *mutationRun) discoverMutants(ctx context.Context) (map[string]*discove
 			return nil, err
 		}
 	}
+	var dirSuppressed []discover.Suppression
 	var err error
-	mr.mutants, mr.suppressed, mr.callSuppressed, err = mr.filterBySource(ctx, fset, mr.mutants, found.Files, stderr)
+	mr.mutants, dirSuppressed, mr.callSuppressed, err = mr.filterBySource(ctx, fset, mr.mutants, found.Files, stderr)
 	if err != nil {
 		return nil, err
 	}
+	if mr.opts.shard.Active() {
+		mr.totalDiscovered = len(mr.mutants)
+		mr.mutants = discover.PartitionMutants(mr.mutants, mr.opts.shard)
+		dirSuppressed = discover.PartitionSuppressions(dirSuppressed, mr.opts.shard)
+		mr.callSuppressed = discover.PartitionSuppressions(mr.callSuppressed, mr.opts.shard)
+	}
+	mr.suppressed = append(dirSuppressed, mr.callSuppressed...)
 	// Coverage only sets a status, so it can run after the filters that
 	// drop: it then skips the mutants they removed.
-	discover.FilterByCoverage(mr.mutants, mr.profile)
-	mr.profile = nil
+	if mr.profile != nil {
+		discover.FilterByCoverage(mr.mutants, mr.profile)
+		mr.profile = nil
+	}
 	if mr.cfg.Verbose {
 		for _, s := range mr.suppressed {
 			fmt.Fprintf(stderr, "suppressed %s at %s:%d (%s)\n",
@@ -554,15 +637,20 @@ func (mr *mutationRun) discoverMutants(ctx context.Context) (map[string]*discove
 			notCoveredCount++
 		}
 	}
-	mr.term.PhaseDone(fmt.Sprintf("%d found (%d not covered, %d to test)", len(mr.mutants), notCoveredCount, mr.pendingCount))
+	if mr.opts.shard.Active() {
+		mr.term.PhaseDone(fmt.Sprintf("%d found in shard %s of %d (%d not covered, %d to test)",
+			len(mr.mutants), mr.opts.shard.String(), mr.totalDiscovered, notCoveredCount, mr.pendingCount))
+	} else {
+		mr.term.PhaseDone(fmt.Sprintf("%d found (%d not covered, %d to test)", len(mr.mutants), notCoveredCount, mr.pendingCount))
+	}
 	return found.Files, nil
 }
 
 // filterBySource applies the filters that need only the source and git:
-// --changed-since, then directives, then --exclude-calls. suppressed holds
-// every mutant the last two dropped, callSuppressed the --exclude-calls
-// share of it. Directive warnings go to warn.
-func (mr *mutationRun) filterBySource(ctx context.Context, fset *token.FileSet, mutants []mutator.Mutant, files map[string]*discover.ParsedFile, warn io.Writer) (kept []mutator.Mutant, suppressed, callSuppressed []discover.Suppression, err error) {
+// --changed-since, then directives, then --exclude-calls. dirSuppressed holds
+// directive drops and callSuppressed holds --exclude-calls drops. Directive
+// warnings go to warn.
+func (mr *mutationRun) filterBySource(ctx context.Context, fset *token.FileSet, mutants []mutator.Mutant, files map[string]*discover.ParsedFile, warn io.Writer) (kept []mutator.Mutant, dirSuppressed, callSuppressed []discover.Suppression, err error) {
 	kept = mutants
 	if mr.cfg.ChangedSince != "" {
 		gitRoot, ranges, gerr := mr.changedLines(ctx)
@@ -571,11 +659,11 @@ func (mr *mutationRun) filterBySource(ctx context.Context, fset *token.FileSet, 
 		}
 		kept = discover.FilterByDiff(kept, ranges, gitRoot)
 	}
-	kept, suppressed = discover.FilterByDirectives(fset, kept, files, warn)
+	kept, dirSuppressed = discover.FilterByDirectives(fset, kept, files, warn)
 	// Directives run first so that where both could apply, the reason
 	// surfaced under --verbose is the one a human wrote at the site.
 	kept, callSuppressed = discover.FilterByCalls(fset, kept, files, mr.filters.callExcluder)
-	return kept, append(suppressed, callSuppressed...), callSuppressed, nil
+	return kept, dirSuppressed, callSuppressed, nil
 }
 
 // changedLines returns the repository root and the line ranges changed
@@ -798,7 +886,9 @@ func (mr *mutationRun) checkpoint(force bool) {
 	if !force && timeSinceFunc(mr.lastCheckpoint) < mr.cfg.CheckpointInterval {
 		return
 	}
-	mr.loadedCache.Update(mr.mutants, mr.hasher, mr.projectDir)
+	if mr.hasher != nil {
+		mr.loadedCache.Update(mr.mutants, mr.hasher, mr.projectDir)
+	}
 	if err := cacheSaveFunc(mr.loadedCache, mr.cfg.Cache); err != nil {
 		fmt.Fprintf(stderr, "warning: writing cache to %s: %v\n", mr.cfg.Cache, err)
 		return // leave lastCheckpoint stale so the next onResult retries
@@ -828,7 +918,7 @@ func (mr *mutationRun) loadBaseline() error {
 // evaluateBaseline compares completed mutant verdicts against the loaded
 // baseline (or nil during initial bootstrap).
 func (mr *mutationRun) evaluateBaseline() {
-	partial := mr.cfg.ChangedSince != "" || mr.cfg.RunMutantID != ""
+	partial := mr.cfg.ChangedSince != "" || mr.cfg.RunMutantID != "" || mr.opts.shard.Active()
 	mr.baselineDiff = report.CompareBaseline(mr.loadedBaseline, mr.mutants, report.BaselineOptions{
 		Path:          mr.cfg.Baseline,
 		InScopeFiles:  mr.inScopeBaselineFiles(),
@@ -890,11 +980,37 @@ func relSlashPath(root, absPath string) string {
 	return filepath.ToSlash(rel)
 }
 
+// shardScopeReport captures run-wide scope metadata stamped onto sharded
+// JSON reports so `gomutants merge` can validate shard compatibility and
+// evaluate `--baseline` / `--baseline-update` faithfully.
+func (mr *mutationRun) shardScopeReport() *report.ShardScopeReport {
+	inScope := slices.Collect(maps.Keys(mr.inScopeBaselineFiles()))
+	slices.Sort(inScope)
+	var enabled []string
+	if types := mr.enabledBaselineTypes(); types != nil {
+		enabled = slices.Collect(maps.Keys(types))
+		slices.Sort(enabled)
+	}
+	return &report.ShardScopeReport{
+		InScopeFiles:  inScope,
+		ExcludedFiles: slices.Clone(mr.excludedFiles),
+		EnabledTypes:  enabled,
+		PartialScope:  mr.cfg.ChangedSince != "",
+	}
+}
+
 // writeReports prints the summary and writes every requested report.
 func (mr *mutationRun) writeReports() (*report.Report, error) {
 	totalElapsed := time.Since(mr.coverStart)
 	r := report.Generate(mr.mutants, mr.goModule, totalElapsed, len(mr.suppressed), len(mr.callSuppressed))
 	r.ApplyBaseline(mr.baselineDiff)
+	if mr.opts.shard.Active() {
+		r.Shard = &report.ShardReport{Index: mr.opts.shard.Index, Total: mr.opts.shard.Total}
+		if ids := mr.suppressedStableIDs(); len(ids) > 0 {
+			r.SuppressedIDs = ids
+		}
+		r.ShardScope = mr.shardScopeReport()
+	}
 	mr.term.Summary(r)
 	showHints := mr.showBaselineActionHints()
 	if mr.baselineDiff != nil && showHints {
@@ -973,121 +1089,156 @@ func (mr *mutationRun) checkThresholds(r *report.Report) error {
 	if err := mr.checkBaseline(r); err != nil {
 		return err
 	}
+	return checkScoreThresholds(r, mr.opts.thresholdEfficacy, mr.opts.thresholdMcover)
+}
+
+func checkScoreThresholds(r *report.Report, thresholdEfficacy, thresholdMcover float64) error {
 	tested := r.MutantsKilled + r.MutantsLived
 	mcoverDenom := tested + r.MutantsNotCovered
 	mcoverPct := func() float64 {
 		return float64(tested) / float64(mcoverDenom) * 100
 	}
 
-	if mr.opts.thresholdEfficacy > 0 {
+	if thresholdEfficacy > 0 {
 		if tested == 0 {
 			fmt.Fprintln(stderr, "gomutants: no testable mutants discovered; --threshold-efficacy not evaluated")
-		} else if r.TestEfficacy < mr.opts.thresholdEfficacy {
+		} else if r.TestEfficacy < thresholdEfficacy {
 			return &exitError{
 				code: exitCodeEfficacy,
-				err:  fmt.Errorf("test efficacy %.2f%% below --threshold-efficacy=%.2f%% (mutant coverage: %.2f%%)", r.TestEfficacy, mr.opts.thresholdEfficacy, mcoverPct()),
+				err:  fmt.Errorf("test efficacy %.2f%% below --threshold-efficacy=%.2f%% (mutant coverage: %.2f%%)", r.TestEfficacy, thresholdEfficacy, mcoverPct()),
 			}
 		}
 	}
-	if mr.opts.thresholdMcover > 0 {
+	if thresholdMcover > 0 {
 		if mcoverDenom == 0 {
 			fmt.Fprintln(stderr, "gomutants: no covered or testable mutants discovered; --threshold-mcover not evaluated")
-		} else if mc := mcoverPct(); mc < mr.opts.thresholdMcover {
+		} else if mc := mcoverPct(); mc < thresholdMcover {
 			return &exitError{
 				code: exitCodeMutantCoverage,
-				err:  fmt.Errorf("mutant coverage %.2f%% below --threshold-mcover=%.2f%% (test efficacy: %.2f%%)", mc, mr.opts.thresholdMcover, r.TestEfficacy),
+				err:  fmt.Errorf("mutant coverage %.2f%% below --threshold-mcover=%.2f%% (test efficacy: %.2f%%)", mc, thresholdMcover, r.TestEfficacy),
 			}
 		}
 	}
 	return nil
 }
 
-// showBaselineActionHints reports whether baseline-mode runs should print the
-// new-survivor list and re-check hint. Suppressed when --baseline-update will
-// accept all survivors into the baseline (bootstrap, --baseline-force, or
-// auto-refreshable same-declaration churn with no blocking new survivors).
-func (mr *mutationRun) showBaselineActionHints() bool {
-	if !mr.baselineExists {
-		return false
-	}
-	if !mr.opts.baselineUpdate {
-		return true
-	}
-	return !mr.opts.baselineForce && mr.baselineDiff.BlockingNewCount() > 0
+// baselineGateState bundles the inputs shared by mutationRun and `gomutants merge`
+// for baseline enforcement, ID-churn hints, and --baseline-update ratcheting.
+type baselineGateState struct {
+	path           string
+	goModule       string
+	loadedBaseline *report.Baseline
+	baselineExists bool
+	diff           *report.BaselineDiff
+	update         bool
+	force          bool
+	term           *report.Terminal
 }
 
-func (mr *mutationRun) churnHint(cm report.BaselineChurnMatch) string {
+func (g *baselineGateState) showActionHints() bool {
+	if !g.baselineExists {
+		return false
+	}
+	if !g.update {
+		return true
+	}
+	return !g.force && g.diff.BlockingNewCount() > 0
+}
+
+func (g *baselineGateState) churnHint(cm report.BaselineChurnMatch) string {
 	if !cm.AutoRefresh() {
-		if mr.opts.baselineForce {
+		if g.force {
 			return ""
 		}
 		return " (run with --baseline-update --baseline-force to accept)"
 	}
-	if mr.opts.baselineUpdate {
+	if g.update {
 		return ""
 	}
 	return " (run with --baseline-update to refresh)"
 }
 
-// checkBaseline emits ID-churn warnings, performs --baseline-update ratcheting
-// when requested, and enforces the baseline gate (exit 10 on new survivors).
-func (mr *mutationRun) checkBaseline(r *report.Report) error {
-	if mr.baselineDiff == nil {
+func (g *baselineGateState) check(r *report.Report) error {
+	if g.diff == nil {
 		return nil
 	}
-	diff := mr.baselineDiff
-	for _, cm := range diff.ChurnMatches {
+	for _, cm := range g.diff.ChurnMatches {
 		fmt.Fprintf(stderr, "gomutants: suspected baseline ID churn (%s): %s may correspond to %s%s\n",
-			cm.Reason, cm.NewID, cm.OldID, mr.churnHint(cm))
+			cm.Reason, cm.NewID, cm.OldID, g.churnHint(cm))
 	}
-	if mr.opts.baselineUpdate {
-		return mr.applyBaselineUpdate(r, diff)
+	if g.update {
+		return g.applyUpdate(r)
 	}
-	if len(diff.New) > 0 {
+	if len(g.diff.New) > 0 {
 		return &exitError{
 			code: exitCodeEfficacy,
 			err: fmt.Errorf("%d new surviving mutant(s) not in baseline %s (baselined: %d, resolved: %d)",
-				len(diff.New), mr.cfg.Baseline, len(diff.Matched), len(diff.Resolved)),
+				len(g.diff.New), g.path, len(g.diff.Matched), len(g.diff.Resolved)),
 		}
 	}
-	if len(diff.Resolved) > 0 {
-		mr.term.Info("Baseline: %d survivor(s) resolved — run with --baseline-update to ratchet %s",
-			len(diff.Resolved), mr.cfg.Baseline)
+	if len(g.diff.Resolved) > 0 {
+		g.term.Info("Baseline: %d survivor(s) resolved — run with --baseline-update to ratchet %s",
+			len(g.diff.Resolved), g.path)
 	}
 	return nil
 }
 
-func (mr *mutationRun) applyBaselineUpdate(r *report.Report, diff *report.BaselineDiff) error {
+func (g *baselineGateState) applyUpdate(r *report.Report) error {
 	if r.MutantsInfraError > 0 {
 		return fmt.Errorf("refusing to update baseline %s: %d mutant(s) ended in INFRA ERROR — rerun once the host is healthy",
-			mr.cfg.Baseline, r.MutantsInfraError)
+			g.path, r.MutantsInfraError)
 	}
-	blockingNew := diff.BlockingNewCount()
-	if mr.baselineExists && blockingNew > 0 && !mr.opts.baselineForce {
+	blockingNew := g.diff.BlockingNewCount()
+	if g.baselineExists && blockingNew > 0 && !g.force {
 		return &exitError{
 			code: exitCodeEfficacy,
 			err: fmt.Errorf("refusing to update baseline %s: %d new surviving mutant(s) found (fix them or re-run with --baseline-force to accept)",
-				mr.cfg.Baseline, blockingNew),
+				g.path, blockingNew),
 		}
 	}
-	acceptNew := !mr.baselineExists || mr.opts.baselineForce
-	updated := report.BuildUpdatedBaseline(mr.goModule, diff, acceptNew)
-	if mr.baselineExists && report.BaselineEqual(mr.loadedBaseline, updated) {
-		mr.term.Info("Baseline unchanged: %s (%d survivors)", mr.cfg.Baseline, len(updated.Entries))
+	acceptNew := !g.baselineExists || g.force
+	updated := report.BuildUpdatedBaseline(g.goModule, g.diff, acceptNew)
+	if g.baselineExists && report.BaselineEqual(g.loadedBaseline, updated) {
+		g.term.Info("Baseline unchanged: %s (%d survivors)", g.path, len(updated.Entries))
 		return nil
 	}
-	if err := baselineSaveFunc(updated, mr.cfg.Baseline); err != nil {
-		return fmt.Errorf("writing baseline %s: %w", mr.cfg.Baseline, err)
+	if err := baselineSaveFunc(updated, g.path); err != nil {
+		return fmt.Errorf("writing baseline %s: %w", g.path, err)
 	}
 	switch {
-	case !mr.baselineExists:
-		mr.term.Info("Baseline created: %s (%d survivors)", mr.cfg.Baseline, len(updated.Entries))
+	case !g.baselineExists:
+		g.term.Info("Baseline created: %s (%d survivors)", g.path, len(updated.Entries))
 	case blockingNew > 0:
-		mr.term.Info("Baseline updated (forced): %s (%d survivors, +%d added, -%d resolved, %d IDs refreshed)",
-			mr.cfg.Baseline, len(updated.Entries), diff.UnmatchedNewCount(), len(diff.Resolved), len(diff.ChurnMatches))
+		g.term.Info("Baseline updated (forced): %s (%d survivors, +%d added, -%d resolved, %d IDs refreshed)",
+			g.path, len(updated.Entries), g.diff.UnmatchedNewCount(), len(g.diff.Resolved), len(g.diff.ChurnMatches))
 	default:
-		mr.term.Info("Baseline updated: %s (%d survivors, -%d resolved, %d IDs refreshed)",
-			mr.cfg.Baseline, len(updated.Entries), len(diff.Resolved), len(diff.ChurnMatches))
+		g.term.Info("Baseline updated: %s (%d survivors, -%d resolved, %d IDs refreshed)",
+			g.path, len(updated.Entries), len(g.diff.Resolved), len(g.diff.ChurnMatches))
 	}
 	return nil
+}
+
+func (mr *mutationRun) baselineGate() *baselineGateState {
+	return &baselineGateState{
+		path:           mr.cfg.Baseline,
+		goModule:       mr.goModule,
+		loadedBaseline: mr.loadedBaseline,
+		baselineExists: mr.baselineExists,
+		diff:           mr.baselineDiff,
+		update:         mr.opts.baselineUpdate,
+		force:          mr.opts.baselineForce,
+		term:           mr.term,
+	}
+}
+
+// showBaselineActionHints reports whether baseline-mode runs should print the
+// new-survivor list and re-check hint.
+func (mr *mutationRun) showBaselineActionHints() bool {
+	return mr.baselineGate().showActionHints()
+}
+
+// checkBaseline emits ID-churn warnings, performs --baseline-update ratcheting
+// when requested, and enforces the baseline gate (exit 10 on new survivors).
+func (mr *mutationRun) checkBaseline(r *report.Report) error {
+	return mr.baselineGate().check(r)
 }

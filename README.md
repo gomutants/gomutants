@@ -33,7 +33,7 @@ The targeted rerun bypasses the cached verdict, runs only the covering tests, an
 
 ## Highlights
 
-- **Adopt incrementally:** `--changed-since <ref>` scopes runs to your branch diff (including uncommitted tracked edits; `git add` new files first), and `--baseline` / `--baseline-update` ratchets legacy repos by failing CI and PR annotations only on new survivors.
+- **Adopt incrementally:** `--changed-since <ref>` scopes runs to your branch diff (including uncommitted tracked edits; `git add` new files first), `--baseline` / `--baseline-update` ratchets legacy repos by failing CI and PR annotations only on new survivors, and `--shard INDEX/TOTAL` + `gomutants merge` splits full-tree runs across parallel CI matrix jobs.
 - **Run only relevant tests:** Per-test coverage routing targets covering tests per mutant; `--integration` extends routing across importing packages.
 - **Verify one fix directly:** Stable mutant IDs (`file:func:TYPE#n`) and unique prefixes let you retest a single survivor with `--run-mutant-id`.
 - **Keep completed work:** Package-scoped content-addressed cache tracks sources, local deps, `//go:embed` inputs, and tests, with mid-run checkpoints so interrupted runs resume cleanly.
@@ -75,6 +75,8 @@ Each `LIVED` mutant on a changed line appears as an inline PR warning (`--annota
 | `working-directory` | `.` | Directory containing `go.mod`. |
 | `cache` | `.gomutants-cache.json` | Incremental cache path (`off` disables). Pair with `actions/cache` across CI runs. |
 | `baseline` | _empty_ | Committed baseline file of known survivors (ratchet mode; exit `10` on new survivors; set `threshold-efficacy: ""` to gate strictly on the baseline). |
+| `shard` | _empty_ | Optional `INDEX/TOTAL` shard specifier (e.g. `1/4`) for parallel CI matrix jobs; disables the default `auto` per-shard efficacy gate so a follow-up `gomutants merge` job enforces thresholds. |
+| `output` | _empty_ | Optional JSON report path forwarded as `--output` (e.g. `shard-${{ matrix.shard }}.json`). |
 
 See [`action.yml`](action.yml) for the full definition.
 

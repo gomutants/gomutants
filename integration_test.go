@@ -720,3 +720,132 @@ func TestMath(t *testing.T) {
 		f.t.Errorf("ordinal-shift refreshed IDs = %v, want Sum:ARITHMETIC_BASE#2", gotIDs)
 	}
 }
+
+func TestIntegrationShardingParity(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	tmp := t.TempDir()
+	unshardedOut := filepath.Join(tmp, "unsharded.json")
+	unshardedStryker := filepath.Join(tmp, "unsharded-stryker.json")
+	unshardedBase := filepath.Join(tmp, "unsharded-baseline.json")
+
+	// 1. Run unsharded across two packages (simple + crossfile) with arithmetic+comparison.
+	targets := []string{"./testdata/simple", "./testdata/crossfile"}
+	baseArgs := []string{"-w", "2", "--cache=off", "--only", "ARITHMETIC_BASE,CONDITIONALS_BOUNDARY"}
+
+	err := run(context.Background(), append(append([]string{}, baseArgs...),
+		"-o", unshardedOut,
+		"--stryker-output", unshardedStryker,
+		"--baseline", unshardedBase,
+		"--baseline-update",
+		targets[0], targets[1],
+	))
+	if err != nil {
+		t.Fatalf("unsharded run: %v", err)
+	}
+	want := loadReport(t, unshardedOut)
+
+	// 2. Run 3 shards independently with per-shard JSON, Stryker, and cache outputs.
+	const totalShards = 3
+	shardReports := make([]string, totalShards)
+	shardStrykers := make([]string, totalShards)
+	shardCaches := make([]string, totalShards)
+	for i := range totalShards {
+		idx := i + 1
+		shardReports[i] = filepath.Join(tmp, fmt.Sprintf("shard-%d.json", idx))
+		shardStrykers[i] = filepath.Join(tmp, fmt.Sprintf("stryker-%d.json", idx))
+		shardCaches[i] = filepath.Join(tmp, fmt.Sprintf("cache-%d.json", idx))
+		err := run(context.Background(), []string{
+			"-w", "2",
+			"--only", "ARITHMETIC_BASE,CONDITIONALS_BOUNDARY",
+			"--shard", fmt.Sprintf("%d/%d", idx, totalShards),
+			"-o", shardReports[i],
+			"--stryker-output", shardStrykers[i],
+			"--cache", shardCaches[i],
+			targets[0], targets[1],
+		})
+		if err != nil {
+			t.Fatalf("shard %d/%d run: %v", idx, totalShards, err)
+		}
+	}
+
+	// 3. Merge all shards (JSON + Stryker + HTML + cache + baseline bootstrap).
+	mergedOut := filepath.Join(tmp, "merged.json")
+	mergedStryker := filepath.Join(tmp, "merged-stryker.json")
+	mergedHTML := filepath.Join(tmp, "merged.html")
+	mergedCache := filepath.Join(tmp, "merged-cache.json")
+	mergedBase := filepath.Join(tmp, "merged-baseline.json")
+
+	// Pass shard-2 first to verify a partial-package shard's coverage profile
+	// never poisons the merged cache for a full-scope follow-up run.
+	reversedCaches := []string{shardCaches[1], shardCaches[2], shardCaches[0]}
+	mergeArgs := []string{
+		"merge",
+		"-o", mergedOut,
+		"--stryker-in", strings.Join(shardStrykers, ","),
+		"--stryker-output", mergedStryker,
+		"--html-output", mergedHTML,
+		"--cache-in", strings.Join(reversedCaches, ","),
+		"--cache-out", mergedCache,
+		"--baseline", mergedBase,
+		"--baseline-update",
+	}
+	mergeArgs = append(mergeArgs, shardReports...)
+	if err := run(context.Background(), mergeArgs); err != nil {
+		t.Fatalf("gomutants merge: %v", err)
+	}
+
+	got := loadReport(t, mergedOut)
+	if got.MutantsTotal != want.MutantsTotal ||
+		got.MutantsKilled != want.MutantsKilled ||
+		got.MutantsLived != want.MutantsLived ||
+		got.MutantsNotCovered != want.MutantsNotCovered ||
+		got.MutantsNotViable != want.MutantsNotViable ||
+		got.MutantsTimedOut != want.MutantsTimedOut ||
+		got.MutantsSuppressed != want.MutantsSuppressed ||
+		got.TestEfficacy != want.TestEfficacy ||
+		got.MutationsCoverage != want.MutationsCoverage {
+		t.Fatalf("merged report mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+	if got.Shard != nil || got.ShardScope != nil {
+		t.Fatalf("merged report should omit shard metadata: %+v", got)
+	}
+
+	// Baselines bootstrapped unsharded vs via merge must be identical.
+	wantBaseBytes, err := os.ReadFile(unshardedBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBaseBytes, err := os.ReadFile(mergedBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(wantBaseBytes, gotBaseBytes) {
+		t.Errorf("baseline mismatch:\nwant:\n%s\ngot:\n%s", wantBaseBytes, gotBaseBytes)
+	}
+
+	// Merged HTML exists and embeds the Stryker JSON.
+	htmlBytes, err := os.ReadFile(mergedHTML)
+	if err != nil || !strings.Contains(string(htmlBytes), "mutation-test-report-app") {
+		t.Fatalf("merged HTML invalid: err=%v len=%d", err, len(htmlBytes))
+	}
+
+	// Merged cache must yield 100% cache reuse on a follow-up unsharded run.
+	warmOut := filepath.Join(tmp, "warm.json")
+	if err := run(context.Background(), []string{
+		"-w", "2",
+		"--only", "ARITHMETIC_BASE,CONDITIONALS_BOUNDARY",
+		"--cache", mergedCache,
+		"-o", warmOut,
+		targets[0], targets[1],
+	}); err != nil {
+		t.Fatalf("warm run with merged cache: %v", err)
+	}
+	warm := loadReport(t, warmOut)
+	if warm.MutantsCached != want.MutantsTotal-want.MutantsNotCovered {
+		t.Errorf("warm cached = %d, want %d (all covered mutants reused from merged cache)",
+			warm.MutantsCached, want.MutantsTotal-want.MutantsNotCovered)
+	}
+}
