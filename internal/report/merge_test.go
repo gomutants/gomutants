@@ -107,6 +107,22 @@ func TestMergeReportsParityAndMetrics(t *testing.T) {
 	if r.GoModule != "example.com/mod" {
 		t.Errorf("GoModule = %q", r.GoModule)
 	}
+	assertMergedParityMetrics(t, r)
+	assertMergedParityFiles(t, r)
+	if !slices.Equal(res.ShardIndices, []int{1, 2}) || res.ShardTotal != 2 || res.Incomplete {
+		t.Errorf("shard meta = indices=%v total=%d incomplete=%v", res.ShardIndices, res.ShardTotal, res.Incomplete)
+	}
+	wantSupp := []string{"a.go:F:ARITHMETIC_BASE#9", "a.go:F:BRANCH_IF#9", "b.go:G:ARITHMETIC_BASE#9"}
+	if !slices.Equal(res.SuppressedIDs, wantSupp) {
+		t.Errorf("SuppressedIDs = %v, want %v", res.SuppressedIDs, wantSupp)
+	}
+	if len(res.Mutants) != 8 {
+		t.Errorf("len(res.Mutants) = %d, want 8", len(res.Mutants))
+	}
+}
+
+func assertMergedParityMetrics(t *testing.T, r *Report) {
+	t.Helper()
 	if r.MutantsTotal != 8 || r.MutantsKilled != 2 || r.MutantsLived != 1 ||
 		r.MutantsNotCovered != 1 || r.MutantsNotViable != 1 || r.MutantsTimedOut != 1 ||
 		r.MutantsEquivalent != 1 || r.MutantsInfraError != 1 {
@@ -131,6 +147,10 @@ func TestMergeReportsParityAndMetrics(t *testing.T) {
 	if r.MutatorStatistics["arithmetic_base"] != 6 || r.MutatorStatistics["branch_if"] != 1 {
 		t.Errorf("MutatorStatistics = %+v", r.MutatorStatistics)
 	}
+}
+
+func assertMergedParityFiles(t *testing.T, r *Report) {
+	t.Helper()
 	if len(r.Files) != 2 || r.Files[0].FileName != "a.go" || r.Files[1].FileName != "b.go" {
 		t.Fatalf("Files order mismatch: %+v", r.Files)
 	}
@@ -151,16 +171,6 @@ func TestMergeReportsParityAndMetrics(t *testing.T) {
 		if aMuts[i].Baselined {
 			t.Errorf("a.go mutation[%d] still has Baselined=true", i)
 		}
-	}
-	if !slices.Equal(res.ShardIndices, []int{1, 2}) || res.ShardTotal != 2 || res.Incomplete {
-		t.Errorf("shard meta = indices=%v total=%d incomplete=%v", res.ShardIndices, res.ShardTotal, res.Incomplete)
-	}
-	wantSupp := []string{"a.go:F:ARITHMETIC_BASE#9", "a.go:F:BRANCH_IF#9", "b.go:G:ARITHMETIC_BASE#9"}
-	if !slices.Equal(res.SuppressedIDs, wantSupp) {
-		t.Errorf("SuppressedIDs = %v, want %v", res.SuppressedIDs, wantSupp)
-	}
-	if len(res.Mutants) != 8 {
-		t.Errorf("len(res.Mutants) = %d, want 8", len(res.Mutants))
 	}
 }
 

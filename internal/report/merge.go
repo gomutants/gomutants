@@ -87,12 +87,7 @@ func validateMergeModules(reports []*Report) (string, error) {
 }
 
 func validateShardMetadata(reports []*Report, opts MergeOptions) (validatedShardMeta, error) {
-	shardedCount := 0
-	for _, r := range reports {
-		if r.Shard != nil {
-			shardedCount++
-		}
-	}
+	shardedCount := countShardedReports(reports)
 	if shardedCount == 0 {
 		return validatedShardMeta{}, nil
 	}
@@ -101,49 +96,68 @@ func validateShardMetadata(reports []*Report, opts MergeOptions) (validatedShard
 			shardedCount, len(reports)-shardedCount)
 	}
 
-	total := reports[0].Shard.Total
-	scope := reports[0].ShardScope
+	ref := reports[0]
+	total := ref.Shard.Total
 	seen := make(map[int]bool, len(reports))
 	indices := make([]int, 0, len(reports))
 	for _, r := range reports {
-		s := r.Shard
-		if s.Index < 1 || s.Index > s.Total {
-			return validatedShardMeta{}, fmt.Errorf("invalid shard metadata %d/%d", s.Index, s.Total)
+		if err := validateShardReport(r, ref, seen); err != nil {
+			return validatedShardMeta{}, err
 		}
-		if s.Total != total {
-			return validatedShardMeta{}, fmt.Errorf("mismatched shard total: %d vs %d", total, s.Total)
-		}
-		if seen[s.Index] {
-			return validatedShardMeta{}, fmt.Errorf("duplicate shard index %d/%d", s.Index, total)
-		}
-		if !shardScopesEqual(scope, r.ShardScope) {
-			return validatedShardMeta{}, fmt.Errorf("mismatched shard scope between shard %d/%d and shard %d/%d (ensure all shards ran with identical targets and filters)",
-				reports[0].Shard.Index, total, s.Index, total)
-		}
-		seen[s.Index] = true
-		indices = append(indices, s.Index)
+		seen[r.Shard.Index] = true
+		indices = append(indices, r.Shard.Index)
 	}
 	slices.Sort(indices)
 
+	missing := missingShardIndices(total, seen)
+	if len(missing) > 0 && !opts.AllowIncomplete {
+		return validatedShardMeta{}, fmt.Errorf("missing shard(s) %v of %d (pass --allow-incomplete to merge partial shards)", missing, total)
+	}
+	return validatedShardMeta{
+		scope:      ref.ShardScope,
+		indices:    indices,
+		total:      total,
+		incomplete: len(missing) > 0,
+	}, nil
+}
+
+func countShardedReports(reports []*Report) int {
+	count := 0
+	for _, r := range reports {
+		if r.Shard != nil {
+			count++
+		}
+	}
+	return count
+}
+
+func validateShardReport(r, ref *Report, seen map[int]bool) error {
+	s := r.Shard
+	total := ref.Shard.Total
+	if s.Index < 1 || s.Index > s.Total {
+		return fmt.Errorf("invalid shard metadata %d/%d", s.Index, s.Total)
+	}
+	if s.Total != total {
+		return fmt.Errorf("mismatched shard total: %d vs %d", total, s.Total)
+	}
+	if seen[s.Index] {
+		return fmt.Errorf("duplicate shard index %d/%d", s.Index, total)
+	}
+	if !shardScopesEqual(ref.ShardScope, r.ShardScope) {
+		return fmt.Errorf("mismatched shard scope between shard %d/%d and shard %d/%d (ensure all shards ran with identical targets and filters)",
+			ref.Shard.Index, total, s.Index, total)
+	}
+	return nil
+}
+
+func missingShardIndices(total int, seen map[int]bool) []int {
 	var missing []int
 	for i := 1; i <= total; i++ {
 		if !seen[i] {
 			missing = append(missing, i)
 		}
 	}
-	incomplete := false
-	if len(missing) > 0 {
-		if !opts.AllowIncomplete {
-			return validatedShardMeta{}, fmt.Errorf("missing shard(s) %v of %d (pass --allow-incomplete to merge partial shards)", missing, total)
-		}
-		incomplete = true
-	}
-	return validatedShardMeta{
-		scope:      scope,
-		indices:    indices,
-		total:      total,
-		incomplete: incomplete,
-	}, nil
+	return missing
 }
 
 func shardScopesEqual(a, b *ShardScopeReport) bool {
@@ -161,15 +175,8 @@ func mergeFiles(reports []*Report) ([]FileReport, error) {
 	seenIDs := make(map[string]bool)
 	for _, r := range reports {
 		for _, f := range r.Files {
-			for _, m := range f.Mutations {
-				if m.ID != "" {
-					if seenIDs[m.ID] {
-						return nil, fmt.Errorf("duplicate mutant id %q across input reports", m.ID)
-					}
-					seenIDs[m.ID] = true
-				}
-				m.Baselined = false
-				byFile[f.FileName] = append(byFile[f.FileName], m)
+			if err := appendFileMutations(byFile, seenIDs, f); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -190,6 +197,20 @@ func mergeFiles(reports []*Report) ([]FileReport, error) {
 		return cmp.Compare(a.FileName, b.FileName)
 	})
 	return files, nil
+}
+
+func appendFileMutations(byFile map[string][]MutationReport, seenIDs map[string]bool, f FileReport) error {
+	for _, m := range f.Mutations {
+		if m.ID != "" {
+			if seenIDs[m.ID] {
+				return fmt.Errorf("duplicate mutant id %q across input reports", m.ID)
+			}
+			seenIDs[m.ID] = true
+		}
+		m.Baselined = false
+		byFile[f.FileName] = append(byFile[f.FileName], m)
+	}
+	return nil
 }
 
 func buildMergedReport(goModule string, files []FileReport, reports []*Report) *Report {

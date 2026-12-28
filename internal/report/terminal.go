@@ -83,7 +83,7 @@ func (t *Terminal) ShardHeader(version, target, shard string, workers, mutatorCo
 }
 
 // MergeHeader prints the banner for `gomutants merge`.
-func (t *Terminal) MergeHeader(version string, inputs int, shardTotal int) {
+func (t *Terminal) MergeHeader(version string, inputs, shardTotal int) {
 	if t.quiet {
 		return
 	}

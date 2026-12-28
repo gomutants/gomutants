@@ -150,39 +150,50 @@ func TestShardRangeAndPartitionMutants(t *testing.T) {
 
 	// Exhaustive disjointness, balance, and coverage across (n, total).
 	for n := 0; n <= 13; n++ {
-		all := make([]mutator.Mutant, n)
-		for i := range n {
-			// Insert in reverse order to verify sorting happens before slicing.
-			idx := n - 1 - i
-			all[i] = mutator.Mutant{
-				Pkg:      fmt.Sprintf("mod/p%02d", idx/3),
-				RelFile:  fmt.Sprintf("p%02d/f.go", idx/3),
-				Line:     idx + 1,
-				StableID: fmt.Sprintf("id#%d", idx),
-			}
-		}
+		all := makeShardTestMutants(n)
 		for total := 1; total <= 6; total++ {
-			var combined []mutator.Mutant
-			minSize, maxSize := n+1, -1
-			for idx := 1; idx <= total; idx++ {
-				part := PartitionMutants(all, ShardSpec{Index: idx, Total: total})
-				minSize = min(minSize, len(part))
-				maxSize = max(maxSize, len(part))
-				combined = append(combined, part...)
-			}
-			if maxSize-minSize > 1 {
-				t.Fatalf("n=%d total=%d unbalanced: min=%d max=%d", n, total, minSize, maxSize)
-			}
-			if len(combined) != n {
-				t.Fatalf("n=%d total=%d combined len=%d, want %d", n, total, len(combined), n)
-			}
-			// Combined must match all sorted by CompareShardOrder.
-			want := slices.Clone(all)
-			slices.SortFunc(want, CompareShardOrder)
-			if !slices.Equal(combined, want) {
-				t.Fatalf("n=%d total=%d combined mismatch", n, total)
-			}
+			assertPartitionInvariants(t, all, total)
 		}
+	}
+}
+
+func makeShardTestMutants(n int) []mutator.Mutant {
+	all := make([]mutator.Mutant, n)
+	for i := range n {
+		// Insert in reverse order to verify sorting happens before slicing.
+		idx := n - 1 - i
+		all[i] = mutator.Mutant{
+			Pkg:      fmt.Sprintf("mod/p%02d", idx/3),
+			RelFile:  fmt.Sprintf("p%02d/f.go", idx/3),
+			Line:     idx + 1,
+			StableID: fmt.Sprintf("id#%d", idx),
+		}
+	}
+	return all
+}
+
+func assertPartitionInvariants(t *testing.T, all []mutator.Mutant, total int) {
+	t.Helper()
+	n := len(all)
+	var combined []mutator.Mutant
+	minSize, maxSize := n+1, -1
+	for idx := 1; idx <= total; idx++ {
+		part := PartitionMutants(all, ShardSpec{Index: idx, Total: total})
+		minSize = min(minSize, len(part))
+		maxSize = max(maxSize, len(part))
+		combined = append(combined, part...)
+	}
+	if maxSize-minSize > 1 {
+		t.Fatalf("n=%d total=%d unbalanced: min=%d max=%d", n, total, minSize, maxSize)
+	}
+	if len(combined) != n {
+		t.Fatalf("n=%d total=%d combined len=%d, want %d", n, total, len(combined), n)
+	}
+	// Combined must match all sorted by CompareShardOrder.
+	want := slices.Clone(all)
+	slices.SortFunc(want, CompareShardOrder)
+	if !slices.Equal(combined, want) {
+		t.Fatalf("n=%d total=%d combined mismatch", n, total)
 	}
 }
 

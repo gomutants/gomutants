@@ -1954,28 +1954,8 @@ func TestPipelineShardingScopePruningAndEmptyShard(t *testing.T) {
 		runCoverageFunc, measureBaselineFunc, gitRootFunc = origCov, origBase, origGitRoot
 	})
 
-	dir := t.TempDir()
-	pkgADir := filepath.Join(dir, "a")
-	pkgBDir := filepath.Join(dir, "b")
-	if err := os.MkdirAll(pkgADir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(pkgBDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(pkgADir, "a.go"), []byte("package a\nfunc F(x int) int { return x + 1 }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(pkgBDir, "b.go"), []byte("package b\nfunc G(x int) int { return x - 1 }\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	pkgs := []discover.Package{
-		{Dir: pkgADir, ImportPath: "example.com/m/a", GoFiles: []string{"a.go"}},
-		{Dir: pkgBDir, ImportPath: "example.com/m/b", GoFiles: []string{"b.go"}},
-	}
-	reg := mutator.NewRegistry()
-	onlyArith := reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil)
+	dir, pkgs, onlyArith := setupShardingTestPackages(t)
+	pkgADir, pkgBDir := pkgs[0].Dir, pkgs[1].Dir
 
 	var out, errBuf bytes.Buffer
 	stdout, stderr = &out, &errBuf
@@ -2016,6 +1996,66 @@ func TestPipelineShardingScopePruningAndEmptyShard(t *testing.T) {
 		t.Fatalf("pruned coveragePatterns = %v, want [example.com/m/a]", mr.coveragePatterns)
 	}
 
+	assertShardCoverageOverrides(t, mr, pkgADir)
+
+	// discoverMutants slices to shard 1/2 and writeReports stamps Shard + ShardScope.
+	mr.profile = &coverage.Profile{}
+	if _, err := mr.discoverMutants(context.Background()); err != nil {
+		t.Fatalf("discoverMutants: %v", err)
+	}
+	if len(mr.mutants) != 1 || mr.mutants[0].Pkg != "example.com/m/a" {
+		t.Fatalf("shard 1/2 mutants = %+v", mr.mutants)
+	}
+	rep, err := mr.writeReports()
+	if err != nil {
+		t.Fatalf("writeReports: %v", err)
+	}
+	assertShardReportMetadata(t, rep)
+
+	assertEmptyShardPipeline(t, dir, pkgs, onlyArith, &out)
+
+	// selectShardScope propagates git-diff errors when --changed-since fails.
+	gitRootFunc = func(context.Context, string) (string, error) { return "", errors.New("no git") }
+	mrErr := &mutationRun{
+		cfg:             config.Config{ChangedSince: "main"},
+		opts:            runOptions{shard: discover.ShardSpec{Index: 1, Total: 2}},
+		projectDir:      dir,
+		enabledMutators: onlyArith,
+		pkgs:            pkgs,
+	}
+	if err := mrErr.selectShardScope(context.Background()); err == nil {
+		t.Fatal("expected selectShardScope to propagate --changed-since error")
+	}
+}
+
+func setupShardingTestPackages(t *testing.T) (string, []discover.Package, []mutator.Mutator) {
+	t.Helper()
+	dir := t.TempDir()
+	pkgADir := filepath.Join(dir, "a")
+	pkgBDir := filepath.Join(dir, "b")
+	if err := os.MkdirAll(pkgADir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(pkgBDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgADir, "a.go"), []byte("package a\nfunc F(x int) int { return x + 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgBDir, "b.go"), []byte("package b\nfunc G(x int) int { return x - 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pkgs := []discover.Package{
+		{Dir: pkgADir, ImportPath: "example.com/m/a", GoFiles: []string{"a.go"}},
+		{Dir: pkgBDir, ImportPath: "example.com/m/b", GoFiles: []string{"b.go"}},
+	}
+	reg := mutator.NewRegistry()
+	return dir, pkgs, reg.EnabledMutators([]string{"ARITHMETIC_BASE"}, nil)
+}
+
+func assertShardCoverageOverrides(t *testing.T, mr *mutationRun, pkgADir string) {
+	t.Helper()
 	// Integration mode with shard narrows integrationClosureFunc to shardPkgs.
 	var closureTargets []string
 	integrationClosureFunc = func(_ context.Context, _ string, targets []string, _, _ string) ([]string, []string, string, error) {
@@ -2039,19 +2079,10 @@ func TestPipelineShardingScopePruningAndEmptyShard(t *testing.T) {
 		t.Fatalf("coverpkg coveragePatterns = %v, want [./...]", mr.coveragePatterns)
 	}
 	mr.cfg.CoverPkg = ""
+}
 
-	// discoverMutants slices to shard 1/2 and writeReports stamps Shard + ShardScope.
-	mr.profile = &coverage.Profile{}
-	if _, err := mr.discoverMutants(context.Background()); err != nil {
-		t.Fatalf("discoverMutants: %v", err)
-	}
-	if len(mr.mutants) != 1 || mr.mutants[0].Pkg != "example.com/m/a" {
-		t.Fatalf("shard 1/2 mutants = %+v", mr.mutants)
-	}
-	rep, err := mr.writeReports()
-	if err != nil {
-		t.Fatalf("writeReports: %v", err)
-	}
+func assertShardReportMetadata(t *testing.T, rep *report.Report) {
+	t.Helper()
 	if rep.Shard == nil || rep.Shard.Index != 1 || rep.Shard.Total != 2 {
 		t.Fatalf("rep.Shard = %+v", rep.Shard)
 	}
@@ -2060,14 +2091,17 @@ func TestPipelineShardingScopePruningAndEmptyShard(t *testing.T) {
 		!slices.Equal(rep.ShardScope.EnabledTypes, []string{"ARITHMETIC_BASE"}) {
 		t.Fatalf("rep.ShardScope = %+v", rep.ShardScope)
 	}
+}
 
+func assertEmptyShardPipeline(t *testing.T, dir string, pkgs []discover.Package, onlyArith []mutator.Mutator, out *bytes.Buffer) {
+	t.Helper()
 	// Empty shard (3/3 over 2 mutants): skips coverage, baseline, and resolveCacheDeps.
 	mrEmpty := &mutationRun{
 		cfg:             config.Config{Cache: filepath.Join(dir, "empty-cache.json")},
 		opts:            runOptions{packages: []string{"./..."}, shard: discover.ShardSpec{Index: 3, Total: 3}},
 		projectDir:      dir,
 		goModule:        "example.com/m",
-		term:            report.NewTerminal(&out, 0, false, false),
+		term:            report.NewTerminal(out, 0, false, false),
 		enabledMutators: onlyArith,
 		pkgs:            pkgs,
 		loadedCache:     &cache.Cache{SchemaVersion: cache.SchemaVersion, GoModule: "example.com/m"},
@@ -2106,18 +2140,5 @@ func TestPipelineShardingScopePruningAndEmptyShard(t *testing.T) {
 	mrEmpty.checkpoint(true)
 	if _, err := os.Stat(mrEmpty.cfg.Cache); err != nil {
 		t.Fatalf("empty shard cache not written: %v", err)
-	}
-
-	// selectShardScope propagates git-diff errors when --changed-since fails.
-	gitRootFunc = func(context.Context, string) (string, error) { return "", errors.New("no git") }
-	mrErr := &mutationRun{
-		cfg:             config.Config{ChangedSince: "main"},
-		opts:            runOptions{shard: discover.ShardSpec{Index: 1, Total: 2}},
-		projectDir:      dir,
-		enabledMutators: onlyArith,
-		pkgs:            pkgs,
-	}
-	if err := mrErr.selectShardScope(context.Background()); err == nil {
-		t.Fatal("expected selectShardScope to propagate --changed-since error")
 	}
 }
