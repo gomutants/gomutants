@@ -857,3 +857,32 @@ func TestRunBaselineAndInterrupt(t *testing.T) {
 		t.Errorf("interrupted run should skip evaluateBaseline, got %+v", r.Baseline)
 	}
 }
+
+func TestRunSelectShardScopeErrorAndContext(t *testing.T) {
+	h := newRunOrchestrationHarness(t)
+	origGitRoot := gitRootFunc
+	t.Cleanup(func() { gitRootFunc = origGitRoot })
+
+	boom := errors.New("git root boom")
+	var gotCtx context.Context
+	gitRootFunc = func(ctx context.Context, _ string) (string, error) {
+		gotCtx = ctx
+		return "", boom
+	}
+	covCalled := false
+	runCoverageFunc = func(context.Context, string, []string, string, string, string, []string) (string, error) {
+		covCalled = true
+		return h.covFile, nil
+	}
+
+	err := run(t.Context(), h.baseArgs("--shard=1/2", "--changed-since=main"))
+	if !errors.Is(err, boom) {
+		t.Errorf("selectShardScope err = %v, want %v", err, boom)
+	}
+	if gotCtx == nil {
+		t.Error("selectShardScope forwarded nil context to gitRootFunc")
+	}
+	if covCalled {
+		t.Error("run() continued to collectCoverage after selectShardScope error")
+	}
+}

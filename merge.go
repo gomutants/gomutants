@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -140,7 +139,7 @@ func validateMergeBaselineFlags(o *mergeOptions) error {
 	return nil
 }
 
-func runMerge(_ context.Context, args []string) error {
+func runMerge(args []string) error {
 	opts, err := parseMergeFlags(args, stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return nil
@@ -149,7 +148,7 @@ func runMerge(_ context.Context, args []string) error {
 		return err
 	}
 
-	term := report.NewTerminal(stdout, 0, false, opts.quiet)
+	term := report.NewTerminal(stdout, len(opts.reportPaths), false, opts.quiet)
 
 	var (
 		mergedRes *report.MergeResult

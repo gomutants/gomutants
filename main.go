@@ -245,7 +245,7 @@ func runInfoFlag(opts *cliOptions) (done bool, err error) {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] == "merge" {
-		return runMerge(ctx, args[1:])
+		return runMerge(args[1:])
 	}
 
 	opts, err := parseFlags(args)
