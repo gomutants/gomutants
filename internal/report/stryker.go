@@ -218,7 +218,7 @@ func readStrykerReport(path string) (strykerReport, error) {
 		return strykerReport{}, fmt.Errorf("parsing Stryker report %s: %w", path, err)
 	}
 	if rep.SchemaVersion != "2" {
-		return strykerReport{}, fmt.Errorf("Stryker report %s: unsupported schemaVersion %q (want \"2\")", path, rep.SchemaVersion)
+		return strykerReport{}, fmt.Errorf("invalid Stryker report %s: unsupported schemaVersion %q (want \"2\")", path, rep.SchemaVersion)
 	}
 	return rep, nil
 }
@@ -227,7 +227,7 @@ func mergeStrykerFiles(dst, src map[string]strykerFileResult, seenIDs map[string
 	for relFile, sf := range src {
 		for _, m := range sf.Mutants {
 			if m.ID != "" && seenIDs[m.ID] {
-				return fmt.Errorf("Stryker report %s: duplicate mutant id %q", path, m.ID)
+				return fmt.Errorf("merging Stryker report %s: duplicate mutant id %q", path, m.ID)
 			}
 			seenIDs[m.ID] = true
 		}
@@ -237,7 +237,7 @@ func mergeStrykerFiles(dst, src map[string]strykerFileResult, seenIDs map[string
 			continue
 		}
 		if existing.Language != sf.Language || existing.Source != sf.Source {
-			return fmt.Errorf("Stryker report %s: file %q differs from another shard (ensure all shards ran on the same revision)", path, relFile)
+			return fmt.Errorf("merging Stryker report %s: file %q differs from another shard (ensure all shards ran on the same revision)", path, relFile)
 		}
 		existing.Mutants = append(existing.Mutants, sf.Mutants...)
 		dst[relFile] = existing
